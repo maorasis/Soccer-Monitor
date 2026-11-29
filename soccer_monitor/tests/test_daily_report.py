@@ -85,17 +85,36 @@ class DailyReportTests(unittest.TestCase):
         self.assertTrue(asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT)))
         text = sender.await_args.args[0]
         self.assertIn("Daily report · 2026-11-20", text)
-        self.assertIn("Alerts sent: 3 (2 matches)", text)
-        self.assertIn("✅ Won: 1 · ❌ Lost: 1 · ⏳ Pending: 1", text)
-        self.assertIn("-65¢ on 165¢ (-39.4%)", text)
-        self.assertIn("• 19:00 Arsenal vs. Chelsea · Under 5.5 @ 80¢ → ✅ +20¢", text)
-        self.assertIn("Under 6.5 @ 85¢ → ❌ -85¢", text)
-        self.assertIn("Lazio vs. Roma · Under 7.5 @ 84¢ → ⏳ pending", text)
+        self.assertIn("Alerts: 3 on 2 matches", text)
+        self.assertIn("✅ 1 · ❌ 1 · ⏳ 1 pending", text)
+        self.assertIn("P&L -65¢ on 165¢ staked (-39.4%)", text)
+        self.assertIn("<b>Arsenal vs. Chelsea</b> · -65¢\n"
+                      "19:00 U5.5 @ 80¢ → ✅ +20¢\n"
+                      "19:05 U6.5 @ 85¢ → ❌ -85¢", text)
+        self.assertIn("<b>Lazio vs. Roma</b>\n19:09 U7.5 @ 84¢ → ⏳", text)
+        self.assertNotIn("By league", text)  # a single league repeats the totals
         self.assertEqual(self.db.execute("SELECT outcome FROM alert_log ORDER BY id").fetchall(),
                          [("won",), ("lost",), (None,)])
 
         self.assertFalse(asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT)))
         self.assertEqual(sender.await_count, 1)
+
+    def test_report_groups_matches_and_summarises_leagues(self):
+        api = self.record_day()
+        serie_a = UnderMarket("Serie A", 5.5, "Inter vs. Genoa - More Markets", "slug", "0-0", "c-inter")
+        record_alert(self.db, "inter", serie_a, 0.85, NOW - timedelta(hours=1))
+        record_alert(self.db, "won", market(5.5, "c-won", "Arsenal vs. Chelsea - More Markets"), 0.90,
+                     NOW + timedelta(minutes=20))
+        api.winners["c-inter"] = {"inter": True}
+        sender = AsyncMock(return_value=True)
+        asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
+        text = sender.await_args.args[0]
+        self.assertNotIn("More Markets", text)
+        self.assertIn("<b>By league</b>\nSerie A: ✅ 1 ❌ 0 · +15¢\nPremier League: ✅ 2 ❌ 1 · -55¢", text)
+        # Matches follow their first alert; later alerts on a match join its block.
+        self.assertLess(text.index("Inter vs. Genoa"), text.index("Arsenal vs. Chelsea"))
+        self.assertIn("19:05 U6.5 @ 85¢ → ❌ -85¢\n19:20 U5.5 @ 90¢ → ✅ +10¢", text)
+        self.assertEqual(text.count("Arsenal vs. Chelsea"), 1)
 
     def test_explicit_delivery_failure_is_retried(self):
         api = self.record_day()
@@ -112,7 +131,7 @@ class DailyReportTests(unittest.TestCase):
         self.assertFalse(asyncio.run(send_due_report(offline, self.config, self.db, sender, AT_REPORT)))
         sender.assert_not_awaited()
         self.assertTrue(asyncio.run(send_due_report(offline, self.config, self.db, sender, AFTER_DEADLINE)))
-        self.assertIn("⏳ Pending: 3", sender.await_args.args[0])
+        self.assertIn("⏳ 3 pending", sender.await_args.args[0])
 
     def test_report_shows_the_best_sell_price_in_the_target_window(self):
         api = self.record_day()
@@ -122,12 +141,12 @@ class DailyReportTests(unittest.TestCase):
         sender = AsyncMock(return_value=True)
         asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
         text = sender.await_args.args[0]
-        self.assertIn("🎯 Bid reached 92–95¢: 3/4 alerts", text)
-        self.assertIn("Under 5.5 @ 80¢ · 🎯 sell 95¢ → ✅ +20¢", text)  # capped at the window top
-        self.assertIn("Under 6.5 @ 85¢ · 🎯 sell 93¢ → ❌ -85¢", text)
-        self.assertIn("Under 7.5 @ 84¢ · top bid 88¢ → ⏳ pending", text)
-        self.assertIn("Under 2.5 @ 84¢ · 🎯 sell 92¢", text)
-        self.assertIn("Under 3.5 @ 84¢ → ⏳ pending", text)  # never had a bid
+        self.assertIn("🎯 Exit at 92–95¢ possible: 3/4 alerts", text)
+        self.assertIn("U5.5 @ 80¢ → ✅ +20¢ · 🎯 95¢", text)  # capped at the window top
+        self.assertIn("U6.5 @ 85¢ → ❌ -85¢ · 🎯 93¢", text)
+        self.assertIn("U7.5 @ 84¢ → ⏳ · 🎯 ✗ 88¢", text)  # never reached the window
+        self.assertIn("U2.5 @ 84¢ → ⏳ · 🎯 92¢", text)
+        self.assertIn("U3.5 @ 84¢ → ⏳\n", text)  # never had a bid
 
     def test_peak_bid_only_rises_and_ignores_old_or_resolved_alerts(self):
         record_alert(self.db, "a", market(5.5, "c"), 0.8, NOW)
@@ -152,12 +171,13 @@ class DailyReportTests(unittest.TestCase):
         db.close()
 
     def test_long_days_are_truncated(self):
-        for minute in range(daily_report.MAX_LISTED_ALERTS + 5):
-            record_alert(self.db, "won", market(5.5, "c-won"), 0.80, NOW + timedelta(minutes=minute))
+        for minute in range(120):
+            record_alert(self.db, "won", market(5.5, "c-won", f"Home FC {minute} vs. Away FC {minute}"),
+                         0.80, NOW + timedelta(minutes=minute))
         sender = AsyncMock(return_value=True)
         asyncio.run(send_due_report(self.record_day(), self.config, self.db, sender, AT_REPORT))
         text = sender.await_args.args[0]
-        self.assertIn("…and 8 more", text)
+        self.assertRegex(text, r"…and \d+ more alerts on \d+ matches$")
         self.assertLess(len(text), 4096)
 
 

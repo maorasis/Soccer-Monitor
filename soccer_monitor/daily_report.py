@@ -5,19 +5,22 @@ morning at REPORT_TIME, and only when at least one alert was delivered that day.
 Telegram menu can switch the report off; alerts are still recorded while it is off, and
 switching it back on before the next morning's run sends the report for the previous day.
 
+After the day's totals, alerts are listed grouped by league, then by match.
+
 Outcomes come from Polymarket's CLOB market endpoint, which marks the winning token once
 a market resolves. Results are counted per alert, as if one share had been bought at the
 alerted ask: a win earns 1 - ask and a loss costs the ask.
 
 The monitor also stores the highest best bid seen after each alert while the market was
 live. The report shows the best price inside the 92–95¢ sell window that bid allowed,
-or the top bid when it never reached the window. Bids are sampled once per poll, so a
+or ✗ when it never reached the window. Bids are sampled once per poll, so a
 spike between polls can be missed.
 """
 
 import asyncio
 import html
 import logging
+import re
 import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -32,8 +35,10 @@ REPORT_TIME = time(9, 0)
 # report with those alerts marked as pending rather than not at all.
 REPORT_DEADLINE = time(10, 0)
 CHECK_INTERVAL_SECONDS = 60
-# Telegram rejects messages over 4096 characters; list at most this many alerts.
-MAX_LISTED_ALERTS = 40
+# Telegram rejects messages over 4096 characters; list matches until the text nears this.
+MAX_MESSAGE_CHARS = 4000
+TRUNCATION_RESERVE = 60  # room for the "…and N more" line
+MORE_MARKETS_SUFFIX = re.compile(r"\s*-\s*More Markets\s*$", re.IGNORECASE)
 
 WON, LOST = "won", "lost"
 # Sell window for exiting before the final whistle. A peak bid at or above the top of
@@ -169,6 +174,15 @@ def _cents(value: float) -> str:
     return f"{value * 100:+.1f}".rstrip("0").rstrip(".") + "¢"
 
 
+def _price(value: float) -> str:
+    return f"{round(value * 100, 1):g}¢"
+
+
+def clean_title(title: str) -> str:
+    """Drop Polymarket's " - More Markets" suffix so the match name stays short."""
+    return MORE_MARKETS_SUFFIX.sub("", title).strip()
+
+
 def target_sell_price(peak_bid: float | None) -> float | None:
     """Return the best price inside the sell window the peak bid allowed, or None."""
     if peak_bid is None or peak_bid < SELL_TARGET_MIN:
@@ -176,22 +190,47 @@ def target_sell_price(peak_bid: float | None) -> float | None:
     return min(peak_bid, SELL_TARGET_MAX)
 
 
-def _peak_text(peak_bid: float | None) -> str:
+def _exit_text(peak_bid: float | None) -> str:
+    """The best exit inside the sell window, or ✗ when the bid never reached it."""
+    if peak_bid is None:
+        return ""  # not tracked: alerts logged before bids were recorded
     sell = target_sell_price(peak_bid)
     if sell is not None:
-        return f" · 🎯 sell {sell * 100:g}¢"
-    if peak_bid is not None:
-        return f" · top bid {peak_bid * 100:g}¢"
-    return ""
+        return f" · 🎯 {_price(sell)}"
+    return " · ✗"
+
+
+def _result(alerts: list[dict]) -> float:
+    """Profit of the resolved alerts, one share each at the alerted ask."""
+    return sum(1 - a["ask"] if a["outcome"] == WON else -a["ask"]
+               for a in alerts if a["outcome"] in (WON, LOST))
+
+
+def _group(alerts: list[dict], key) -> dict[str, list[dict]]:
+    groups: dict[str, list[dict]] = {}
+    for alert in alerts:
+        groups.setdefault(key(alert), []).append(alert)
+    return groups
+
+
+def _alert_line(alert: dict, zone: ZoneInfo) -> str:
+    sent = datetime.fromtimestamp(alert["sent_at"], timezone.utc).astimezone(zone).strftime("%H:%M")
+    if alert["outcome"] == WON:
+        result = f"✅ {_cents(1 - alert['ask'])}"
+    elif alert["outcome"] == LOST:
+        result = f"❌ {_cents(-alert['ask'])}"
+    else:
+        result = "⏳"
+    return f"{sent} U{alert['line']:g} @ {_price(alert['ask'])} → {result}{_exit_text(alert['peak_bid'])}"
 
 
 def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
-    """Build the HTML report text for one day's alerts."""
+    """Build the HTML report text for one day's alerts, grouped by league and match."""
     won = [a for a in alerts if a["outcome"] == WON]
     lost = [a for a in alerts if a["outcome"] == LOST]
     pending = len(alerts) - len(won) - len(lost)
-    matches = len({a["title"] for a in alerts})
-    profit = sum(1 - a["ask"] for a in won) - sum(a["ask"] for a in lost)
+    matches = _group(alerts, lambda a: clean_title(a["title"]))
+    profit = _result(alerts)
     staked = sum(a["ask"] for a in won + lost)
     tracked = [a for a in alerts if a["peak_bid"] is not None]
     hit = [a for a in tracked if target_sell_price(a["peak_bid"]) is not None]
@@ -199,31 +238,37 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
     lines = [
         f"🗓 <b>Daily report · {day.isoformat()}</b>",
         "",
-        f"Alerts sent: {len(alerts)} ({matches} match{'es' if matches != 1 else ''})",
-        f"✅ Won: {len(won)} · ❌ Lost: {len(lost)} · ⏳ Pending: {pending}",
+        f"Alerts: {len(alerts)} on {len(matches)} match{'es' if len(matches) != 1 else ''}",
+        f"✅ {len(won)} · ❌ {len(lost)}" + (f" · ⏳ {pending} pending" if pending else ""),
     ]
     if staked:
-        lines.append(f"Result at the alerted ask, 1 share per alert: {_cents(profit)} on "
-                     f"{staked * 100:g}¢ ({profit / staked * 100:+.1f}%)")
-    if pending:
-        lines.append("Pending alerts are not counted in the result.")
+        lines.append(f"💰 P&L {_cents(profit)} on {_price(staked)} staked ({profit / staked * 100:+.1f}%)")
     if tracked:
-        lines.append(f"🎯 Bid reached {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢: "
+        lines.append(f"🎯 Exit at {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢ possible: "
                      f"{len(hit)}/{len(tracked)} alerts")
-    lines.append("")
 
-    for alert in alerts[:MAX_LISTED_ALERTS]:
-        sent = datetime.fromtimestamp(alert["sent_at"], timezone.utc).astimezone(zone).strftime("%H:%M")
-        if alert["outcome"] == WON:
-            result = f"✅ {_cents(1 - alert['ask'])}"
-        elif alert["outcome"] == LOST:
-            result = f"❌ {_cents(-alert['ask'])}"
-        else:
-            result = "⏳ pending"
-        lines.append(f"• {sent} {html.escape(alert['title'])} · Under {alert['line']:g} "
-                     f"@ {alert['ask'] * 100:g}¢{_peak_text(alert['peak_bid'])} → {result}")
-    if len(alerts) > MAX_LISTED_ALERTS:
-        lines.append(f"…and {len(alerts) - MAX_LISTED_ALERTS} more")
+    # Leagues, and the matches inside each league, follow the order of their first alert.
+    blocks = []
+    for league, league_alerts in _group(alerts, lambda a: a["league"] or "Other").items():
+        heading = ["", f"━━ 🏆 <b>{html.escape(league)}</b> ━━"]
+        for title, group in _group(league_alerts, lambda a: clean_title(a["title"])).items():
+            body = [f"<b>{html.escape(title)}</b>"] + [_alert_line(alert, zone) for alert in group]
+            blocks.append((group, (heading or [""]) + body))
+            heading = None
+
+    budget = MAX_MESSAGE_CHARS - TRUNCATION_RESERVE - len("\n".join(lines))
+    left_alerts, left_matches = len(alerts), len(matches)
+    for group, block in blocks:
+        size = len("\n".join(block)) + 1
+        if size > budget:
+            break
+        lines += block
+        budget -= size
+        left_alerts -= len(group)
+        left_matches -= 1
+    if left_matches:
+        lines += ["", f"…and {left_alerts} more alert{'s' if left_alerts != 1 else ''} "
+                      f"on {left_matches} match{'es' if left_matches != 1 else ''}"]
     return "\n".join(lines)
 
 

@@ -86,6 +86,7 @@ After a day with at least one alert, you get a summary at **09:00** (monitoring 
 - **Per alert:** time, match, line, alerted ask and result: **won ✅ / lost ❌ / pending ⏳**.
 - **Total:** as if you'd bought one share at each alerted ask. A win earns 100¢ − ask. A loss costs the ask.
   *Example:* 80¢ win + 85¢ loss → +20¢ and −85¢ = **−65¢ on 165¢**.
+- **Sell window (92–95¢):** after each alert the monitor records the highest bid seen while the match was live. If it reached 92¢, the alert shows **🎯 sell N¢**, the best price you could have sold at inside 92–95¢ (a bid above 95¢ shows as 95¢). Otherwise it shows the **top bid**. The summary counts how many alerts reached the window. Bids are checked every poll (15 s), so a short spike between polls can be missed.
 - **On/off:** **Daily Report** in `/menu` (the button shows the current state). Alerts are still recorded while it's off. Reports missed while it's off aren't sent later. Exception: turning it back on the same day still sends the previous day's report.
 
 ## 🔔 Status, testing and troubleshooting
@@ -153,6 +154,7 @@ The earlier websocket monitor (`soccer_monitor.py`, with API-Football) and its t
 2. **Outcomes:** each unresolved alert is looked up at the CLOB market endpoint by condition ID (Gamma's `conditionId`). This alert's token marked `winner` = win. Another token marked `winner` = loss. No winner yet = pending.
 3. **Retries:** failed lookups retry every minute until 10:00. After that, the report is sent with those alerts pending.
 4. **Math:** one share at the alerted ask. A win earns `1 - ask`, a loss costs the ask. Pending alerts are excluded from the total.
+   **Peak bid:** every poll, `record_peak_bids` raises `alert_log.peak_bid` to the current best bid for unresolved alerts on that token from the last 6 hours. The report shows `min(peak_bid, 95¢)` when it is at least 92¢ (`SELL_TARGET_MIN` / `SELL_TARGET_MAX`), otherwise the top bid.
 5. **Delivery:** an explicit Telegram failure retries on the next check. A sent or uncertain report is recorded in `daily_reports` and not repeated.
 
 The menu's **Daily Report** button toggles `RuntimeConfig.daily_report_enabled`. Alerts are logged either way.

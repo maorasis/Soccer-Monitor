@@ -8,6 +8,11 @@ switching it back on before the next morning's run sends the report for the prev
 Outcomes come from Polymarket's CLOB market endpoint, which marks the winning token once
 a market resolves. Results are counted per alert, as if one share had been bought at the
 alerted ask: a win earns 1 - ask and a loss costs the ask.
+
+The monitor also stores the highest best bid seen after each alert while the market was
+live. The report shows the best price inside the 92–95¢ sell window that bid allowed,
+or the top bid when it never reached the window. Bids are sampled once per poll, so a
+spike between polls can be missed.
 """
 
 import asyncio
@@ -31,6 +36,10 @@ CHECK_INTERVAL_SECONDS = 60
 MAX_LISTED_ALERTS = 40
 
 WON, LOST = "won", "lost"
+# Sell window for exiting before the final whistle. A peak bid at or above the top of
+# the window still counts as selling at the top: a limit sell there would have filled.
+SELL_TARGET_MIN = 0.92
+SELL_TARGET_MAX = 0.95
 
 
 def prepare_report_tables(db: sqlite3.Connection) -> None:
@@ -49,6 +58,11 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
         )
     """)
     db.execute("CREATE INDEX IF NOT EXISTS alert_log_sent_at ON alert_log (sent_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS alert_log_token ON alert_log (token_id)")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(alert_log)")}
+    if "peak_bid" not in columns:
+        # Highest best bid seen from the alert until the market left the live list.
+        db.execute("ALTER TABLE alert_log ADD COLUMN peak_bid REAL")
     db.execute("CREATE TABLE IF NOT EXISTS daily_reports (day TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
 
 
@@ -61,6 +75,24 @@ def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at
         """, (token, market.condition_id, sent_at.timestamp(), market.title, market.league, market.line, ask))
 
 
+def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: datetime,
+                     max_age: timedelta = timedelta(hours=6)) -> None:
+    """Raise the stored peak bid of recent unresolved alerts on these tokens.
+
+    Called on every poll with the current best bid per token, so each alert ends up
+    with the highest bid seen while its market stayed live after the alert.
+    """
+    if not bids:
+        return
+    newest, oldest = now.timestamp(), (now - max_age).timestamp()
+    with db:
+        db.executemany("""
+            UPDATE alert_log SET peak_bid = ?
+            WHERE token_id = ? AND sent_at <= ? AND sent_at >= ? AND outcome IS NULL
+              AND (peak_bid IS NULL OR peak_bid < ?)
+        """, [(bid, token, newest, oldest, bid) for token, bid in bids.items()])
+
+
 def day_bounds(day: date, zone: ZoneInfo) -> tuple[float, float]:
     """Return the UTC timestamps of a local calendar day's first and next day's first instant."""
     start = datetime.combine(day, time(0), tzinfo=zone)
@@ -71,10 +103,10 @@ def day_bounds(day: date, zone: ZoneInfo) -> tuple[float, float]:
 def alerts_for_day(db: sqlite3.Connection, day: date, zone: ZoneInfo) -> list[dict]:
     start, end = day_bounds(day, zone)
     rows = db.execute("""
-        SELECT id, token_id, condition_id, sent_at, title, league, line, ask, outcome
+        SELECT id, token_id, condition_id, sent_at, title, league, line, ask, outcome, peak_bid
         FROM alert_log WHERE sent_at >= ? AND sent_at < ? ORDER BY sent_at, id
     """, (start, end)).fetchall()
-    keys = ("id", "token_id", "condition_id", "sent_at", "title", "league", "line", "ask", "outcome")
+    keys = ("id", "token_id", "condition_id", "sent_at", "title", "league", "line", "ask", "outcome", "peak_bid")
     return [dict(zip(keys, row)) for row in rows]
 
 
@@ -137,6 +169,22 @@ def _cents(value: float) -> str:
     return f"{value * 100:+.1f}".rstrip("0").rstrip(".") + "¢"
 
 
+def target_sell_price(peak_bid: float | None) -> float | None:
+    """Return the best price inside the sell window the peak bid allowed, or None."""
+    if peak_bid is None or peak_bid < SELL_TARGET_MIN:
+        return None
+    return min(peak_bid, SELL_TARGET_MAX)
+
+
+def _peak_text(peak_bid: float | None) -> str:
+    sell = target_sell_price(peak_bid)
+    if sell is not None:
+        return f" · 🎯 sell {sell * 100:g}¢"
+    if peak_bid is not None:
+        return f" · top bid {peak_bid * 100:g}¢"
+    return ""
+
+
 def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
     """Build the HTML report text for one day's alerts."""
     won = [a for a in alerts if a["outcome"] == WON]
@@ -145,6 +193,8 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
     matches = len({a["title"] for a in alerts})
     profit = sum(1 - a["ask"] for a in won) - sum(a["ask"] for a in lost)
     staked = sum(a["ask"] for a in won + lost)
+    tracked = [a for a in alerts if a["peak_bid"] is not None]
+    hit = [a for a in tracked if target_sell_price(a["peak_bid"]) is not None]
 
     lines = [
         f"🗓 <b>Daily report · {day.isoformat()}</b>",
@@ -157,6 +207,9 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
                      f"{staked * 100:g}¢ ({profit / staked * 100:+.1f}%)")
     if pending:
         lines.append("Pending alerts are not counted in the result.")
+    if tracked:
+        lines.append(f"🎯 Bid reached {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢: "
+                     f"{len(hit)}/{len(tracked)} alerts")
     lines.append("")
 
     for alert in alerts[:MAX_LISTED_ALERTS]:
@@ -168,7 +221,7 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
         else:
             result = "⏳ pending"
         lines.append(f"• {sent} {html.escape(alert['title'])} · Under {alert['line']:g} "
-                     f"@ {alert['ask'] * 100:g}¢ → {result}")
+                     f"@ {alert['ask'] * 100:g}¢{_peak_text(alert['peak_bid'])} → {result}")
     if len(alerts) > MAX_LISTED_ALERTS:
         lines.append(f"…and {len(alerts) - MAX_LISTED_ALERTS} more")
     return "\n".join(lines)

@@ -47,6 +47,14 @@ If a lookup fails, it retries each minute until 10:00, then sends with those ale
 pending. Results assume one share bought at the alerted ask: a win earns `1 - ask`
 and a loss costs the ask. Pending alerts are excluded from the total.
 
+On every poll, after alerts are logged, `poll_once` passes the best bid of each live
+market to `record_peak_bids`, which raises `alert_log.peak_bid` for unresolved alerts
+on that token sent in the last 6 hours. The report shows `min(peak_bid, 95¢)` as the
+sell price when the peak reached 92¢ (`SELL_TARGET_MIN` / `SELL_TARGET_MAX`), the top
+bid otherwise, and counts the alerts that reached the window. Bids are sampled per
+poll, so spikes between polls are missed; alerts logged before the column existed
+have no peak.
+
 An explicit Telegram failure retries the report on the next check. A sent or
 uncertain report is recorded in `daily_reports` and not repeated. The menu's
 **Daily Report** button switches `RuntimeConfig.daily_report_enabled`; alerts are

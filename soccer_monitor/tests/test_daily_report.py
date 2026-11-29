@@ -13,7 +13,7 @@ import aiohttp
 import bot_ui
 import daily_report
 from config_manager import RuntimeConfig
-from daily_report import record_alert, report_due, send_due_report
+from daily_report import record_alert, record_peak_bids, report_due, send_due_report
 from live_under_monitor import ApiHealth, UnderMarket, poll_once, prepare_alert_history
 from tests.test_live_under_monitor import NOW, MarketAPI, Response
 
@@ -114,6 +114,43 @@ class DailyReportTests(unittest.TestCase):
         self.assertTrue(asyncio.run(send_due_report(offline, self.config, self.db, sender, AFTER_DEADLINE)))
         self.assertIn("⏳ Pending: 3", sender.await_args.args[0])
 
+    def test_report_shows_the_best_sell_price_in_the_target_window(self):
+        api = self.record_day()
+        for line in (2.5, 3.5):
+            record_alert(self.db, f"t{line}", market(line, "c-open", "Ajax vs. PSV"), 0.84, NOW)
+        record_peak_bids(self.db, {"won": 0.97, "lost": 0.93, "open": 0.88, "t2.5": 0.92}, NOW + timedelta(minutes=30))
+        sender = AsyncMock(return_value=True)
+        asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
+        text = sender.await_args.args[0]
+        self.assertIn("🎯 Bid reached 92–95¢: 3/4 alerts", text)
+        self.assertIn("Under 5.5 @ 80¢ · 🎯 sell 95¢ → ✅ +20¢", text)  # capped at the window top
+        self.assertIn("Under 6.5 @ 85¢ · 🎯 sell 93¢ → ❌ -85¢", text)
+        self.assertIn("Under 7.5 @ 84¢ · top bid 88¢ → ⏳ pending", text)
+        self.assertIn("Under 2.5 @ 84¢ · 🎯 sell 92¢", text)
+        self.assertIn("Under 3.5 @ 84¢ → ⏳ pending", text)  # never had a bid
+
+    def test_peak_bid_only_rises_and_ignores_old_or_resolved_alerts(self):
+        record_alert(self.db, "a", market(5.5, "c"), 0.8, NOW)
+        record_alert(self.db, "old", market(6.5, "c"), 0.8, NOW - timedelta(hours=7))
+        record_alert(self.db, "done", market(7.5, "c"), 0.8, NOW)
+        self.db.execute("UPDATE alert_log SET outcome = 'won' WHERE token_id = 'done'")
+        record_alert(self.db, "later", market(4.5, "c"), 0.8, NOW + timedelta(hours=1))
+        for bid in (0.90, 0.94, 0.91):
+            record_peak_bids(self.db, {"a": bid, "old": bid, "done": bid, "later": bid}, NOW)
+        self.assertEqual(dict(self.db.execute("SELECT token_id, peak_bid FROM alert_log")),
+                         {"a": 0.94, "old": None, "done": None, "later": None})
+
+    def test_existing_alert_log_gains_the_peak_column(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("""CREATE TABLE alert_log (id INTEGER PRIMARY KEY, token_id TEXT NOT NULL,
+            condition_id TEXT NOT NULL, sent_at REAL NOT NULL, title TEXT NOT NULL, league TEXT NOT NULL,
+            line REAL NOT NULL, ask REAL NOT NULL, outcome TEXT)""")
+        db.execute("INSERT INTO alert_log VALUES (1, 't', 'c', 0, 'x', 'y', 5.5, 0.8, NULL)")
+        prepare_alert_history(db)
+        prepare_alert_history(db)  # idempotent
+        self.assertEqual(db.execute("SELECT token_id, peak_bid FROM alert_log").fetchall(), [("t", None)])
+        db.close()
+
     def test_long_days_are_truncated(self):
         for minute in range(daily_report.MAX_LISTED_ALERTS + 5):
             record_alert(self.db, "won", market(5.5, "c-won"), 0.80, NOW + timedelta(minutes=minute))
@@ -140,6 +177,21 @@ class AlertLogTests(unittest.TestCase):
             asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW))
             self.assertEqual([row[0] for row in db.execute("SELECT token_id FROM alert_log ORDER BY id")],
                              ["five", "six"])
+
+    def test_poll_tracks_the_highest_bid_after_an_alert(self):
+        with TemporaryDirectory() as tmp, closing(sqlite3.connect(Path(tmp) / "alerts.sqlite3")) as db:
+            config = RuntimeConfig(Path(tmp) / "config.json")
+            prepare_alert_history(db)
+            api = MarketAPI()
+            api.bids = {"five": ["0.78", "0.79", "0"], "seven": ["0.84"]}
+            sender = AsyncMock(return_value=True)
+            asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW))
+            api.bids = {"five": ["0.93"]}
+            asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW + timedelta(minutes=1)))
+            api.bids = {"five": ["0.90"], "six": []}
+            asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW + timedelta(minutes=2)))
+            self.assertEqual(dict(db.execute("SELECT token_id, peak_bid FROM alert_log")),
+                             {"five": 0.93, "six": None})
 
 
 class ReportToggleTests(unittest.TestCase):

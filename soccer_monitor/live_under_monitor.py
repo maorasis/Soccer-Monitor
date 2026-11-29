@@ -1,7 +1,7 @@
 """Poll live full-game Under markets and send initial and manually rearmed alerts.
 
-Alert claims, rearms and the daily report's alert log live in one SQLite file beside
-the config. Prices are fractions of a dollar internally; the control panel accepts cents.
+Alert claims, rearms and the daily report's alert log (including the highest bid seen
+after each alert) live in one SQLite file beside the config. Prices are fractions of a dollar internally; the control panel accepts cents.
 """
 
 import asyncio
@@ -34,7 +34,7 @@ from common import (
     parse_game_total_line,
 )
 from config_manager import RuntimeConfig, UNDER_DEFAULT_THRESHOLDS
-from daily_report import prepare_report_tables, record_alert, run_daily_reports
+from daily_report import prepare_report_tables, record_alert, record_peak_bids, run_daily_reports
 
 logger = logging.getLogger("LiveUnderMonitor")
 EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
@@ -169,6 +169,19 @@ def lowest_ask(book) -> float | None:
     return min(prices, default=None)
 
 
+def highest_bid(book) -> float | None:
+    """Return the highest valid positive-size bid, or None when nobody is bidding."""
+    prices = []
+    for bid in book.get("bids") or []:
+        try:
+            price = float(bid["price"])
+            if 0 < price <= 1 and float(bid["size"]) > 0:
+                prices.append(price)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return max(prices, default=None)
+
+
 async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send_text,
                     health: ApiHealth, now: datetime, snapshot=None) -> None:
     """Fetch markets and books, update the optional UI snapshot, and send alerts.
@@ -241,6 +254,10 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
         else:
             logger.warning("Uncertain Telegram delivery for %s, Under %g. Alert will be skipped on future polls.",
                            market.title, market.line)
+
+    # After this poll's alerts are logged, so an alert's own poll counts toward its peak.
+    bids = {token: bid for token in markets if (bid := highest_bid(books.get(token, {}))) is not None}
+    record_peak_bids(db, bids, now)
 
 
 async def fetch_market_books(session, config, health, now):

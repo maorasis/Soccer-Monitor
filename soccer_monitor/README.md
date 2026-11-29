@@ -19,6 +19,8 @@ The first poll at or below the limit triggers a Telegram alert. Tap **Rearm in 1
 
 On days when at least one alert was sent, the bot sends a summary the next morning at 09:00 in the monitoring timezone. It lists each alert with its time, match, line and ask, and whether the Under won, lost or is still pending. It also totals the result as if one share had been bought at each alerted ask. No report is sent for a day without alerts.
 
+Each alert also shows the highest bid seen after it while the match was live. If that bid reached the 92–95¢ sell window, it is shown as **🎯 sell N¢**, the best price inside that window you could have sold at (a bid above 95¢ counts as 95¢). Otherwise the top bid is shown. The summary counts how many alerts reached the window.
+
 Use **Daily Report** in the bot menu to switch the report off or back on. Alerts are still recorded while it is off. A report missed while it was off is not sent later, except that switching it back on the same day still sends the previous day's report.
 
 ## Setup & Configuration

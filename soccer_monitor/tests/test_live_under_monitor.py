@@ -71,6 +71,7 @@ class MarketAPI:
         self.events[-2]["markets"][0]["question"] = "Arsenal vs. Chelsea: 1st Half O/U 6.5"
         self.events[-1]["markets"][0]["closed"] = True
         self.requested = []
+        self.bids = {}  # token -> bid prices, for peak-bid tracking tests
 
     def get(self, url, *, params):
         if params.get("after_cursor"):
@@ -80,7 +81,8 @@ class MarketAPI:
     def post(self, url, *, json):
         self.requested = [item["token_id"] for item in json]
         return Response([
-            {"asset_id": token, "asks": [{"price": price, "size": "10"} for price in prices]}
+            {"asset_id": token, "asks": [{"price": price, "size": "10"} for price in prices],
+             "bids": [{"price": price, "size": "10"} for price in self.bids.get(token, [])]}
             for token, prices in {
                 "five": ["0.90", "0.80"], "six": ["0.85"], "seven": ["0.851"],
                 "empty": [], "eight-asks": ["0.86"],

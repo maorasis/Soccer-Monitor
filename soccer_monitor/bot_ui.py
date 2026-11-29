@@ -69,16 +69,23 @@ def get_main_menu_kb():
     report = "On" if config.daily_report_enabled else "Off"
     buttons = [
         [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
-        [InlineKeyboardButton(text="⚙️ Edit Thresholds", callback_data="menu_thresholds")],
         [InlineKeyboardButton(text="🏆 Manage Leagues", callback_data="menu_leagues")],
         [InlineKeyboardButton(text="📋 View Thresholds", callback_data="view_thresholds:0")],
         [InlineKeyboardButton(text="⚽ Live Markets", callback_data="live_markets:0")],
-        [InlineKeyboardButton(text="🕒 Monitoring Schedule", callback_data="menu_schedule")],
-        [InlineKeyboardButton(text=f"🔁 Alert Cooldown · {config.alert_cooldown_minutes} min", callback_data="edit_alert_cooldown")],
         [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
-        [InlineKeyboardButton(text="🔔 Send Test Notification", callback_data="test_notification")],
+        [InlineKeyboardButton(text="⚙️ Settings", callback_data="menu_settings")],
+        [InlineKeyboardButton(text="❌ Close", callback_data="menu_close")],
     ]
-    buttons.append([InlineKeyboardButton(text="❌ Close", callback_data="menu_close")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def get_settings_menu_kb():
+    buttons = [
+        [InlineKeyboardButton(text="⚙️ Edit Thresholds", callback_data="menu_thresholds")],
+        [InlineKeyboardButton(text="🕒 Monitoring Schedule", callback_data="menu_schedule")],
+        [InlineKeyboardButton(text=f"🔁 Edit Alert Cooldown · {config.alert_cooldown_minutes} min", callback_data="edit_alert_cooldown")],
+        [InlineKeyboardButton(text="🔔 Send Test Notification", callback_data="test_notification")],
+        [InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def paged_kb(prefix, page, count, page_size):
@@ -97,7 +104,7 @@ def get_thresholds_menu_kb():
         for league, data in SUPPORTED_LEAGUES.items()
     ]
     buttons.append([InlineKeyboardButton(text="🌍 All leagues", callback_data="under_all")])
-    buttons.append([InlineKeyboardButton(text="⬅️ Back", callback_data="menu_main")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def get_under_lines_kb(league: str):
@@ -139,6 +146,12 @@ async def cmd_menu(message: Message, state: FSMContext):
 async def cb_menu_main(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text("🛠 *Soccer Monitor Control Panel*", reply_markup=get_main_menu_kb(), parse_mode="Markdown")
+    await callback.answer()
+
+@router.callback_query(F.data == "menu_settings")
+async def cb_menu_settings(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("⚙️ Settings", reply_markup=get_settings_menu_kb())
     await callback.answer()
 
 @router.callback_query(F.data == "menu_close")
@@ -241,7 +254,10 @@ async def cb_edit_alert_cooldown(callback: CallbackQuery, state: FSMContext):
     await callback.message.edit_text(
         f"Alert cooldown is currently {config.alert_cooldown_minutes} minutes.\n"
         f"Enter a whole number from {MIN_ALERT_COOLDOWN_MINUTES} to {MAX_ALERT_COOLDOWN_MINUTES}, or /cancel.\n"
-        "The new delay appears on future alerts."
+        "The new delay appears on future alerts.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")],
+        ]),
     )
     await callback.answer()
 
@@ -261,7 +277,7 @@ async def process_alert_cooldown(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         f"Cooldown saved. Future alerts will offer a {config.alert_cooldown_minutes}-minute rearm.",
-        reply_markup=get_main_menu_kb(),
+        reply_markup=get_settings_menu_kb(),
     )
 
 
@@ -275,14 +291,23 @@ def schedule_text():
 
 @router.callback_query(F.data == "menu_schedule")
 async def cb_schedule(callback: CallbackQuery):
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✏️ Change schedule", callback_data="edit_schedule")], [InlineKeyboardButton(text="🏠 Main menu", callback_data="menu_main")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Change schedule", callback_data="edit_schedule")],
+        [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")],
+    ])
     await callback.message.edit_text(schedule_text(), reply_markup=kb)
     await callback.answer()
 
 @router.callback_query(F.data == "edit_schedule")
 async def cb_edit_schedule(callback: CallbackQuery, state: FSMContext):
     await state.set_state(BotStates.waiting_for_schedule)
-    await callback.message.edit_text("Send start, end and timezone on one line.\nExample: 14:00 23:00 Asia/Jerusalem\nUse 24-hour times and an IANA timezone such as Europe/London. Overnight windows are supported. Type /cancel to stop.")
+    await callback.message.edit_text(
+        "Send start, end and timezone on one line.\nExample: 14:00 23:00 Asia/Jerusalem\n"
+        "Use 24-hour times and an IANA timezone such as Europe/London. Overnight windows are supported. Type /cancel to stop.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")],
+        ]),
+    )
     await callback.answer()
 
 @router.message(BotStates.waiting_for_schedule)
@@ -300,7 +325,7 @@ async def process_schedule(message: Message, state: FSMContext):
         await message.answer("Could not save the schedule. Try again, or /cancel.")
         return
     await state.clear()
-    await message.answer("✅ Schedule saved. It applies on the next poll.\n\n" + schedule_text(), reply_markup=get_main_menu_kb())
+    await message.answer("✅ Schedule saved. It applies on the next poll.\n\n" + schedule_text(), reply_markup=get_settings_menu_kb())
 
 @router.callback_query(F.data == "test_notification")
 async def cb_test_notification(callback: CallbackQuery):

@@ -88,18 +88,18 @@ class DailyReportTests(unittest.TestCase):
         self.assertIn("Alerts: 3 on 2 matches", text)
         self.assertIn("✅ 1 · ❌ 1 · ⏳ 1 pending", text)
         self.assertIn("P&L -65¢ on 165¢ staked (-39.4%)", text)
-        self.assertIn("<b>Arsenal vs. Chelsea</b> · -65¢\n"
+        self.assertIn("━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b> · -65¢\n"
                       "19:00 U5.5 @ 80¢ → ✅ +20¢\n"
                       "19:05 U6.5 @ 85¢ → ❌ -85¢", text)
-        self.assertIn("<b>Lazio vs. Roma</b>\n19:09 U7.5 @ 84¢ → ⏳", text)
-        self.assertNotIn("By league", text)  # a single league repeats the totals
+        self.assertIn("19:05 U6.5 @ 85¢ → ❌ -85¢\n\n<b>Lazio vs. Roma</b>\n19:09 U7.5 @ 84¢ → ⏳", text)
+        self.assertEqual(text.count("🏆"), 1)
         self.assertEqual(self.db.execute("SELECT outcome FROM alert_log ORDER BY id").fetchall(),
                          [("won",), ("lost",), (None,)])
 
         self.assertFalse(asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT)))
         self.assertEqual(sender.await_count, 1)
 
-    def test_report_groups_matches_and_summarises_leagues(self):
+    def test_report_groups_matches_by_league(self):
         api = self.record_day()
         serie_a = UnderMarket("Serie A", 5.5, "Inter vs. Genoa - More Markets", "slug", "0-0", "c-inter")
         record_alert(self.db, "inter", serie_a, 0.85, NOW - timedelta(hours=1))
@@ -110,9 +110,9 @@ class DailyReportTests(unittest.TestCase):
         asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
         text = sender.await_args.args[0]
         self.assertNotIn("More Markets", text)
-        self.assertIn("<b>By league</b>\nSerie A: ✅ 1 ❌ 0 · +15¢\nPremier League: ✅ 2 ❌ 1 · -55¢", text)
-        # Matches follow their first alert; later alerts on a match join its block.
-        self.assertLess(text.index("Inter vs. Genoa"), text.index("Arsenal vs. Chelsea"))
+        # Leagues and matches follow their first alert; later alerts join their match.
+        self.assertIn("━━ 🏆 <b>Serie A</b> ━━\n<b>Inter vs. Genoa</b> · +15¢\n18:00 U5.5 @ 85¢ → ✅ +15¢\n\n"
+                      "━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b> · -55¢\n", text)
         self.assertIn("19:05 U6.5 @ 85¢ → ❌ -85¢\n19:20 U5.5 @ 90¢ → ✅ +10¢", text)
         self.assertEqual(text.count("Arsenal vs. Chelsea"), 1)
 

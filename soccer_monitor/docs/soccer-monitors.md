@@ -55,9 +55,8 @@ the top bid otherwise, and counts the alerts that reached the window. Bids are s
 poll, so spikes between polls are missed; alerts logged before the column existed
 have no peak.
 
-`format_report` groups alerts by match name with the " - More Markets" suffix removed
-(`clean_title`), in order of each match's first alert, and adds a per-league summary
-when there is more than one league. Matches are listed until the text nears 4000
+`format_report` groups alerts by league, then by match name with the " - More Markets"
+suffix removed (`clean_title`), each in order of its first alert. Matches are listed until the text nears 4000
 characters (`MAX_MESSAGE_CHARS`); the rest are counted in a closing "…and N more" line.
 
 An explicit Telegram failure retries the report on the next check. A sent or

@@ -5,7 +5,7 @@ morning at REPORT_TIME, and only when at least one alert was delivered that day.
 Telegram menu can switch the report off; alerts are still recorded while it is off, and
 switching it back on before the next morning's run sends the report for the previous day.
 
-Alerts are listed grouped by match, after a summary of the day and of each league.
+After the day's totals, alerts are listed grouped by league, then by match.
 
 Outcomes come from Polymarket's CLOB market endpoint, which marks the winning token once
 a market resolves. Results are counted per alert, as if one share had been bought at the
@@ -206,15 +206,6 @@ def _result(alerts: list[dict]) -> float:
                for a in alerts if a["outcome"] in (WON, LOST))
 
 
-def _record(alerts: list[dict]) -> str:
-    won = sum(a["outcome"] == WON for a in alerts)
-    lost = sum(a["outcome"] == LOST for a in alerts)
-    text = f"✅ {won} ❌ {lost}"
-    if won + lost:
-        text += f" · {_cents(_result(alerts))}"
-    return text
-
-
 def _group(alerts: list[dict], key) -> dict[str, list[dict]]:
     groups: dict[str, list[dict]] = {}
     for alert in alerts:
@@ -234,7 +225,7 @@ def _alert_line(alert: dict, zone: ZoneInfo) -> str:
 
 
 def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
-    """Build the HTML report text for one day's alerts, grouped by match."""
+    """Build the HTML report text for one day's alerts, grouped by league and match."""
     won = [a for a in alerts if a["outcome"] == WON]
     lost = [a for a in alerts if a["outcome"] == LOST]
     pending = len(alerts) - len(won) - len(lost)
@@ -256,21 +247,23 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
         lines.append(f"🎯 Exit at {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢ possible: "
                      f"{len(hit)}/{len(tracked)} alerts")
 
-    leagues = _group(alerts, lambda a: a["league"] or "Other")
-    if len(leagues) > 1:
-        lines += ["", "<b>By league</b>"]
-        ordered = sorted(leagues.items(), key=lambda item: (-_result(item[1]), item[0]))
-        lines += [f"{html.escape(name)}: {_record(group)}" for name, group in ordered]
+    # Leagues, and the matches inside each league, follow the order of their first alert.
+    blocks = []
+    for league, league_alerts in _group(alerts, lambda a: a["league"] or "Other").items():
+        heading = ["", f"━━ 🏆 <b>{html.escape(league)}</b> ━━"]
+        for title, group in _group(league_alerts, lambda a: clean_title(a["title"])).items():
+            header = f"<b>{html.escape(title)}</b>"
+            if any(a["outcome"] in (WON, LOST) for a in group):
+                header += f" · {_cents(_result(group))}"
+            body = [header] + [_alert_line(alert, zone) for alert in group]
+            blocks.append((group, (heading or [""]) + body))
+            heading = None
 
-    budget = MAX_MESSAGE_CHARS - len("\n".join(lines))
+    budget = MAX_MESSAGE_CHARS - TRUNCATION_RESERVE - len("\n".join(lines))
     left_alerts, left_matches = len(alerts), len(matches)
-    for title, group in matches.items():
-        header = f"<b>{html.escape(title)}</b>"
-        if any(a["outcome"] in (WON, LOST) for a in group):
-            header += f" · {_cents(_result(group))}"
-        block = ["", header] + [_alert_line(alert, zone) for alert in group]
+    for group, block in blocks:
         size = len("\n".join(block)) + 1
-        if size > budget - TRUNCATION_RESERVE:
+        if size > budget:
             break
         lines += block
         budget -= size

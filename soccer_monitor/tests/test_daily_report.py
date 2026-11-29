@@ -88,7 +88,7 @@ class DailyReportTests(unittest.TestCase):
         self.assertIn("Alerts: 3 on 2 matches", text)
         self.assertIn("✅ 1 · ❌ 1 · ⏳ 1 pending", text)
         self.assertIn("P&L -65¢ on 165¢ staked (-39.4%)", text)
-        self.assertIn("━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b> · -65¢\n"
+        self.assertIn("━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b>\n"
                       "19:00 U5.5 @ 80¢ → ✅ +20¢\n"
                       "19:05 U6.5 @ 85¢ → ❌ -85¢", text)
         self.assertIn("19:05 U6.5 @ 85¢ → ❌ -85¢\n\n<b>Lazio vs. Roma</b>\n19:09 U7.5 @ 84¢ → ⏳", text)
@@ -111,8 +111,8 @@ class DailyReportTests(unittest.TestCase):
         text = sender.await_args.args[0]
         self.assertNotIn("More Markets", text)
         # Leagues and matches follow their first alert; later alerts join their match.
-        self.assertIn("━━ 🏆 <b>Serie A</b> ━━\n<b>Inter vs. Genoa</b> · +15¢\n18:00 U5.5 @ 85¢ → ✅ +15¢\n\n"
-                      "━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b> · -55¢\n", text)
+        self.assertIn("━━ 🏆 <b>Serie A</b> ━━\n<b>Inter vs. Genoa</b>\n18:00 U5.5 @ 85¢ → ✅ +15¢\n\n"
+                      "━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b>\n", text)
         self.assertIn("19:05 U6.5 @ 85¢ → ❌ -85¢\n19:20 U5.5 @ 90¢ → ✅ +10¢", text)
         self.assertEqual(text.count("Arsenal vs. Chelsea"), 1)
 
@@ -144,7 +144,7 @@ class DailyReportTests(unittest.TestCase):
         self.assertIn("🎯 Exit at 92–95¢ possible: 3/4 alerts", text)
         self.assertIn("U5.5 @ 80¢ → ✅ +20¢ · 🎯 95¢", text)  # capped at the window top
         self.assertIn("U6.5 @ 85¢ → ❌ -85¢ · 🎯 93¢", text)
-        self.assertIn("U7.5 @ 84¢ → ⏳ · 🎯 ✗ 88¢", text)  # never reached the window
+        self.assertTrue(text.endswith("U7.5 @ 84¢ → ⏳ · ✗"))  # never reached the window
         self.assertIn("U2.5 @ 84¢ → ⏳ · 🎯 92¢", text)
         self.assertIn("U3.5 @ 84¢ → ⏳\n", text)  # never had a bid
 

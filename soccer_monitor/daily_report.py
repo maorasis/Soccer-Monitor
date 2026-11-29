@@ -13,7 +13,7 @@ alerted ask: a win earns 1 - ask and a loss costs the ask.
 
 The monitor also stores the highest best bid seen after each alert while the market was
 live. The report shows the best price inside the 92–95¢ sell window that bid allowed,
-or ✗ with the top bid when it never reached the window. Bids are sampled once per poll, so a
+or ✗ when it never reached the window. Bids are sampled once per poll, so a
 spike between polls can be missed.
 """
 
@@ -191,13 +191,13 @@ def target_sell_price(peak_bid: float | None) -> float | None:
 
 
 def _exit_text(peak_bid: float | None) -> str:
-    """The best exit inside the sell window, ✗ with the top bid when it was out of reach."""
+    """The best exit inside the sell window, or ✗ when the bid never reached it."""
     if peak_bid is None:
         return ""  # not tracked: alerts logged before bids were recorded
     sell = target_sell_price(peak_bid)
     if sell is not None:
         return f" · 🎯 {_price(sell)}"
-    return f" · 🎯 ✗ {_price(peak_bid)}"
+    return " · ✗"
 
 
 def _result(alerts: list[dict]) -> float:
@@ -252,10 +252,7 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
     for league, league_alerts in _group(alerts, lambda a: a["league"] or "Other").items():
         heading = ["", f"━━ 🏆 <b>{html.escape(league)}</b> ━━"]
         for title, group in _group(league_alerts, lambda a: clean_title(a["title"])).items():
-            header = f"<b>{html.escape(title)}</b>"
-            if any(a["outcome"] in (WON, LOST) for a in group):
-                header += f" · {_cents(_result(group))}"
-            body = [header] + [_alert_line(alert, zone) for alert in group]
+            body = [f"<b>{html.escape(title)}</b>"] + [_alert_line(alert, zone) for alert in group]
             blocks.append((group, (heading or [""]) + body))
             heading = None
 

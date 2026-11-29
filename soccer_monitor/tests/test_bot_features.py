@@ -31,20 +31,22 @@ class BotFeatureTests(unittest.TestCase):
         return SimpleNamespace(data=data, message=SimpleNamespace(edit_text=AsyncMock()), answer=AsyncMock())
 
     def test_settings_actions_are_reachable_from_the_settings_submenu(self):
-        actions = {"menu_thresholds", "menu_schedule", "edit_alert_cooldown", "test_notification"}
+        actions = ["menu_schedule", "edit_alert_cooldown", "toggle_daily_report", "test_notification"]
         main_menu = bot_ui.get_main_menu_kb()
-        main_actions = {button.callback_data for row in main_menu.inline_keyboard for button in row}
+        main_actions = [row[0].callback_data for row in main_menu.inline_keyboard]
         self.assertIn("menu_settings", main_actions)
-        self.assertTrue(actions.isdisjoint(main_actions))
+        self.assertTrue(set(actions).isdisjoint(main_actions))
+        self.assertEqual(main_actions[main_actions.index("menu_leagues") - 1], "menu_thresholds")
 
         callback = self.callback("menu_settings")
         state = AsyncMock()
         asyncio.run(bot_ui.cb_menu_settings(callback, state))
         settings = callback.message.edit_text.await_args.kwargs["reply_markup"]
         self.assertEqual(
-            {button.callback_data for row in settings.inline_keyboard for button in row},
-            actions | {"menu_main"},
+            [row[0].callback_data for row in settings.inline_keyboard],
+            actions + ["menu_main"],
         )
+        self.assertEqual(settings.inline_keyboard[1][0].text, "❄️ Edit Cooldown")
         state.clear.assert_awaited_once()
 
     def test_threshold_view_identifies_custom_values_and_disabled_leagues(self):

@@ -66,23 +66,23 @@ class BotStates(StatesGroup):
     waiting_for_alert_cooldown = State()
 
 def get_main_menu_kb():
-    report = "On" if config.daily_report_enabled else "Off"
     buttons = [
         [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
+        [InlineKeyboardButton(text="⚙️ Edit Thresholds", callback_data="menu_thresholds")],
         [InlineKeyboardButton(text="🏆 Manage Leagues", callback_data="menu_leagues")],
         [InlineKeyboardButton(text="📋 View Thresholds", callback_data="view_thresholds:0")],
         [InlineKeyboardButton(text="⚽ Live Markets", callback_data="live_markets:0")],
-        [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
         [InlineKeyboardButton(text="⚙️ Settings", callback_data="menu_settings")],
         [InlineKeyboardButton(text="❌ Close", callback_data="menu_close")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def get_settings_menu_kb():
+    report = "On" if config.daily_report_enabled else "Off"
     buttons = [
-        [InlineKeyboardButton(text="⚙️ Edit Thresholds", callback_data="menu_thresholds")],
         [InlineKeyboardButton(text="🕒 Monitoring Schedule", callback_data="menu_schedule")],
-        [InlineKeyboardButton(text=f"🔁 Edit Alert Cooldown · {config.alert_cooldown_minutes} min", callback_data="edit_alert_cooldown")],
+        [InlineKeyboardButton(text="❄️ Edit Cooldown", callback_data="edit_alert_cooldown")],
+        [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
         [InlineKeyboardButton(text="🔔 Send Test Notification", callback_data="test_notification")],
         [InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")],
     ]
@@ -104,7 +104,7 @@ def get_thresholds_menu_kb():
         for league, data in SUPPORTED_LEAGUES.items()
     ]
     buttons.append([InlineKeyboardButton(text="🌍 All leagues", callback_data="under_all")])
-    buttons.append([InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def get_under_lines_kb(league: str):
@@ -344,7 +344,7 @@ async def cb_toggle_daily_report(callback: CallbackQuery):
     if not config.set_daily_report(enabled):
         await callback.answer("Could not save the setting. Try again.", show_alert=True)
         return
-    await callback.message.edit_reply_markup(reply_markup=get_main_menu_kb())
+    await callback.message.edit_text("⚙️ Settings", reply_markup=get_settings_menu_kb())
     if enabled:
         await callback.answer("Daily report on. It is sent only on days with alerts.", show_alert=True)
     else:

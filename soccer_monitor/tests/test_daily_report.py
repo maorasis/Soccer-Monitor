@@ -202,12 +202,13 @@ class ReportToggleTests(unittest.TestCase):
             previous = bot_ui.config
             bot_ui.config = config
             try:
-                labels = lambda: [row[0].text for row in bot_ui.get_main_menu_kb().inline_keyboard]
-                self.assertIn("🗓 Daily Report · On", labels())
-                callback = SimpleNamespace(message=SimpleNamespace(edit_reply_markup=AsyncMock()), answer=AsyncMock())
+                self.assertIn("🗓 Daily Report · On", [row[0].text for row in bot_ui.get_settings_menu_kb().inline_keyboard])
+                callback = SimpleNamespace(message=SimpleNamespace(edit_text=AsyncMock()), answer=AsyncMock())
                 asyncio.run(bot_ui.cb_toggle_daily_report(callback))
                 self.assertFalse(RuntimeConfig(path).daily_report_enabled)
-                self.assertIn("🗓 Daily Report · Off", labels())
+                edit = callback.message.edit_text.await_args
+                self.assertIn("Settings", edit.args[0])
+                self.assertIn("🗓 Daily Report · Off", [row[0].text for row in edit.kwargs["reply_markup"].inline_keyboard])
                 self.assertIn("Daily report off", callback.answer.await_args.args[0])
 
                 asyncio.run(bot_ui.cb_toggle_daily_report(callback))

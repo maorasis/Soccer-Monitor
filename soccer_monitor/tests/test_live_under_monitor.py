@@ -137,6 +137,21 @@ class LiveUnderMonitorTests(unittest.TestCase):
                 self.assertTrue(config.monitoring_active(datetime(2026, month, 15, 22 - offset, 59, tzinfo=timezone.utc)))
                 self.assertFalse(config.monitoring_active(datetime(2026, month, 15, 23 - offset, tzinfo=timezone.utc)))
 
+    def test_alert_text_drops_more_markets_and_full_game(self):
+        with TemporaryDirectory() as tmp:
+            config = RuntimeConfig(Path(tmp) / "config.json")
+            api = MarketAPI()
+            api.events = [event(5.5, "five", title="Arsenal vs. Chelsea - More Markets")]
+            sender = AsyncMock(return_value=True)
+            with closing(sqlite3.connect(Path(tmp) / "alerts.sqlite3")) as db:
+                prepare_alert_history(db)
+                asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW))
+            text = sender.await_args.args[0]
+            self.assertIn("⚽ <b>Arsenal vs. Chelsea</b>\n", text)
+            self.assertIn("📊 Under 5.5 goals\n", text)
+            self.assertNotIn("More Markets", text)
+            self.assertNotIn("Full game", text)
+
     def test_uefa_nations_league_markets_are_included(self):
         with TemporaryDirectory() as tmp:
             config = RuntimeConfig(Path(tmp) / "config.json")

@@ -34,7 +34,7 @@ from common import (
     parse_game_total_line,
 )
 from config_manager import RuntimeConfig, UNDER_DEFAULT_THRESHOLDS
-from daily_report import prepare_report_tables, record_alert, record_peak_bids, run_daily_reports
+from daily_report import clean_title, prepare_report_tables, record_alert, record_peak_bids, run_daily_reports
 
 logger = logging.getLogger("LiveUnderMonitor")
 EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
@@ -226,9 +226,9 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
 
         message = (
             f"🚨 <b>LIVE UNDER PRICE ALERT</b>\n\n"
-            f"⚽ <b>{html.escape(market.title)}</b>\n"
+            f"⚽ <b>{html.escape(clean_title(market.title))}</b>\n"
             f"🏆 {html.escape(market.league)}\n"
-            f"📊 Full game · Under {market.line:g} goals\n"
+            f"📊 Under {market.line:g} goals\n"
             f"💰 Lowest ask: {price * 100:g}¢ · Limit: {threshold * 100:g}¢\n"
         )
         if market.score:

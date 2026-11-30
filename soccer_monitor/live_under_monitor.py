@@ -8,6 +8,8 @@ import asyncio
 import html
 import json
 import logging
+import math
+import re
 import signal
 import sqlite3
 import time
@@ -41,6 +43,7 @@ EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
 BOOKS_URL = "https://clob.polymarket.com/books"
 MAX_MATCH_AGE = timedelta(hours=4)
 POLL_INTERVAL_SECONDS = 15
+MAX_FAIR_VALUE_SPREAD = 0.10
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class UnderMarket:
     score: str
     # Identifies the market at Polymarket; the daily report looks up its outcome by it.
     condition_id: str = ""
+    elapsed: str = ""
 
 
 def prepare_alert_history(db: sqlite3.Connection) -> None:
@@ -145,8 +149,9 @@ async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> d
                 except (KeyError, ValueError):
                     continue
 
-                markets[token] = UnderMarket(league, line, event["title"], event["slug"], event.get("score") or "",
-                                             str(market.get("conditionId") or ""))
+                markets[token] = UnderMarket(league, line, event["title"], event["slug"], str(event.get("score") or ""),
+                                             str(market.get("conditionId") or ""),
+                                             elapsed=str(event.get("elapsed") or "").strip())
 
         cursor = page.get("next_cursor")
         if not cursor:
@@ -180,6 +185,71 @@ def highest_bid(book) -> float | None:
         except (KeyError, TypeError, ValueError):
             continue
     return max(prices, default=None)
+
+
+def poisson_under(max_goals: int, expected_goals: float) -> float:
+    """Probability of at most max_goals additional goals."""
+    term = total = math.exp(-expected_goals)
+    for goals in range(1, max_goals + 1):
+        term *= expected_goals / goals
+        total += term
+    return total
+
+
+def implied_goals(max_goals: int, probability: float) -> float:
+    """Invert the Under probability, which falls as expected goals rise."""
+    if probability == 1:
+        return 0.0
+    low, high = 0.0, 8.0
+    while poisson_under(max_goals, high) > probability:
+        high *= 2
+    for _ in range(40):
+        middle = (low + high) / 2
+        if poisson_under(max_goals, middle) > probability:
+            low = middle
+        else:
+            high = middle
+    return (low + high) / 2
+
+
+def estimate_fair_value(target: UnderMarket, markets, books) -> float | None:
+    score = re.fullmatch(r"\s*([0-9]{1,2})\s*[-–:]\s*([0-9]{1,2})\s*", target.score)
+    if not score:
+        return None
+    scored = sum(map(int, score.groups()))
+    remaining = int(target.line) - scored
+    if remaining < 0:
+        return None
+
+    references = {}
+    for token, market in markets.items():
+        max_goals = int(market.line) - scored
+        if market.slug != target.slug or market.line == target.line or max_goals < 0 or market.score != target.score:
+            continue
+        book = books.get(token, {})
+        bid, ask = highest_bid(book), lowest_ask(book)
+        if bid is None or ask is None or bid >= ask or ask - bid > MAX_FAIR_VALUE_SPREAD + 1e-9:
+            continue
+        if market.line in references:
+            return None  # Ambiguous reference market for this line.
+        references[market.line] = (max_goals, bid, ask)
+    if len(references) < 2:
+        return None
+
+    # Each bid/ask pair bounds lambda in reverse price order. A shared lambda
+    # must explain every reference within its quoted spread.
+    lower, upper = 0.0, math.inf
+    weighted_goals = total_weight = 0.0
+    for max_goals, bid, ask in references.values():
+        lower = max(lower, implied_goals(max_goals, ask))
+        upper = min(upper, implied_goals(max_goals, bid))
+        weight = 1 / max(ask - bid, 0.001)
+        weighted_goals += weight * implied_goals(max_goals, (bid + ask) / 2)
+        total_weight += weight
+    if lower > upper + 1e-9:
+        return None
+    expected_goals = max(lower, min(upper, weighted_goals / total_weight))
+    return poisson_under(remaining, expected_goals)
 
 
 async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send_text,
@@ -231,8 +301,23 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
             f"📊 Under {market.line:g} goals\n"
             f"💰 Lowest ask: {price * 100:g}¢ · Limit: {threshold * 100:g}¢\n"
         )
+        if config.fair_value_enabled:
+            fair_value = estimate_fair_value(market, markets, books)
+            if fair_value is None:
+                message += "📈 Fair Value: unavailable\n"
+            else:
+                if math.isclose(price, fair_value, rel_tol=0, abs_tol=1e-9):
+                    indicator = "➖"
+                else:
+                    indicator = "🟢⬆️" if price < fair_value else "❌"
+                message += f"📈 Fair Value: {fair_value * 100:.1f}¢ vs ask: {price * 100:g}¢ {indicator}\n"
+        match_details = []
         if market.score:
-            message += f"🎯 Score: {html.escape(market.score)}\n"
+            match_details.append(f"🎯 Score: {html.escape(market.score)}")
+        if market.elapsed:
+            match_details.append(f"⏱ Match time: {html.escape(market.elapsed)}")
+        if match_details:
+            message += " · ".join(match_details) + "\n"
         message += f"🔗 https://polymarket.com/event/{html.escape(market.slug)}"
         markup = {"inline_keyboard": [[{
             "text": f"Rearm in {cooldown} min",

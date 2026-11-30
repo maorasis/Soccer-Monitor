@@ -137,11 +137,12 @@ class LiveUnderMonitorTests(unittest.TestCase):
                 self.assertTrue(config.monitoring_active(datetime(2026, month, 15, 22 - offset, 59, tzinfo=timezone.utc)))
                 self.assertFalse(config.monitoring_active(datetime(2026, month, 15, 23 - offset, tzinfo=timezone.utc)))
 
-    def test_alert_text_drops_more_markets_and_full_game(self):
+    def test_alert_text_shows_match_time_without_more_markets_or_full_game(self):
         with TemporaryDirectory() as tmp:
             config = RuntimeConfig(Path(tmp) / "config.json")
             api = MarketAPI()
-            api.events = [event(5.5, "five", title="Arsenal vs. Chelsea - More Markets")]
+            api.events = [event(5.5, "five", title="Arsenal vs. Chelsea - More Markets",
+                                elapsed="90+3'", score="1-1")]
             sender = AsyncMock(return_value=True)
             with closing(sqlite3.connect(Path(tmp) / "alerts.sqlite3")) as db:
                 prepare_alert_history(db)
@@ -149,8 +150,49 @@ class LiveUnderMonitorTests(unittest.TestCase):
             text = sender.await_args.args[0]
             self.assertIn("⚽ <b>Arsenal vs. Chelsea</b>\n", text)
             self.assertIn("📊 Under 5.5 goals\n", text)
+            self.assertIn("🎯 Score: 1-1 · ⏱ Match time: 90+3&#x27;\n", text)
             self.assertNotIn("More Markets", text)
             self.assertNotIn("Full game", text)
+
+    def test_fair_value_uses_other_lines_from_the_same_poll(self):
+        with TemporaryDirectory() as tmp:
+            config = RuntimeConfig(Path(tmp) / "config.json")
+            api = MarketAPI()
+            api.events = [event(line, token, score="3-1") for line, token in
+                          [(5.5, "five"), (6.5, "six"), (7.5, "seven")]]
+            quotes = {"five": (0.40, 0.41), "six": (0.67, 0.68), "seven": (0.85, 0.86)}
+            for line in (5.5, 6.5, 7.5):
+                config.set_under_threshold("Premier League", line, .90)
+
+            def post(url, *, json):
+                return Response([
+                    {"asset_id": token, "asks": [{"price": ask, "size": 10}],
+                     "bids": [{"price": bid, "size": 10}]}
+                    for token, (bid, ask) in quotes.items()
+                ])
+
+            with patch.object(api, "post", side_effect=post) as fetch_books:
+                for six_quote, seven_quote, expected in [
+                    ((.67, .68), (.85, .86), "Fair Value: 67.5¢ vs ask: 68¢ ❌"),
+                    ((.62, .63), (.85, .86), "Fair Value: 67.5¢ vs ask: 63¢ 🟢⬆️"),
+                    ((.67, .68), (.70, .71), "Fair Value: unavailable"),
+                ]:
+                    quotes["six"] = six_quote
+                    quotes["seven"] = seven_quote
+                    sender = AsyncMock(return_value=True)
+                    with closing(sqlite3.connect(":memory:")) as db:
+                        prepare_alert_history(db)
+                        asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW))
+                    messages = [call.args[0] for call in sender.await_args_list]
+                    self.assertEqual(len(messages), 3)
+                    under_six = next(message for message in messages if "Under 6.5" in message)
+                    self.assertIn(expected, under_six)
+                    if six_quote == (.67, .68) and seven_quote == (.85, .86):
+                        for message in messages:
+                            rows = message.splitlines()
+                            ask_row = next(i for i, row in enumerate(rows) if "Lowest ask:" in row)
+                            self.assertRegex(rows[ask_row + 1], r"Fair Value: [\d.]+¢ vs ask: [\d.]+¢ (?:🟢⬆️|❌)$")
+                self.assertEqual(fetch_books.call_count, 3)
 
     def test_uefa_nations_league_markets_are_included(self):
         with TemporaryDirectory() as tmp:
@@ -181,6 +223,7 @@ class LiveUnderMonitorTests(unittest.TestCase):
             self.assertEqual(api.requested, ["five", "six", "seven", "empty", "eight-asks"])
             self.assertEqual(sender.await_count, 2)
             self.assertIn("Under 5.5", sender.await_args_list[0].args[0])
+            self.assertNotIn("Match time:", sender.await_args_list[0].args[0])
             self.assertIn("Under 6.5", sender.await_args_list[1].args[0])
 
             config.set_under_threshold("Premier League", 7.5, 0.855)

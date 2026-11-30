@@ -79,6 +79,7 @@ class RuntimeConfig:
         self.monitor_timezone = "Asia/Jerusalem"
         self.alert_cooldown_minutes = DEFAULT_ALERT_COOLDOWN_MINUTES
         self.daily_report_enabled = True
+        self.fair_value_enabled = True
         self.load()
 
     def load(self):
@@ -99,6 +100,9 @@ class RuntimeConfig:
                 report = data.get("daily_report_enabled", True)
                 if type(report) is bool:
                     self.daily_report_enabled = report
+                fair_value = data.get("fair_value_enabled", True)
+                if type(fair_value) is bool:
+                    self.fair_value_enabled = fair_value
                 schedule = data.get("monitor_schedule", {})
                 try:
                     self._validate_schedule(schedule.get("start", "14:00"), schedule.get("end", "23:00"), schedule.get("timezone", "Asia/Jerusalem"))
@@ -120,6 +124,7 @@ class RuntimeConfig:
             "monitor_schedule": {"start": self.monitor_start, "end": self.monitor_end, "timezone": self.monitor_timezone},
             "alert_cooldown_minutes": self.alert_cooldown_minutes,
             "daily_report_enabled": self.daily_report_enabled,
+            "fair_value_enabled": self.fair_value_enabled,
         }
         if self.under_thresholds:
             data["under_thresholds"] = self.under_thresholds
@@ -169,6 +174,14 @@ class RuntimeConfig:
         if self.save():
             return True
         self.daily_report_enabled = previous
+        return False
+
+    def set_fair_value(self, enabled: bool) -> bool:
+        previous = self.fair_value_enabled
+        self.fair_value_enabled = enabled
+        if self.save():
+            return True
+        self.fair_value_enabled = previous
         return False
 
     @staticmethod

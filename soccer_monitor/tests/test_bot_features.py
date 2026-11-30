@@ -31,7 +31,7 @@ class BotFeatureTests(unittest.TestCase):
         return SimpleNamespace(data=data, message=SimpleNamespace(edit_text=AsyncMock()), answer=AsyncMock())
 
     def test_settings_actions_are_reachable_from_the_settings_submenu(self):
-        actions = ["menu_schedule", "edit_alert_cooldown", "toggle_daily_report", "test_notification"]
+        actions = ["menu_schedule", "edit_alert_cooldown", "toggle_daily_report", "toggle_fair_value", "test_notification"]
         main_menu = bot_ui.get_main_menu_kb()
         main_actions = [row[0].callback_data for row in main_menu.inline_keyboard]
         self.assertIn("menu_settings", main_actions)
@@ -48,6 +48,22 @@ class BotFeatureTests(unittest.TestCase):
         )
         self.assertEqual(settings.inline_keyboard[1][0].text, "❄️ Edit Cooldown")
         state.clear.assert_awaited_once()
+
+    def test_fair_value_switch_is_persisted_and_applies_to_alerts(self):
+        callback = self.callback("toggle_fair_value")
+        asyncio.run(bot_ui.cb_toggle_fair_value(callback))
+        settings = callback.message.edit_text.await_args.kwargs["reply_markup"]
+        self.assertIn("📈 Fair Value · Off", [row[0].text for row in settings.inline_keyboard])
+        reloaded = RuntimeConfig(self.path)
+        self.assertFalse(reloaded.fair_value_enabled)
+        sender = AsyncMock(return_value=True)
+        with sqlite3.connect(":memory:") as db:
+            prepare_alert_history(db)
+            asyncio.run(poll_once(MarketAPI(), reloaded, db, sender, ApiHealth(), NOW))
+        self.assertGreater(sender.await_count, 0)
+        self.assertTrue(all("Fair Value" not in call.args[0] for call in sender.await_args_list))
+        asyncio.run(bot_ui.cb_toggle_fair_value(callback))
+        self.assertTrue(RuntimeConfig(self.path).fair_value_enabled)
 
     def test_threshold_view_identifies_custom_values_and_disabled_leagues(self):
         self.config.set_under_threshold("La Liga", 5.5, .75)

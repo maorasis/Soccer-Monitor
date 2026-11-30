@@ -79,10 +79,12 @@ def get_main_menu_kb():
 
 def get_settings_menu_kb():
     report = "On" if config.daily_report_enabled else "Off"
+    fair_value = "On" if config.fair_value_enabled else "Off"
     buttons = [
         [InlineKeyboardButton(text="🕒 Monitoring Schedule", callback_data="menu_schedule")],
         [InlineKeyboardButton(text="❄️ Edit Cooldown", callback_data="edit_alert_cooldown")],
         [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
+        [InlineKeyboardButton(text=f"📈 Fair Value · {fair_value}", callback_data="toggle_fair_value")],
         [InlineKeyboardButton(text="🔔 Send Test Notification", callback_data="test_notification")],
         [InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")],
     ]
@@ -336,6 +338,16 @@ async def cb_test_notification(callback: CallbackQuery):
     result = await test_sender("🔔 <b>Test notification</b>\nYour Soccer Monitor notification channel is working.")
     status = "Test notification sent." if result is True else ("Delivery was uncertain. Check your messages." if result is None else "Test notification failed. Check Telegram settings and status.")
     await callback.answer(status, show_alert=True)
+
+@router.callback_query(F.data == "toggle_fair_value")
+async def cb_toggle_fair_value(callback: CallbackQuery):
+    enabled = not config.fair_value_enabled
+    if not config.set_fair_value(enabled):
+        await callback.answer("Could not save the setting. Try again.", show_alert=True)
+        return
+    await callback.message.edit_text("⚙️ Settings", reply_markup=get_settings_menu_kb())
+    await callback.answer()
+
 
 @router.callback_query(F.data == "toggle_daily_report")
 async def cb_toggle_daily_report(callback: CallbackQuery):

@@ -35,7 +35,7 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in the soccer monitor’s `socce
 4. Choose an Under line.
 5. Enter the limit in cents, for example `80`.
 
-**Manage Leagues** controls which leagues the monitor checks, including Portugal's Primeira Liga and the Dutch Eredivisie. A new installation enables both by default; an existing `config_state.json` keeps its saved league list, so enable them in **Manage Leagues**. League selections and limits are saved in `config_state.json` and apply without a restart.
+**Manage Leagues** controls which leagues the monitor checks, including Portugal's Primeira Liga, the Dutch Eredivisie and the Israeli Premier League. A new installation enables all three by default; an existing `config_state.json` keeps its saved league list, so enable them in **Manage Leagues**. League selections and limits are saved in `config_state.json` and apply without a restart.
 
 The main menu also offers **View Thresholds**, including defaults and custom values, and **Live Markets**, showing only active games in enabled leagues whose freshly fetched asks are at or below their current limits. Markets above the limit or without an ask are hidden. The timestamp indicates when prices were fetched; opening the view does not send market alerts. **Send Test Notification** checks the configured alert delivery channel without creating a market alert.
 

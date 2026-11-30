@@ -16,8 +16,8 @@ class LeagueMatchingTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_portuguese_and_dutch_leagues_are_supported_and_enabled_by_default(self):
-        for league in ("Primeira Liga", "Eredivisie"):
+    def test_portuguese_dutch_and_israeli_leagues_are_supported_and_enabled_by_default(self):
+        for league in ("Primeira Liga", "Eredivisie", "Israeli Premier League"):
             self.assertIn(league, SUPPORTED_LEAGUES)
             self.assertIn(league, DEFAULT_ACTIVE_LEAGUES)
 
@@ -25,7 +25,9 @@ class LeagueMatchingTests(unittest.TestCase):
         expected = {
             "Primeira Liga": "Primeira Liga", "Liga Portugal": "Primeira Liga", "POR": "Primeira Liga",
             "Eredivisie": "Eredivisie", "ere": "Eredivisie",
-            "Portugal": "", "Netherlands": "", "Soccer": "",
+            "Israeli Premier League": "Israeli Premier League", "ISR": "Israeli Premier League",
+            "Ligat Ha'Al": "Israeli Premier League",
+            "Portugal": "", "Netherlands": "", "Israel": "", "Premier League": "Premier League", "Soccer": "",
         }
         for label, league in expected.items():
             with self.subTest(label=label):
@@ -36,10 +38,12 @@ class LeagueMatchingTests(unittest.TestCase):
         api.events = [
             event(5.5, "porto", tags=[{"label": "Soccer"}, {"label": "Primeira Liga"}]),
             event(6.5, "psv", tags=[{"label": "Soccer"}, {"label": "Eredivisie"}]),
+            event(7.5, "maccabi", tags=[{"label": "Soccer"}, {"label": "Israeli Premier League"}]),
         ]
         markets = asyncio.run(fetch_live_markets(api, self.config, NOW))
         self.assertEqual(markets["porto"].league, "Primeira Liga")
         self.assertEqual(markets["psv"].league, "Eredivisie")
+        self.assertEqual(markets["maccabi"].league, "Israeli Premier League")
 
         self.config.toggle_league("Eredivisie")
         self.assertNotIn("psv", asyncio.run(fetch_live_markets(api, self.config, NOW)))

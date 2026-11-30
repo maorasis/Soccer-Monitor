@@ -33,7 +33,7 @@ Only the configured chat can control the bot. No response? Ask the host to check
 **Manage Leagues** → tap a league to toggle it (✅ on / ❌ off).
 
 - Only enabled leagues are checked. Disabling keeps the league's saved limits.
-- Supported leagues include **Primeira Liga** 🇵🇹 and **Eredivisie** 🇳🇱. On bots set up before they were added, they start disabled.
+- Supported leagues include **Primeira Liga** 🇵🇹, **Eredivisie** 🇳🇱 and **Israeli Premier League** 🇮🇱. On bots set up before they were added, they start disabled.
 
 ## 🎯 Alert limits
 

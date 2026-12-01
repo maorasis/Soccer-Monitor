@@ -25,8 +25,13 @@ class LeagueMatchingTests(unittest.TestCase):
         expected = {
             "Primeira Liga": "Primeira Liga", "Liga Portugal": "Primeira Liga", "POR": "Primeira Liga",
             "Eredivisie": "Eredivisie", "ere": "Eredivisie",
-            "Israeli Premier League": "Israeli Premier League", "ISR": "Israeli Premier League",
-            "Ligat Ha'Al": "Israeli Premier League",
+            "Israel Premier League": "Israeli Premier League", "Israeli Premier League": "Israeli Premier League",
+            "isr": "",
+            # Real Gamma labels of the cups, taken from live events and /tags/slug.
+            "DFB-Pokal": "DFB Pokal", "Copa Del Rey": "Copa del Rey", "Coppa Italia": "Coppa Italia",
+            "FA Cup": "FA Cup", "Carabao Cup": "Carabao Cup", "EFL Cup": "Carabao Cup",
+            "Europa Conference League": "Conference League", "UCL": "Champions League", "UEL": "Europa League",
+            "EFL Championship": "", "League One": "", "dfb": "", "cdr": "", "efl": "",
             "Portugal": "", "Netherlands": "", "Israel": "", "Premier League": "Premier League", "Soccer": "",
         }
         for label, league in expected.items():
@@ -38,7 +43,7 @@ class LeagueMatchingTests(unittest.TestCase):
         api.events = [
             event(5.5, "porto", tags=[{"label": "Soccer"}, {"label": "Primeira Liga"}]),
             event(6.5, "psv", tags=[{"label": "Soccer"}, {"label": "Eredivisie"}]),
-            event(7.5, "maccabi", tags=[{"label": "Soccer"}, {"label": "Israeli Premier League"}]),
+            event(7.5, "maccabi", tags=[{"label": "Soccer"}, {"label": "Israel Premier League"}]),
         ]
         markets = asyncio.run(fetch_live_markets(api, self.config, NOW))
         self.assertEqual(markets["porto"].league, "Primeira Liga")
@@ -47,6 +52,32 @@ class LeagueMatchingTests(unittest.TestCase):
 
         self.config.toggle_league("Eredivisie")
         self.assertNotIn("psv", asyncio.run(fetch_live_markets(api, self.config, NOW)))
+
+    def test_sub_events_without_a_live_flag_count_while_their_match_runs(self):
+        # Gamma leaves "live" unset on Israel Premier League and DFB-Pokal "-more-markets" events.
+        self.config.toggle_league("DFB Pokal")
+        isr = [{"label": "Soccer"}, {"label": "Israel Premier League"}]
+        dfb = [{"label": "Soccer"}, {"label": "DFB-Pokal"}]
+        api = MarketAPI()
+        api.events = [
+            # No main event in the scan: counts for 2 hours after kickoff.
+            event(5.5, "isr-running", slug="isr-a-b-2026-11-20-more-markets", tags=isr, live=None, ended=None,
+                  startTime="2026-11-20T15:15:00Z"),
+            event(5.5, "isr-old", slug="isr-c-d-2026-11-20-more-markets", tags=isr, live=None, ended=None,
+                  startTime="2026-11-20T14:45:00Z"),
+            # The main event says whether the match is still on.
+            {"slug": "dfb-e-f-2026-11-20", "startTime": "2026-11-20T16:00:00Z", "live": True, "elapsed": "61",
+             "tags": dfb, "markets": []},
+            event(6.5, "dfb-running", slug="dfb-e-f-2026-11-20-more-markets", tags=dfb, live=None, ended=None),
+            {"slug": "dfb-g-h-2026-11-20", "startTime": "2026-11-20T16:00:00Z", "live": False, "ended": True,
+             "tags": dfb, "markets": []},
+            event(6.5, "dfb-finished", slug="dfb-g-h-2026-11-20-more-markets", tags=dfb, live=None, ended=None),
+        ]
+        markets = asyncio.run(fetch_live_markets(api, self.config, NOW))
+        self.assertEqual(sorted(markets), ["dfb-running", "isr-running"])
+        self.assertEqual(markets["isr-running"].league, "Israeli Premier League")
+        self.assertEqual(markets["dfb-running"].league, "DFB Pokal")
+        self.assertEqual(markets["dfb-running"].elapsed, "61")
 
 
 if __name__ == "__main__":

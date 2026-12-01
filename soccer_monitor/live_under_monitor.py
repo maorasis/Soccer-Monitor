@@ -42,6 +42,10 @@ logger = logging.getLogger("LiveUnderMonitor")
 EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
 BOOKS_URL = "https://clob.polymarket.com/books"
 MAX_MATCH_AGE = timedelta(hours=4)
+# Gamma leaves "live" unset on some leagues' sub-events (e.g. Israel Premier League and
+# DFB-Pokal "-more-markets", where the Under lines are). Such an event counts as live
+# only if its main event is not finished and it kicked off at most this long ago.
+NO_LIVE_FLAG_MAX_AGE = timedelta(hours=2)
 POLL_INTERVAL_SECONDS = 15
 MAX_FAIR_VALUE_SPREAD = 0.10
 
@@ -87,6 +91,16 @@ def schedule_rearm(db: sqlite3.Connection, button_id: str, now: datetime) -> int
                           (button_id,)).fetchone()[0]
 
 
+def main_event(slug: str, events_by_slug: dict) -> dict:
+    """Return the main event of a sub-event slug, or {} when it is not in the scan."""
+    prefix = slug
+    while "-" in prefix:
+        prefix = prefix.rsplit("-", 1)[0]
+        if prefix in events_by_slug:
+            return events_by_slug[prefix]
+    return {}
+
+
 async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> dict[str, UnderMarket]:
     """Return eligible live Under markets keyed by token ID, following Gamma cursors.
 
@@ -106,59 +120,73 @@ async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> d
         "start_time_min": earliest.isoformat(timespec="seconds"),
         "start_time_max": now.isoformat(timespec="seconds"),
     }
-    markets = {}
+    events = []
     while True:
         async with session.get(EVENTS_URL, params=params) as response:
             response.raise_for_status()
             page = await response.json()
-
-        for event in page["events"]:
-            if event.get("live") is not True or event.get("ended") is True:
-                continue
-            try:
-                kickoff = datetime.fromisoformat(event["startTime"].replace("Z", "+00:00"))
-                if not earliest <= kickoff <= now:
-                    continue
-            except (AttributeError, KeyError, TypeError, ValueError):
-                continue
-
-            league = next((name for tag in event.get("tags", [])
-                           if (name := config.match_league_name(tag.get("label") or ""))), "")
-            if league not in config.active_leagues:
-                continue
-
-            for market in event.get("markets", []):
-                if (market.get("sportsMarketType") != "totals" or market.get("closed") is True
-                        or market.get("acceptingOrders") is not True):
-                    continue
-                line = parse_game_total_line(market.get("question") or "")
-                if line not in UNDER_DEFAULT_THRESHOLDS:
-                    continue
-                try:
-                    outcomes = market["outcomes"]
-                    tokens = market["clobTokenIds"]
-                    if isinstance(outcomes, str):
-                        outcomes = json.loads(outcomes)
-                    if isinstance(tokens, str):
-                        tokens = json.loads(tokens)
-                    if not isinstance(tokens, list) or not isinstance(outcomes, list) or len(tokens) != len(outcomes):
-                        continue
-                    token = tokens[outcomes.index("Under")]
-                    if not isinstance(token, str) or not token:
-                        continue
-                except (KeyError, ValueError):
-                    continue
-
-                markets[token] = UnderMarket(league, line, event["title"], event["slug"], str(event.get("score") or ""),
-                                             str(market.get("conditionId") or ""),
-                                             elapsed=str(event.get("elapsed") or "").strip())
+        events.extend(page["events"])
 
         cursor = page.get("next_cursor")
         if not cursor:
-            return markets
+            break
         if cursor == params.get("after_cursor"):
             raise ValueError("Polymarket repeated the events page cursor")
         params["after_cursor"] = cursor
+
+    # A match's main event has the plain slug; its sub-events add a suffix such as
+    # "-more-markets".
+    events_by_slug = {event.get("slug"): event for event in events}
+    markets = {}
+    for event in events:
+        if event.get("ended") is True:
+            continue
+        try:
+            kickoff = datetime.fromisoformat(event["startTime"].replace("Z", "+00:00"))
+            if not earliest <= kickoff <= now:
+                continue
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        elapsed = event.get("elapsed")
+        if event.get("live") is None:
+            main = main_event(event.get("slug") or "", events_by_slug)
+            if main.get("live") is False or main.get("ended") is True or now - kickoff > NO_LIVE_FLAG_MAX_AGE:
+                continue
+            elapsed = elapsed or main.get("elapsed")
+        elif event.get("live") is not True:
+            continue
+
+        league = next((name for tag in event.get("tags", [])
+                       if (name := config.match_league_name(tag.get("label") or ""))), "")
+        if league not in config.active_leagues:
+            continue
+
+        for market in event.get("markets", []):
+            if (market.get("sportsMarketType") != "totals" or market.get("closed") is True
+                    or market.get("acceptingOrders") is not True):
+                continue
+            line = parse_game_total_line(market.get("question") or "")
+            if line not in UNDER_DEFAULT_THRESHOLDS:
+                continue
+            try:
+                outcomes = market["outcomes"]
+                tokens = market["clobTokenIds"]
+                if isinstance(outcomes, str):
+                    outcomes = json.loads(outcomes)
+                if isinstance(tokens, str):
+                    tokens = json.loads(tokens)
+                if not isinstance(tokens, list) or not isinstance(outcomes, list) or len(tokens) != len(outcomes):
+                    continue
+                token = tokens[outcomes.index("Under")]
+                if not isinstance(token, str) or not token:
+                    continue
+            except (KeyError, ValueError):
+                continue
+
+            markets[token] = UnderMarket(league, line, event["title"], event["slug"], str(event.get("score") or ""),
+                                         str(market.get("conditionId") or ""),
+                                         elapsed=str(elapsed or "").strip())
+    return markets
 
 
 def lowest_ask(book) -> float | None:

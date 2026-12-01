@@ -24,11 +24,11 @@ SUPPORTED_LEAGUES = {
     "Serie A": {"polymarket_tags": ["serie a", "sea"], "flag": "🇮🇹"},
     "Bundesliga": {"polymarket_tags": ["bundesliga"], "flag": "🇩🇪"},
     "Ligue 1": {"polymarket_tags": ["ligue 1"], "flag": "🇫🇷"},
-    # Polymarket uses the league codes "por", "ere" and "isr" in these leagues' URLs.
+    # Polymarket uses the league codes "por" and "ere" in these leagues' URLs.
     "Primeira Liga": {"polymarket_tags": ["primeira liga", "liga portugal", "liga portugal betclic", "por"], "flag": "🇵🇹"},
     "Eredivisie": {"polymarket_tags": ["eredivisie", "dutch eredivisie", "ere"], "flag": "🇳🇱"},
-    "Israeli Premier League": {"polymarket_tags": ["israeli premier league", "ligat ha'al", "ligat haal", "isr"],
-                               "flag": "🇮🇱"},
+    # Gamma's label is "Israel Premier League", not the league's own name.
+    "Israeli Premier League": {"polymarket_tags": ["israel premier league"], "flag": "🇮🇱"},
     # International Tournaments
     "World Cup": {"polymarket_tags": ["fifa world cup", "world cup"], "flag": "🌍"},
     "Euro Championship": {"polymarket_tags": ["euro", "european championship", "uefa euro"], "flag": "🇪🇺"},

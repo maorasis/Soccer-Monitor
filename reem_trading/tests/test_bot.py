@@ -28,7 +28,11 @@ class Broker:
         self.equity = D('1000')
         self.fail = False
         self.rejected = False
+        self.raise_on_post = None
+        self.minimum = D('0')
         self.reserved = {}
+    def min_order_size(self, asset):
+        return self.minimum
     def snapshot(self):
         return NS(cash=self.cash, equity=self.equity, positions=self.positions)
     def fills(self, start):
@@ -39,6 +43,8 @@ class Broker:
         self.sent.append(intent)
         if self.fail:
             raise TimeoutError('ambiguous delivery')
+        if self.raise_on_post is not None:
+            raise self.raise_on_post
         if self.rejected:
             return NS(ok=False, code='not_enough_balance', message='not enough balance')
         return NS(ok=True, order_id='follower-' + str(len(self.sent)))
@@ -247,6 +253,52 @@ class CopyTests(unittest.TestCase):
         with self.assertRaises(Halt):
             self.bot.cycle([fill()], [], self.source)
         self.assertFalse(self.db.seen('buy1'))
+    def test_limit_mirror_below_market_minimum_is_skipped_then_exit_is_followed(self):
+        self.buy()
+        self.broker.minimum = D('25')
+        self.bot.cycle([fill()], [order(size='40')], self.source)  # 20 shares < 25-share minimum
+        self.assertEqual(len(self.broker.sent), 1)
+        self.assertIn('minimum', self.db.db.execute("SELECT text FROM notices WHERE id='below-minimum:sell1'").fetchone()[0])
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.assertEqual(len(self.broker.sent), 1)
+        sale = fill('sell', 'SELL', '40', 'sell1', NOW + 2)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertEqual((self.broker.sent[-1]['kind'], self.broker.sent[-1]['shares']), ('market', '20.000000'))
+    def test_exchange_rejected_limit_mirror_continues_and_is_not_retried(self):
+        from polymarket.errors import RequestRejectedError
+        self.buy()
+        self.broker.raise_on_post = RequestRejectedError('size below minimum', status=400, code='INVALID_ORDER_MIN_SIZE')
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        operation = self.db.operations()[-1]
+        self.assertEqual((operation['state'], operation['source_order']), ('rejected', 'sell1'))
+        self.assertIn('INVALID_ORDER_MIN_SIZE', operation['error'])
+        self.broker.raise_on_post = None
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.assertEqual(len(self.broker.sent), 2)
+        sale = fill('sell', 'SELL', '40', 'sell1', NOW + 2)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertEqual((self.broker.sent[-1]['kind'], self.broker.sent[-1]['shares']), ('market', '20.000000'))
+    def test_exchange_rejected_market_copy_halts_but_does_not_block_a_restart(self):
+        from polymarket.errors import RequestRejectedError
+        self.broker.raise_on_post = RequestRejectedError('not enough balance', status=400, code='NOT_ENOUGH_BALANCE')
+        with self.assertRaises(Halt):
+            self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(self.db.operations()[0]['state'], 'rejected')
+        self.assertFalse(self.db.seen('buy1'))
+        self.broker.raise_on_post = None
+        self.bot.cycle([fill()], [], self.source)
+        self.assertTrue(self.db.seen('buy1'))
+        self.assertEqual(len(self.broker.sent), 2)
+    def test_server_error_on_submission_stays_unknown(self):
+        from polymarket.errors import RequestRejectedError
+        self.broker.raise_on_post = RequestRejectedError('gateway timeout', status=504)
+        with self.assertRaises(Halt):
+            self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(self.db.operations()[0]['state'], 'pending')
+        self.broker.raise_on_post = None
+        with self.assertRaises(Halt):
+            self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(len(self.broker.sent), 1)
     def test_different_wallets_cannot_reuse_state(self):
         with self.assertRaises(Halt):
             Store(Path(self.tmp.name) / 'state.db', '0x' + '3' * 40, '0x' + '2' * 40, NOW)

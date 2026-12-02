@@ -178,6 +178,14 @@ class Store:
         return 'unknown'
 
 
+def definite_rejection(exc):
+    """Return a reason when the exchange definitely refused an order, else None (outcome unknown)."""
+    from polymarket.errors import RequestRejectedError, RateLimitError
+    if isinstance(exc, RequestRejectedError) and not isinstance(exc, RateLimitError) and 400 <= exc.status < 500:
+        return f'HTTP {exc.status} {exc.code or str(exc)[:160]}'
+    return None
+
+
 def fingerprint(order):
     return json.dumps([str(order.price), str(order.original_size),
                        order.expires_at.isoformat() if order.expires_at else None])
@@ -194,7 +202,8 @@ class CopyBot:
         with self.store.db:
             self.store.db.execute('UPDATE operations SET active=0 WHERE id=?', (operation['id'],))
             self.store.notice(f"cancel:{operation['id']}", f"Cancelled copied sell order {operation['follower_id']} because the source order changed, closed, or its shares were needed for an exit.")
-    def submit(self, intent, *, event=None, credit=ZERO, source_order=None, order_fingerprint=None, source=None, available_cash=None):
+    def submit(self, intent, *, event=None, credit=ZERO, source_order=None, order_fingerprint=None, source=None, available_cash=None,
+               halt_on_reject=True):
         if self.store.paused:
             return
         # The durable claim precedes POST. Unknown outcomes are never blindly replayed.
@@ -218,13 +227,21 @@ class CopyBot:
         try:
             response = self.broker.post(signed)
         except Exception as exc:
-            raise Halt(f'Submission outcome unknown for operation {operation_id}; reconcile it before restarting') from exc
+            reason = definite_rejection(exc)
+            if reason is None:
+                raise Halt(f'Submission outcome unknown for operation {operation_id}; reconcile it before restarting') from exc
+            response = SimpleNamespace(ok=False, code=reason)
         if not response.ok:
             with self.store.db:
                 self.store.db.execute("UPDATE operations SET state='rejected',error=? WHERE id=?",
                                       (response.code, operation_id))
-                self.store.notice(f'rejected:{operation_id}', f'Copy rejected; operation {operation_id}. Source: {source}. No successful copy recorded; review local logs.')
-            raise Halt(f'Order rejected ({response.code}); operation {operation_id} needs review')
+                self.store.notice(f'rejected:{operation_id}', f'Copy rejected by the exchange ({response.code}); operation {operation_id}. '
+                                  f'Intent: {intent}. Source: {source}. No order was placed.' +
+                                  ('' if halt_on_reject else ' Copying continues; this source order will not be mirrored.'))
+            if halt_on_reject:
+                raise Halt(f'Order rejected ({response.code}); operation {operation_id} needs review')
+            logger.warning('Copy rejected (%s); operation %s; continuing', response.code, operation_id)
+            return
         with self.store.db:
             self.store.db.execute("UPDATE operations SET state='accepted',follower_id=?,active=? WHERE id=?",
                                   (str(response.order_id), int(intent['kind'] == 'limit'), operation_id))
@@ -236,8 +253,10 @@ class CopyBot:
         if self.store.paused:
             return
         operations = self.store.operations()
-        if any(r['state'] != 'accepted' for r in operations):
+        # Definite exchange rejections are resolved; only unknown outcomes block automatic trading.
+        if any(r['state'] == 'pending' for r in operations):
             raise Halt('An unresolved submission exists in the state database; automatic replay is disabled')
+        rejected_sources = {r['source_order'] for r in operations if r['state'] == 'rejected' and r['source_order']}
         own = self.store.owned()
         self.store.ingest(self.broker.fills(self.store.started))
         orders = {o.id: o for o in source_orders if o.side == 'SELL'}
@@ -316,7 +335,8 @@ class CopyBot:
             return  # Refresh fills and balances before deciding the next order.
         reserved = self.broker.open_reservations(own)
         for order in sorted(orders.values(), key=lambda o: (o.created_at, o.id)):
-            if order.created_at.timestamp() < self.store.started or any(r['source_order'] == order.id for r in active):
+            if (order.created_at.timestamp() < self.store.started or order.id in rejected_sources
+                    or any(r['source_order'] == order.id for r in active)):
                 continue
             managed = min(max(ZERO, self.store.inventory(str(order.asset_id))), follower.positions.get(str(order.asset_id), ZERO))
             source_shares = source.positions.get(str(order.asset_id), ZERO)
@@ -330,10 +350,20 @@ class CopyBot:
                 logger.warning('Source GTD order %s is too close to expiry to recreate', order.id)
                 continue
             size = min(available, sell_shares(min(remaining, source_shares), source_shares, managed))
+            minimum = self.broker.min_order_size(str(order.asset_id))
+            if size < minimum:
+                # A resting copy is optional: when the source order actually fills, its SELL is followed by a market sale.
+                with self.store.db:
+                    self.store.notice('below-minimum:' + order.id,
+                                      f'Did not mirror source SELL limit order {order.id} ({remaining} shares at ${order.price}): '
+                                      f"Reem's proportional size {size} shares is below this market's {minimum}-share minimum for limit orders. "
+                                      'If the source order fills, Reem follows with a market sale.')
+                continue
             intent = dict(kind='limit', asset_id=str(order.asset_id), side='SELL', price=str(order.price), size=str(size))
             if order.expires_at:
                 intent['expiration'] = int(order.expires_at.timestamp())
-            self.submit(intent, source_order=order.id, order_fingerprint=fingerprint(order), source=f'SELL limit {remaining} shares at ${order.price}; order {order.id}')
+            self.submit(intent, source_order=order.id, order_fingerprint=fingerprint(order), halt_on_reject=False,
+                        source=f'SELL limit {remaining} shares at ${order.price}; order {order.id}')
             return
 
 
@@ -386,6 +416,7 @@ class PolymarketBroker:
         self.wallet, self.cash_reader = wallet, cash_reader
         self.position_reader = position_reader
         self._trades, self._orders = [], []
+        self._minimums = {}
     def fills(self, start):
         fills, self._trades = self.reader.trades(start)
         self._orders = self.reader.orders()
@@ -442,6 +473,10 @@ class PolymarketBroker:
                 args['max_price'] = str(cap)
             return self.client.create_market_order(**args, order_type='FOK')
         return self.client.create_limit_order(**args)
+    def min_order_size(self, asset):
+        if asset not in self._minimums:
+            self._minimums[asset] = D(self.client.get_order_book(asset_id=asset).min_order_size or 0)
+        return self._minimums[asset]
     def post(self, signed):
         return self.client.post_order(signed)
     def cancel(self, order_id):

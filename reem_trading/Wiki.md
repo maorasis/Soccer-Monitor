@@ -93,7 +93,8 @@ Notices are saved locally first and retried until Telegram is reachable. Every t
 | 📌 **Sell order placed** / 🗑 **cancelled** | A waiting sell order mirrored from the source, or removed because the source changed it. |
 | ✅ **Already sold** | Reem's sell order filled before the source's sale appeared, so nothing more is sold. |
 | ⏭ **Bet skipped** / ℹ️ | E.g. the price moved more than 10%, not enough cash, or a source sale with nothing to sell. |
-| ⚠️ **Polymarket refused** / 🛑 **Copying stopped** | The exchange rejected an order, or the outcome is unknown. The bot **doesn't blindly resubmit**; the host reviews it. Resume can't override it. |
+| ⚠️ **Polymarket refused** | The exchange refused a copy (closed market, no liquidity, low balance, below minimum). A buy is skipped; a sell is retried for up to about 3 minutes, then you're asked to sell it yourself. Copying continues. |
+| 🛑 **Copying stopped** | Credentials were refused, or an order's outcome is unknown. The bot **doesn't blindly resubmit**; the host reviews it. Resume can't override it. |
 
 **Connection notices:**
 - **Lost:** trading waits for a full successful check.
@@ -124,7 +125,7 @@ Source bets $60  →  Reem bets $30
 - If the lowest ask is higher, the buy is **permanently skipped** and a Telegram notice is sent.
 - The signed order also enforces the cap if the price moves during submission.
 - Fees are separate.
-- A price move or thin liquidity can still cause a fill-or-kill rejection, which **stops copying for review**.
+- A price move or thin liquidity can still cause a fill-or-kill rejection: a buy is skipped, a sell is retried, and copying continues.
 
 **🔴 Sells:** same **fraction** of the position, applied only to shares the bot manages.
 

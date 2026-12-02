@@ -53,7 +53,8 @@ class Broker:
         return NS(ok=True, order_id='follower-' + str(len(self.sent)))
     def cancel(self, order_id):
         self.cancelled.append(order_id)
-    def unsettled(self, order_ids, closed=frozenset()):
+        return True
+    def unsettled(self, order_ids, closed=frozenset(), done=None, problems=None):
         return False
     def open_reservations(self, owned):
         return self.reserved
@@ -125,8 +126,8 @@ class CopyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 buy_amount(value, D(1))
     def test_proportional_partial_and_full_sells(self):
-        self.assertEqual(sell_shares(D('40'), D('100'), D('25')), D('10.000000'))
-        self.assertEqual(sell_shares(D('100'), D('100'), D('25')), D('25.000000'))
+        self.assertEqual(sell_shares(D('40'), D('100'), D('25')), D('10.00'))
+        self.assertEqual(sell_shares(D('100'), D('100'), D('25')), D('25.00'))
         with self.assertRaises(ValueError):
             sell_shares(D('101'), D('100'), D('25'))
     def test_new_trade_once_across_restart_and_old_trades_ignored(self):
@@ -142,14 +143,14 @@ class CopyTests(unittest.TestCase):
         self.broker.positions['123'] = D('1050')  # 1,000 unrelated shares must stay untouched.
         self.source.positions['123'] = D('60')
         self.bot.cycle([fill(), fill('sell', 'SELL', '40', 'market-sell', NOW + 2)], [], self.source)
-        self.assertEqual(self.broker.sent[-1]['shares'], '20.000000')
+        self.assertEqual(self.broker.sent[-1]['shares'], '20.00')
     def test_sell_fraction_uses_balance_at_sale_even_if_source_later_transferred_tokens(self):
         self.buy()
         self.source.positions['123'] = D('0')
         sale = fill('sell', 'SELL', '40', 'market-sell', NOW + 2)
         sale.source_before = D('100')
         self.bot.cycle([fill(), sale], [], self.source)
-        self.assertEqual(self.broker.sent[-1]['shares'], '20.000000')
+        self.assertEqual(self.broker.sent[-1]['shares'], '20.00')
 
     def test_unverifiable_source_sell_balance_cannot_use_a_later_snapshot(self):
         self.buy()
@@ -171,7 +172,7 @@ class CopyTests(unittest.TestCase):
         self.broker.positions['123']=D('50')
         self.bot.cycle([sale,buy],[],self.source)
         self.assertEqual(self.broker.sent[-1]['side'],'SELL')
-        self.assertEqual(self.broker.sent[-1]['shares'],'50.000000')
+        self.assertEqual(self.broker.sent[-1]['shares'],'50.00')
 
     def test_unordered_same_timestamp_opposite_sides_pause_before_copying(self):
         with self.assertRaises(Halt):
@@ -206,7 +207,7 @@ class CopyTests(unittest.TestCase):
         self.buy()
         self.bot.cycle([fill()], [order(size='40')], self.source)
         intent = self.broker.sent[-1]
-        self.assertEqual((intent['kind'], intent['side'], intent['price'], intent['size']), ('limit', 'SELL', '0.8', '20.000000'))
+        self.assertEqual((intent['kind'], intent['side'], intent['price'], intent['size']), ('limit', 'SELL', '0.8', '20.00'))
         self.bot.cycle([fill()], [], self.source)
         self.assertEqual(self.broker.cancelled, ['follower-2'])
     def test_source_order_changes_cancel_before_replacement(self):
@@ -233,7 +234,7 @@ class CopyTests(unittest.TestCase):
         self.bot.cycle(trades, [order(matched='40')], self.source)
         self.assertEqual(self.broker.cancelled, ['follower-2'])
         self.bot.cycle(trades, [order(matched='40')], self.source)
-        self.assertEqual(self.broker.sent[-1]['shares'], '20.000000')
+        self.assertEqual(self.broker.sent[-1]['shares'], '20.00')
 
     def test_source_pending_fills_block_new_orders_but_not_cancellations(self):
         self.bot.cycle([fill()], [], self.source, source_pending=True)
@@ -310,11 +311,15 @@ class CopyTests(unittest.TestCase):
         with self.assertRaises(Halt):
             self.bot.cycle([fill()], [], self.source)
         self.assertEqual(len(self.broker.sent), 1)
-    def test_rejected_order_is_not_recorded_as_a_success(self):
+    def test_rejected_buy_is_skipped_with_a_reason_and_copying_continues(self):
         self.broker.rejected = True
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill()], [], self.source)
-        self.assertFalse(self.db.seen('buy1'))
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(self.db.operations()[0]['state'], 'rejected')
+        self.assertTrue(self.db.seen('buy1'))
+        self.assertIn('Not enough balance', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+        self.broker.rejected = False
+        self.bot.cycle([fill(), fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
+        self.assertEqual(len(self.broker.sent), 2)
     def test_limit_mirror_below_market_minimum_is_skipped_then_exit_is_followed(self):
         self.buy()
         self.broker.minimum = D('25')
@@ -325,7 +330,7 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(len(self.broker.sent), 1)
         sale = fill('sell', 'SELL', '40', 'sell1', NOW + 2)
         self.bot.cycle([fill(), sale], [], self.source)
-        self.assertEqual((self.broker.sent[-1]['kind'], self.broker.sent[-1]['shares']), ('market', '20.000000'))
+        self.assertEqual((self.broker.sent[-1]['kind'], self.broker.sent[-1]['shares']), ('market', '20.00'))
     def test_exchange_rejected_limit_mirror_continues_and_is_not_retried(self):
         from polymarket.errors import RequestRejectedError
         self.buy()
@@ -339,18 +344,117 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(len(self.broker.sent), 2)
         sale = fill('sell', 'SELL', '40', 'sell1', NOW + 2)
         self.bot.cycle([fill(), sale], [], self.source)
-        self.assertEqual((self.broker.sent[-1]['kind'], self.broker.sent[-1]['shares']), ('market', '20.000000'))
-    def test_exchange_rejected_market_copy_halts_but_does_not_block_a_restart(self):
+        self.assertEqual((self.broker.sent[-1]['kind'], self.broker.sent[-1]['shares']), ('market', '20.00'))
+    def test_http_rejected_buy_is_skipped_but_refused_credentials_stop(self):
         from polymarket.errors import RequestRejectedError
-        self.broker.raise_on_post = RequestRejectedError('not enough balance', status=400, code='NOT_ENOUGH_BALANCE')
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill()], [], self.source)
-        self.assertEqual(self.db.operations()[0]['state'], 'rejected')
-        self.assertFalse(self.db.seen('buy1'))
-        self.broker.raise_on_post = None
+        self.broker.raise_on_post = RequestRejectedError('fok', status=400, code="order couldn't be fully filled. FOK orders are fully filled or killed.")
         self.bot.cycle([fill()], [], self.source)
         self.assertTrue(self.db.seen('buy1'))
+        self.assertIn('Not enough buyers or sellers', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+        self.broker.raise_on_post = RequestRejectedError('unauthorized', status=401)
+        with self.assertRaises(Halt):
+            self.bot.cycle([fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
+    def sold_out(self):
+        """Live case: Reem holds 31.979858 shares, its mirrored limit sold 31.97 and the source then sold out."""
+        self.bot.cycle([fill('b', size='63.959716', price='.5', order='buy-order')], [], self.source)
+        self.broker.confirmed = [fill('fb', size='31.979858', order='follower-1', price='.894')]
+        self.broker.positions = {'123': D('31.979858')}
+        self.source.positions['123'] = D('112.35')
+        self.bot.cycle([fill('b', size='63.959716', order='buy-order')], [order('lim', price='.88', size='112.35')], self.source)
+        self.assertEqual(self.broker.sent[-1]['size'], '31.97')  # two-decimal exchange size
+        self.broker.confirmed.append(fill('fs', 'SELL', '31.97', 'follower-2', NOW + 3, price='.88'))
+        self.broker.positions['123'] = D('0.009858')
+        sale = fill('s', 'SELL', '112.35', 'lim', NOW + 3, price='.88')
+        sale.source_before = D('112.35')
+        return sale
+    def test_dust_left_after_a_mirrored_sale_does_not_send_an_impossible_order(self):
+        sale = self.sold_out()
+        sent = len(self.broker.sent)
+        for _ in range(2):  # the first cycle retires the finished mirror, the next handles the sale
+            self.bot.cycle([fill('b', size='63.959716', order='buy-order'), sale], [], self.source)
+        self.assertEqual(len(self.broker.sent), sent)
+        self.assertTrue(self.db.seen('s'))
+        self.assertIn('Already sold', self.db.db.execute("SELECT text FROM notices WHERE id='covered:s'").fetchone()[0])
+    def test_market_sell_is_rounded_to_exchange_size(self):
+        self.buy()
+        self.broker.positions['123'] = D('50.004')
+        self.broker.confirmed[0].shares = D('50.004')
+        sale = fill('sell', 'SELL', '100', 'market-sell', NOW + 2)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertEqual(self.broker.sent[-1]['shares'], '50.00')
+    def test_sell_without_liquidity_is_retried_then_reported(self):
+        import copy_bot
+        from unittest.mock import patch
+        self.buy()
+        self.broker.rejected = True
+        self.broker.post = lambda intent: (self.broker.sent.append(intent), NS(ok=False, code='fok_not_filled', message='no liquidity'))[1]
+        sale = fill('sell', 'SELL', '100', 'market-sell', NOW + 2)
+        with patch.object(copy_bot, 'SELL_RETRY_SECONDS', 0):
+            for _ in range(copy_bot.SELL_ATTEMPTS - 1):
+                self.bot.cycle([fill(), sale], [], self.source)
+                self.assertFalse(self.db.seen('sell'))
+            self.assertIn('trying again', self.db.db.execute("SELECT text FROM notices WHERE id='sell-retry:sell'").fetchone()[0])
+            self.bot.cycle([fill(), sale], [], self.source)
+        self.assertTrue(self.db.seen('sell'))
+        self.assertEqual(len(self.broker.sent), 1 + copy_bot.SELL_ATTEMPTS)
+        self.assertIn('Sell them on Polymarket', self.db.db.execute("SELECT text FROM notices WHERE id='sell-failed:sell'").fetchone()[0])
+    def test_sell_retries_wait_between_attempts(self):
+        self.buy()
+        self.broker.post = lambda intent: (self.broker.sent.append(intent), NS(ok=False, code='fok_not_filled', message=''))[1]
+        sale = fill('sell', 'SELL', '100', 'market-sell', NOW + 2)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertEqual(len(self.broker.sent), 2)  # buy + one sell attempt; the retry waits
+    def test_permanent_sell_refusal_is_reported_at_once(self):
+        from polymarket.errors import RequestRejectedError
+        self.buy()
+        self.broker.raise_on_post = RequestRejectedError('invalid maker amount', status=400)
+        sale = fill('sell', 'SELL', '100', 'market-sell', NOW + 2)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertTrue(self.db.seen('sell'))
+        self.assertIn('minimum', self.db.db.execute("SELECT text FROM notices WHERE id='sell-failed:sell'").fetchone()[0])
+    def test_closed_market_sell_is_reported_without_stopping(self):
+        from copy_bot import SkipBuy
+        from unittest.mock import patch
+        self.buy()
+        sale = fill('sell', 'SELL', '100', 'market-sell', NOW + 2)
+        with patch.object(self.broker, 'prepare', side_effect=SkipBuy('This market is closed for trading.')):
+            self.bot.cycle([fill(), sale], [], self.source)
+        self.assertTrue(self.db.seen('sell'))
+        self.assertIn('closed', self.db.db.execute("SELECT text FROM notices WHERE id='sell-failed:sell'").fetchone()[0])
+    def test_own_open_sell_order_blocks_the_copy_with_a_message(self):
+        self.buy()
+        self.broker.reserved = {'123': D('45')}
+        sale = fill('sell', 'SELL', '100', 'market-sell', NOW + 2)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertTrue(self.db.seen('sell'))
+        self.assertIsNotNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='blocked:sell'").fetchone())
+    def test_unconfirmed_cancel_keeps_the_mirror_and_retries(self):
+        self.buy()
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.broker.cancel = lambda order_id: False
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(len([r for r in self.db.operations() if r['active']]), 1)
+        self.assertIsNotNone(self.db.db.execute("SELECT 1 FROM notices WHERE id LIKE 'cancel-pending:%'").fetchone())
+    def test_settlement_problems_are_reported_once_without_stopping(self):
+        self.buy()
+        self.broker.unsettled = lambda ids, closed, done, problems: problems.extend([('failed', 'follower-1'), ('unfilled', 'follower-1')]) or False
+        self.bot.cycle([fill(), fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
+        self.bot.cycle([fill(), fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
+        texts = [r[0] for r in self.db.db.execute("SELECT text FROM notices WHERE id LIKE 'failed:%' OR id LIKE 'unfilled:%'")]
+        self.assertEqual(len(texts), 2)
         self.assertEqual(len(self.broker.sent), 2)
+    def test_reconciled_orders_are_not_looked_up_again(self):
+        self.buy()
+        seen = []
+        def unsettled(ids, closed, done, problems):
+            seen.append(set(ids))
+            done.update(ids)
+            return False
+        self.broker.unsettled = unsettled
+        self.bot.cycle([fill()], [], self.source)
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(seen, [{'follower-1'}, set()])
     def test_server_error_on_submission_stays_unknown(self):
         from polymarket.errors import RequestRejectedError
         self.broker.raise_on_post = RequestRejectedError('gateway timeout', status=504)
@@ -365,7 +469,7 @@ class CopyTests(unittest.TestCase):
         with self.assertRaises(Halt):
             Store(Path(self.tmp.name) / 'state.db', '0x' + '3' * 40, '0x' + '2' * 40, NOW)
     def test_follower_unsettled_fills_delay_new_orders(self):
-        self.broker.unsettled = lambda ids, closed=(): True
+        self.broker.unsettled = lambda ids, *rest: True
         self.bot.cycle([fill()], [], self.source)
         self.assertEqual(self.broker.sent, [])
     def test_multiple_sells_use_source_position_before_each_fill(self):
@@ -373,7 +477,7 @@ class CopyTests(unittest.TestCase):
         self.source.positions['123'] = D('0')
         trades = [fill(), fill('s1', 'SELL', '40', 's1', NOW + 2), fill('s2', 'SELL', '60', 's2', NOW + 3)]
         self.bot.cycle(trades, [], self.source)
-        self.assertEqual(self.broker.sent[-1]['shares'], '20.000000')
+        self.assertEqual(self.broker.sent[-1]['shares'], '20.00')
 
 class SourceTests(unittest.TestCase):
     def test_maker_trade_uses_own_side_asset_and_size_not_taker_values(self):

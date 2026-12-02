@@ -43,6 +43,19 @@ Use **Monitoring Schedule** to set daily start and end times and an IANA timezon
 
 To set one Under line for every supported league at once, choose **All leagues** in the threshold menu, select the line, and enter the limit in cents. This replaces existing limits for that line, including in disabled leagues; other lines are unchanged.
 
+## Reporting a missing alert
+
+In **Manage Leagues**, tap **Report Missing Alert**, choose the competition, paste a
+Polymarket game or market link, and confirm the match. A game link checks its supported
+full-game Under lines, including those under More Markets. The report shows current
+league matching, market eligibility, price, and any local alert history.
+
+If the bot can tie an unrecognized event tag to the competition, it offers **Add tag**
+for your approval. The next scheduled scan reads the approved alias from the
+`league_tags` table in `live_under_alerts.sqlite3`. On first startup, the monitor seeds
+the table with its built-in aliases. Keep this SQLite file when moving the service to
+preserve approved tags as well as alert history and rearms.
+
 ## Running the Daemon
 
 Dependencies are declared in the repository root’s `pyproject.toml` and pinned in `uv.lock`. Run these commands from the repository root:

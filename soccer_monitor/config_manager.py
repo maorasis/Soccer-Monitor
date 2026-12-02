@@ -7,6 +7,7 @@ does not automatically reload it.
 import json
 import os
 import logging
+import sqlite3
 import tempfile
 from typing import Dict, List
 from datetime import timedelta, timezone
@@ -57,6 +58,11 @@ DEFAULT_ACTIVE_LEAGUES = [
     "World Cup",
     "UEFA Nations League",
 ]
+DEFAULT_LEAGUE_TAGS = {
+    label.lower(): name
+    for name, data in SUPPORTED_LEAGUES.items()
+    for label in (name, *data["polymarket_tags"])
+}
 UNDER_DEFAULT_THRESHOLDS = {5.5: 0.80, 6.5: 0.85, 7.5: 0.85}
 DEFAULT_ALERT_COOLDOWN_MINUTES = 15
 MIN_ALERT_COOLDOWN_MINUTES = 2
@@ -73,6 +79,7 @@ class RuntimeConfig:
         if filepath is None:
             filepath = os.path.join(SCRIPT_DIR, "config_state.json")
         self.filepath = filepath
+        self._league_tags_db: sqlite3.Connection | None = None
 
         # Default settings
         self.active_leagues: List[str] = list(DEFAULT_ACTIVE_LEAGUES)
@@ -271,10 +278,46 @@ class RuntimeConfig:
             self.save()
             return True
 
+    def use_league_tags(self, db: sqlite3.Connection) -> None:
+        """Seed the runtime mapping in the monitor's existing SQLite database."""
+        with db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS league_tags (
+                    label_key TEXT PRIMARY KEY,
+                    league TEXT NOT NULL,
+                    label TEXT NOT NULL
+                )
+            """)
+            db.executemany("""
+                INSERT OR IGNORE INTO league_tags (label_key, league, label) VALUES (?, ?, ?)
+            """, [(key, league, key) for key, league in DEFAULT_LEAGUE_TAGS.items()])
+        self._league_tags_db = db
+
+    def league_labels(self, league: str) -> list[str]:
+        if self._league_tags_db is None:
+            return [label for label, owner in DEFAULT_LEAGUE_TAGS.items() if owner == league]
+        return [label for label, in self._league_tags_db.execute(
+            "SELECT label FROM league_tags WHERE league = ?", (league,)
+        )]
+
     def match_league_name(self, polymarket_league_name: str) -> str:
-        """Match an exact Polymarket tag label or league name to a supported league."""
-        lower_name = polymarket_league_name.lower()
-        for name, data in SUPPORTED_LEAGUES.items():
-            if lower_name == name.lower() or lower_name in data["polymarket_tags"]:
-                return name
-        return ""
+        """Match an exact Polymarket tag label case-insensitively."""
+        key = polymarket_league_name.lower()
+        if self._league_tags_db is None:
+            return DEFAULT_LEAGUE_TAGS.get(key, "")
+        row = self._league_tags_db.execute("SELECT league FROM league_tags WHERE label_key = ?", (key,)).fetchone()
+        return row[0] if row else ""
+
+    def add_league_tag(self, league: str, label: str) -> bool:
+        """Save an approved alias without taking a label from another league."""
+        if league not in SUPPORTED_LEAGUES or not label.strip() or len(label) > 120:
+            raise ValueError("Invalid league or tag label")
+        if self._league_tags_db is None:
+            raise RuntimeError("SQLite league tags are unavailable")
+        with self._league_tags_db:
+            row = self._league_tags_db.execute("""
+                INSERT OR IGNORE INTO league_tags (label_key, league, label) VALUES (?, ?, ?)
+            """, (label.lower(), league, label))
+            if not row.rowcount and self.match_league_name(label) != league:
+                raise ValueError("The tag is already mapped to another league")
+        return bool(row.rowcount)

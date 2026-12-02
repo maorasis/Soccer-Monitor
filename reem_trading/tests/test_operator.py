@@ -14,6 +14,21 @@ class OperatorTests(unittest.TestCase):
         http=httpx.Client(transport=httpx.MockTransport(respond))
         self.addCleanup(http.close)
         return Operator(self.db,http,'test-secret',42)
+    def test_notice_telegram_refuses_is_sent_as_plain_text_or_dropped(self):
+        sent=[]
+        def respond(req):
+            body=json.loads(req.content)
+            if body.get('text','').startswith('bad') and ('parse_mode' in body or 'worse' in body['text']):
+                return httpx.Response(400,json={'ok':False,'description':"can't parse entities"})
+            sent.append(body.get('text'))
+            return httpx.Response(200,json={'ok':True,'result':{'message_id':1}})
+        ui=self.ui(respond)
+        ui.queue('a','bad <b>broken &amp; text')
+        ui.queue('b','bad worse')
+        ui.queue('c','fine')
+        self.assertTrue(ui.flush())
+        self.assertEqual(sent,['bad broken & text','fine'])
+        self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM notices WHERE sent=0').fetchone()[0],0)
     def test_private_chat_owner_only_and_durable_pause(self):
         self.buy()
         self.bot.cycle([fill()],[order()],self.source)

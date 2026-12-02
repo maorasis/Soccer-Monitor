@@ -206,10 +206,18 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(self.broker.sent[-1]['side'],'SELL')
         self.assertEqual(self.broker.sent[-1]['shares'],'50.00')
 
-    def test_unordered_same_timestamp_opposite_sides_pause_before_copying(self):
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill('z-buy'),fill('a-sell','SELL')],[],self.source)
-        self.assertEqual(self.broker.sent,[])
+    def test_unordered_same_timestamp_opposite_sides_copy_the_buy_first(self):
+        self.bot.cycle([fill('z-buy'), fill('a-sell', 'SELL')], [], self.source)
+        self.assertEqual([i['side'] for i in self.broker.sent], ['BUY'])
+        self.assertFalse(self.db.seen('a-sell'))
+    def test_mirror_cancelled_by_the_bot_is_placed_again_after_restart(self):
+        self.buy()
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        operation = [r for r in self.db.operations() if r['active']][0]
+        self.bot.cancel(operation)  # what a normal stop does
+        sent = len(self.broker.sent)
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.assertEqual(len(self.broker.sent), sent + 1)
 
     def test_same_timestamp_sell_funds_buy_of_another_asset(self):
         self.buy()

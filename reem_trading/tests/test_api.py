@@ -257,6 +257,32 @@ class APIContractTests(unittest.TestCase):
         broker._trades = [taker('CONFIRMED', '5')]
         with self.assertRaises(Halt):
             broker.unsettled({'our-order'})
+    def test_other_order_lookup_failures_are_retried(self):
+        from polymarket.errors import RequestRejectedError
+        from copy_bot import Retry
+        def odd(**kw):
+            raise RequestRejectedError('bad request', status=400)
+        broker = PolymarketBroker(NS(get_order=odd), None, None, WALLET, None)
+        with self.assertRaises(Retry):
+            broker.unsettled({'our-order'})
+    def test_error_pages_and_unexpected_rows_are_temporary(self):
+        import json
+        from pydantic import BaseModel, ValidationError
+        from copy_bot import transient
+        class Row(BaseModel):
+            size: int
+        try:
+            Row.model_validate({'size': 'many'})
+        except ValidationError as exc:
+            self.assertTrue(transient(exc))
+        self.assertTrue(transient(json.JSONDecodeError('not json', '<html>', 0)))
+        self.assertFalse(transient(KeyError('bug')))
+    def test_source_leg_with_an_invalid_price_is_skipped(self):
+        from datetime import datetime, timezone
+        from copy_bot import source_fills
+        leg=lambda price: NS(order_id='o'+price,asset_id='1',side='BUY',matched_amount=D('5'),price=D(price),maker_address=WALLET)
+        trade=NS(id='t',status='CONFIRMED',trader_side='MAKER',maker_orders=[leg('0'),leg('.4')],matched_at=datetime.now(timezone.utc))
+        self.assertEqual([f.price for f in source_fills([trade],WALLET)],[D('.4')])
 
 def taker(status, size):
     return NS(trader_side='TAKER', taker_order_id='our-order', maker_orders=[], status=status, size=D(size))

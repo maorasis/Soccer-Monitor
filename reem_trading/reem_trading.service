@@ -1,4 +1,6 @@
 [Unit]
+StartLimitIntervalSec=900
+StartLimitBurst=5
 Description=Reem Polymarket Copy Trading Bot
 After=network-online.target
 Wants=network-online.target
@@ -9,8 +11,9 @@ User=ubuntu
 Group=ubuntu
 WorkingDirectory=/home/ubuntu/soccer_monitor/reem_trading
 ExecStart=/home/ubuntu/soccer_monitor/reem_trading/.venv/bin/python copy_bot.py --live
-# Uncertain or rejected orders need reconciliation rather than an automatic replay.
-Restart=no
+# Safe to restart: an order with an unknown outcome is looked up in Reem's history, never resent blindly.
+Restart=on-failure
+RestartSec=30
 Environment=PYTHONUNBUFFERED=1
 UMask=0077
 TimeoutStopSec=120

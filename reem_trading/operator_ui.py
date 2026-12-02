@@ -1,5 +1,7 @@
 """Private Telegram controls, buy approvals and durable operator notifications."""
+import html
 import json
+import re
 import logging
 import time
 
@@ -144,8 +146,21 @@ class Operator:
                     "SELECT * FROM notices WHERE sent=0 ORDER BY CASE WHEN id LIKE 'command:%' OR id LIKE 'halted:%' "
                     "OR id LIKE 'approval:%' THEN 0 WHEN id LIKE 'connection:%' THEN 1 ELSE 2 END, rowid LIMIT 5").fetchall():
                 markup = json.loads(row['markup']) if row['markup'] else KEYBOARD
-                sent = self.api('sendMessage', chat_id=self.user_id, text=row['text'][:4000], parse_mode='HTML',
-                                disable_web_page_preview=True, reply_markup=markup)
+                try:
+                    sent = self.api('sendMessage', chat_id=self.user_id, text=row['text'][:4000], parse_mode='HTML',
+                                    disable_web_page_preview=True, reply_markup=markup)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 400:
+                        raise
+                    # Telegram refused this message (formatting or length): send it as plain text, else drop it.
+                    plain = html.unescape(re.sub(r'<[^>]+>', '', row['text']))[:4000]
+                    try:
+                        sent = self.api('sendMessage', chat_id=self.user_id, text=plain, reply_markup=markup)
+                    except httpx.HTTPStatusError as again:
+                        if again.response.status_code != 400:
+                            raise
+                        logger.warning('Telegram refused notice %s; dropped', row['id'])
+                        sent = None
                 with self.store.db:
                     self.store.db.execute('UPDATE notices SET sent=1 WHERE id=?', (row['id'],))
                     if row['id'].startswith('approval:') and isinstance(sent, dict):

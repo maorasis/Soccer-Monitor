@@ -108,8 +108,9 @@ def source_fills(trades, wallet):
         for order, asset, side, shares, price in legs:
             if not D(shares).is_finite() or D(shares) <= 0:
                 continue  # Empty maker legs carry nothing to copy.
-            if not ZERO < positive(price) <= 1:
-                raise Halt('Invalid source fill price')
+            if not D(price).is_finite() or not ZERO < D(price) <= 1:
+                logger.warning('Ignoring source fill with invalid price %s in trade %s', price, trade.id)
+                continue
             fills.append(Fill(f'{trade.id}:{order}:{asset}', str(asset), side, shares, price,
                               order, trade.matched_at.timestamp(), getattr(trade, 'transaction_hash', None)))
     return sorted(fills, key=lambda f: (f.timestamp, f.id))
@@ -250,7 +251,11 @@ def transient(exc):
     """Read failures that should be retried rather than stop copying."""
     from polymarket.errors import (RequestRejectedError, UnexpectedResponseError, RateLimitError, TransportError,
                                    TimeoutError as SdkTimeout, ConnectionLostError)
-    if isinstance(exc, (Retry, UnexpectedResponseError, RateLimitError, TransportError, SdkTimeout, ConnectionLostError)):
+    from pydantic import ValidationError
+    if isinstance(exc, (Retry, UnexpectedResponseError, RateLimitError, TransportError, SdkTimeout, ConnectionLostError,
+                        json.JSONDecodeError, ValidationError)):
+        return True  # A non-JSON error page or an unexpected row shape: read again next cycle.
+    if isinstance(exc, sqlite3.OperationalError) and 'locked' in str(exc):
         return True
     return isinstance(exc, RequestRejectedError) and (exc.status == 429 or exc.status >= 500)
 
@@ -542,7 +547,8 @@ class CopyBot:
             if status in ('LIVE', 'DELAYED'):
                 continue  # Not in the open-order list yet.
             with self.store.db:
-                self.store.db.execute('UPDATE operations SET active=0 WHERE id=?', (operation['id'],))
+                self.store.db.execute('UPDATE operations SET active=0, error=? WHERE id=?',
+                                      ('filled' if status == 'MATCHED' else 'closed on Polymarket', operation['id']))
                 if status != 'MATCHED':  # Fills are reported separately.
                     asset = json.loads(operation['intent'])['asset_id']
                     self.store.notice(f'mirror-closed:{operation["id"]}', messages.mirror_closed(self.info(asset)))
@@ -588,7 +594,8 @@ class CopyBot:
         operations = self.store.operations()
         rejected_sources = {r['source_order'] for r in operations if r['state'] == 'rejected' and r['source_order']}
         # A mirror that already ran (filled, or closed on Polymarket) is not placed again for the same source order.
-        mirrored = {(r['source_order'], r['fingerprint']) for r in operations if r['state'] == 'accepted' and r['source_order']}
+        mirrored = {(r['source_order'], r['fingerprint']) for r in operations if r['state'] == 'accepted' and r['source_order']
+                    and (r['active'] or r['error'] in ('filled', 'closed on Polymarket'))}
         orders = {o.id: o for o in source_orders if o.side == 'SELL'}
         active = [r for r in operations if r['active']]
         # Only a complete successful source scan is allowed to drive cancellations.
@@ -612,8 +619,9 @@ class CopyBot:
             if len({f.side for f in group}) > 1:
                 sequences = [getattr(f, 'chain_sequence', None) for f in group]
                 if None in sequences or len(set(sequences)) != len(sequences):
-                    raise Halt('Mixed BUY/SELL fills have ambiguous execution order; no trades copied')
-        trades.sort(key=lambda f: (f.timestamp, getattr(f, 'chain_sequence', None) or (0, 0), f.id))
+                    logger.warning('Tied BUY/SELL source fills without chain order; copying BUYs first')
+        # A position must be bought before it can be sold, so an unresolved tie puts the BUY first.
+        trades.sort(key=lambda f: (f.timestamp, getattr(f, 'chain_sequence', None) or (0, 0), f.side != 'BUY', f.id))
         for trade in trades:
             if self.store.seen(trade.id):
                 continue
@@ -767,7 +775,9 @@ class PolymarketBroker:
                     continue
                 if transient(exc):
                     raise
-                raise Halt(f'Cannot reconcile follower order {order_id}') from exc
+                if exc.status in (401, 403):
+                    raise Halt(f'Polymarket refused reading follower order {order_id}; check the credentials') from exc
+                raise Retry(f'Cannot read follower order {order_id} (HTTP {exc.status})') from exc
             resolved = sum((size for status, size in legs if status in ('CONFIRMED', 'FAILED')), ZERO)
             status = str(order.status).upper()
             # A resting (LIVE) limit order is not "settling": only matched shares that haven't settled are.
@@ -1010,18 +1020,14 @@ def resolve_fill_order(http, fills, rpc_url):
         groups.setdefault(fill.timestamp, []).append(fill)
     sequences = {}
     for group in groups.values():
-        if len({f.side for f in group}) < 2:
-            continue
+        if len({f.side for f in group}) < 2 or not all(f.tx_hash for f in group):
+            continue  # Without settlement hashes the copy falls back to BUY first.
         for fill in group:
-            if not fill.tx_hash:
-                raise Halt('Cannot order tied source fills without settlement hashes')
             if fill.tx_hash not in sequences:
                 receipt = rpc_call(http, rpc_url, 'eth_getTransactionReceipt', [fill.tx_hash])
                 if not receipt or receipt.get('status') != '0x1':
                     raise Retry('Tied source fills do not have stable settlement receipts')
                 sequences[fill.tx_hash] = (int(receipt['blockNumber'], 16), int(receipt['transactionIndex'], 16))
-        if len({sequences[f.tx_hash] for f in group}) != len(group):
-            raise Halt('Same-transaction mixed-side fills require manual reconciliation')
     return [dataclasses.replace(f, chain_sequence=sequences[f.tx_hash]) if f.tx_hash in sequences else f for f in fills]
 
 
@@ -1130,7 +1136,8 @@ def main():
                                 bot.cycle(trades, orders, source, source_pending=pending_source)
                             ui.checked(len(broker._orders), account)
                     except (httpx.HTTPError, TransportError, RateLimitError) as exc:
-                        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                        if (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403)
+                                and exc.request.url.host.endswith('polymarket.com')):
                             ui.halt('Account authentication failed; check local API credentials')
                         else:
                             ui.connection_failed(type(exc).__name__)

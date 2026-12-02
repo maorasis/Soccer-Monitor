@@ -10,8 +10,8 @@ from copy_bot import buy_amount, sell_shares, source_fills, SourceReader, Store,
 NOW = 1_800_000_000
 WALLET = '0x' + '1' * 40
 
-def fill(key='buy1', side='BUY', size='100', order='source-buy', timestamp=NOW + 1):
-    return NS(id=key, asset='123', side=side, shares=D(size), price=D('.5'), order_id=order, timestamp=timestamp, source_before=D('100'))
+def fill(key='buy1', side='BUY', size='100', order='source-buy', timestamp=NOW + 1, price='.5', asset='123'):
+    return NS(id=key, asset=asset, side=side, shares=D(size), price=D(price), order_id=order, timestamp=timestamp, source_before=D('100'))
 
 def order(key='sell1', price='.8', size='100', matched='0', created=NOW + 1):
     return NS(id=key, asset_id='123', side='SELL', price=D(price), original_size=D(size),
@@ -31,6 +31,9 @@ class Broker:
         self.raise_on_post = None
         self.minimum = D('0')
         self.reserved = {}
+        self.markets = {}
+    def market(self, asset):
+        return self.markets.get(asset, {'title': 'Hull City vs. Nottingham Forest: O/U 4.5', 'outcome': 'Under', 'sport': True})
     def min_order_size(self, asset):
         return self.minimum
     def snapshot(self):
@@ -70,10 +73,35 @@ class CopyTests(unittest.TestCase):
         self.broker.confirmed = [fill('follower-fill', order='follower-1', size='50')]
         self.broker.positions = {'123': D('50')}
         self.bot.cycle([fill()], [], self.source)
-    def test_buy_uses_total_equity_not_cash(self):
-        self.assertEqual(buy_amount(D('100'), D('2000'), D('1000')), D('50.00'))
+    def test_bets_up_to_50_are_copied_one_to_one_and_larger_bets_at_half(self):
+        from copy_bot import copy_factor
+        self.assertEqual((copy_factor(D('50')), copy_factor(D('50.01'))), (D(1), D('0.5')))
+        self.assertEqual(buy_amount(D('40'), copy_factor(D('40'))), D('40.00'))
+        self.assertEqual(buy_amount(D('60'), copy_factor(D('60'))), D('30.00'))
+        self.bot.cycle([fill()], [], self.source)  # $50 bet
+        self.assertEqual(self.broker.sent[0]['amount'], '50.00')
+        self.bot.cycle([fill(), fill('big', size='120', order='big-order', timestamp=NOW + 2)], [], self.source)  # $60 bet
+        self.assertEqual(self.broker.sent[1]['amount'], '30.00')
+    def test_split_fills_of_one_order_are_sized_and_bought_together(self):
+        parts = [fill('part1', size='70', order='big-order'), fill('part2', size='50', order='big-order')]  # $35 + $25
+        self.bot.cycle(parts, [], self.source)
+        self.assertEqual([s['amount'] for s in self.broker.sent], ['30.00'])
+        self.assertTrue(self.db.seen('part1') and self.db.seen('part2'))
+    def test_later_fills_of_a_large_resting_order_keep_the_half_rule(self):
+        resting = NS(id='limit-buy', side='BUY', original_size=D('200'), price=D('.5'))  # a $100 order
+        self.bot.cycle([fill('first', size='40', order='limit-buy')], [resting], self.source)  # $20 filled so far
+        self.assertEqual(self.broker.sent[0]['amount'], '10.00')
+    def test_low_cash_buys_with_what_is_left_or_skips_below_one_dollar(self):
+        self.broker.cash = D('20.509')
         self.bot.cycle([fill()], [], self.source)
-        self.assertEqual(self.broker.sent[0]['amount'], '25.00')
+        self.assertEqual(self.broker.sent[0]['amount'], '20.50')
+        note = self.db.db.execute('SELECT note FROM operations').fetchone()[0]
+        self.assertIn('Not enough cash', note)
+        self.broker.cash = D('0.50')
+        self.bot.cycle([fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
+        self.assertEqual(len(self.broker.sent), 1)
+        self.assertTrue(self.db.seen('next'))
+        self.assertIn('Not enough cash', self.db.db.execute("SELECT text FROM notices WHERE id='skip:next'").fetchone()[0])
     def test_buy_carries_ten_percent_cap_from_source_fill(self):
         trade = fill()
         trade.price = D('.8')
@@ -83,7 +111,6 @@ class CopyTests(unittest.TestCase):
     def test_overpriced_buy_is_permanently_skipped_without_submission(self):
         from copy_bot import SkipBuy
         from unittest.mock import patch
-        self.broker.cash = D('0')
         with patch.object(self.broker, 'prepare', side_effect=SkipBuy('Ask exceeds source price + 10%')):
             self.bot.cycle([fill()], [], self.source)
         self.assertEqual(self.broker.sent, [])
@@ -93,10 +120,10 @@ class CopyTests(unittest.TestCase):
         self.assertEqual(self.broker.sent, [])
         self.assertIn('10%', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
 
-    def test_nonfinite_or_zero_equity_is_rejected(self):
+    def test_nonfinite_or_zero_amounts_are_rejected(self):
         for value in [D('0'), D('-1'), D('NaN'), D('Infinity')]:
             with self.assertRaises(ValueError):
-                buy_amount(D('100'), value, D('1000'))
+                buy_amount(value, D(1))
     def test_proportional_partial_and_full_sells(self):
         self.assertEqual(sell_shares(D('40'), D('100'), D('25')), D('10.000000'))
         self.assertEqual(sell_shares(D('100'), D('100'), D('25')), D('25.000000'))
@@ -236,11 +263,46 @@ class CopyTests(unittest.TestCase):
         self.buy()
         self.bot.cycle([fill()], [order(created=NOW - 1)], self.source)
         self.assertEqual(len(self.broker.sent), 1)
-    def test_missing_cash_stops_instead_of_using_cash_percentage(self):
-        self.broker.cash = D('1')
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill()], [], self.source)
+    def non_sport(self):
+        self.broker.markets['123'] = {'title': 'Xi Jinping out before 2027?', 'outcome': 'Yes', 'sport': False}
+    def test_non_sports_buy_waits_for_approval_then_buys(self):
+        self.non_sport()
+        self.bot.cycle([fill()], [], self.source)
+        self.bot.cycle([fill()], [], self.source)
         self.assertEqual(self.broker.sent, [])
+        approval = self.db.db.execute('SELECT * FROM approvals').fetchone()
+        self.assertEqual((approval['state'], approval['amount']), ('waiting', '50.00'))
+        notice = self.db.db.execute("SELECT * FROM notices WHERE id='approval:1'").fetchone()
+        self.assertIn('approve:1', notice['markup'])
+        self.db.db.execute("UPDATE approvals SET state='approved'")
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(self.broker.sent[0]['amount'], '50.00')
+        self.assertEqual(tuple(self.db.db.execute('SELECT state, settled FROM approvals').fetchone()), ('done', 1))
+        self.assertIn('Approved by you', self.db.db.execute('SELECT note FROM operations').fetchone()[0])
+    def test_declined_or_expired_approvals_skip_the_bet(self):
+        self.non_sport()
+        self.bot.cycle([fill()], [], self.source)
+        self.db.db.execute("UPDATE approvals SET state='declined'")
+        self.bot.cycle([fill()], [], self.source)
+        self.assertTrue(self.db.seen('buy1'))
+        self.bot.cycle([fill('late', order='other', timestamp=NOW + 2)], [], self.source)
+        self.db.db.execute("UPDATE approvals SET deadline=0 WHERE order_id='other'")
+        self.bot.cycle([fill('late', order='other', timestamp=NOW + 2)], [], self.source)
+        self.assertTrue(self.db.seen('late'))
+        self.assertEqual(self.broker.sent, [])
+        states = [r[0] for r in self.db.db.execute('SELECT state FROM approvals ORDER BY id')]
+        self.assertEqual(states, ['declined', 'expired'])
+    def test_source_exit_cancels_a_waiting_approval(self):
+        self.non_sport()
+        self.bot.cycle([fill()], [], self.source)
+        self.bot.cycle([fill(), fill('sell', 'SELL', '100', 'market-sell', NOW + 2)], [], self.source)
+        self.assertEqual(self.broker.sent, [])
+        self.assertEqual(self.db.db.execute('SELECT state FROM approvals').fetchone()[0], 'cancelled')
+        self.assertTrue(self.db.seen('buy1') and self.db.seen('sell'))
+    def test_sports_buys_never_wait_for_approval(self):
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(len(self.broker.sent), 1)
+        self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM approvals').fetchone()[0], 0)
     def test_ambiguous_submission_is_persisted_and_never_retried(self):
         self.broker.fail = True
         with self.assertRaises(Halt):

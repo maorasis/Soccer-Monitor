@@ -1,0 +1,197 @@
+"""Friendly Telegram texts for Reem. All texts use Telegram HTML parse mode."""
+import os
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from html import escape
+
+D = Decimal
+HALF_RULE_LIMIT = D('50')
+
+
+def _zone():
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(os.getenv('REEM_TIMEZONE', 'Asia/Jerusalem'))
+    except Exception:
+        return timezone.utc
+
+
+def clock(timestamp):
+    return datetime.fromtimestamp(timestamp, _zone()).strftime('%H:%M')
+
+
+def usd(value):
+    value = D(value)
+    sign = '−' if value < 0 else ''
+    return f'{sign}${abs(value).quantize(D(".01"), ROUND_HALF_UP):,}'
+
+
+def signed_usd(value):
+    value = D(value)
+    return ('+' if value >= 0 else '') + usd(value)
+
+
+def cents(price):
+    value = (D(price) * 100).quantize(D('.1'), ROUND_HALF_UP).normalize()
+    return f'{value:f}¢'
+
+
+def shares(count):
+    return f'{D(count).quantize(D(".01"), ROUND_DOWN):,}'
+
+
+def market(info):
+    icon = '🏟' if info.get('sport') else '🌐'
+    text = f'{icon} <b>{escape(info.get("title") or "Unknown market")}</b>'
+    if info.get('outcome'):
+        text += f'\n🎯 Pick: <b>{escape(info["outcome"])}</b>'
+    return text
+
+
+def sizing(source_cost, factor):
+    rule = 'same amount (up to $50)' if D(factor) == 1 else 'half (over $50)'
+    return f'👤 Source bet: {usd(source_cost)} → {rule}'
+
+
+# --- Buying -----------------------------------------------------------------
+
+def approval_request(info, source_cost, factor, amount, source_price, max_price, deadline):
+    return (f'🔔 <b>New bet — your approval needed</b>\n\n{market(info)}\n'
+            f'{sizing(source_cost, factor)}\n'
+            f'💵 Your bet: <b>{usd(amount)}</b> at ~{cents(source_price)} (max {cents(max_price)})\n\n'
+            f'⏳ Auto-skip at <b>{clock(deadline)}</b> if you don\'t answer.')
+
+
+def approval_buttons(approval_id, amount):
+    return {'inline_keyboard': [[{'text': f'✅ Buy {usd(amount)}', 'callback_data': f'approve:{approval_id}'},
+                                 {'text': '❌ Skip', 'callback_data': f'skip:{approval_id}'}]]}
+
+
+APPROVAL_STATUS = {
+    'approved': '✅ <b>Approved</b> — buying now…',
+    'done': '✅ <b>Approved and placed</b>',
+    'declined': '❌ <b>You skipped this bet</b>',
+    'expired': '⏰ <b>No answer in time — skipped</b>',
+    'cancelled': '↩️ <b>Cancelled</b> — the source already sold this position',
+    'skipped': '⏭ <b>Approved, but not bought</b>',
+}
+
+
+def approval_closed(request_text, state, reason=None):
+    line = APPROVAL_STATUS.get(state, state)
+    if reason:
+        line += f'\n{escape(reason)}'
+    return f'{request_text}\n\n{line}'
+
+
+def bought(info, count, price, note=None):
+    text = (f'🟢 <b>Bought</b>\n\n{market(info)}\n'
+            f'💵 {usd(D(count) * D(price))} → {shares(count)} shares at {cents(price)}')
+    if note:
+        text += '\n' + note
+    return text
+
+
+def bought_note(source_cost, factor, approved, wanted=None, amount=None, sport=False):
+    lines = [sizing(source_cost, factor)]
+    if wanted is not None and amount is not None and D(amount) < D(wanted):
+        lines.append(f'⚠️ Not enough cash for {usd(wanted)} — bought {usd(amount)} instead')
+    lines.append('✋ Approved by you' if approved else ('⚡ Sports — copied automatically' if sport else '⚡ Copied automatically'))
+    return '\n'.join(lines)
+
+
+def buy_skipped(info, reason, source_cost=None):
+    text = f'⏭ <b>Bet skipped</b>\n\n{market(info)}\n'
+    if source_cost is not None:
+        text += f'👤 Source bet: {usd(source_cost)}\n'
+    return text + f'💬 {reason}'
+
+
+def price_moved(lowest_ask, cap):
+    return f'The price moved to {cents(lowest_ask)}, above your limit of {cents(cap)} (source price + 10%).'
+
+
+# --- Selling ----------------------------------------------------------------
+
+def sold(info, count, price, average_cost=None):
+    text = (f'🔴 <b>Sold</b>\n\n{market(info)}\n'
+            f'💵 {shares(count)} shares at {cents(price)} = {usd(D(count) * D(price))}')
+    if average_cost:
+        profit = (D(price) - D(average_cost)) * D(count)
+        pct = ((D(price) / D(average_cost) - 1) * 100).quantize(D('.1'), ROUND_HALF_UP)
+        icon = '📈' if profit >= 0 else '📉'
+        text += f'\n{icon} Result: <b>{signed_usd(profit)}</b> ({"+" if pct >= 0 else ""}{pct}%) vs. buy price {cents(average_cost)}'
+    return text
+
+
+def sell_order_placed(info, count, price):
+    return (f'📌 <b>Sell order placed</b>\n\n{market(info)}\n'
+            f'💵 {shares(count)} shares at {cents(price)} — it sells if the price gets there')
+
+
+def sell_order_cancelled(info):
+    return f'🗑 <b>Sell order cancelled</b>\n\n{market(info)}\n💬 The source changed or closed its own sell order.'
+
+
+def sell_order_too_small(info, count, minimum):
+    return (f'ℹ️ <b>Sell order not copied</b>\n\n{market(info)}\n'
+            f'💬 Your share ({shares(count)} shares) is below this market\'s minimum of {shares(minimum)} for waiting orders. '
+            'If the source\'s order sells, you will sell right away too.')
+
+
+def sell_nothing_to_sell(info, count, price):
+    return (f'ℹ️ <b>Source sold — nothing to sell</b>\n\n{market(info)}\n'
+            f'👤 Source sold {shares(count)} shares at {cents(price)}\n💬 You have no copied shares in this market.')
+
+
+def sell_covered(info, count, price):
+    return (f'✅ <b>Already sold</b>\n\n{market(info)}\n'
+            f'💬 Your sell order already sold {shares(count)} shares, average {price}. Nothing more to do.')
+
+
+def sell_too_small(info):
+    return f'ℹ️ <b>Source sold a tiny amount</b>\n\n{market(info)}\n💬 Your share rounds to zero, so nothing was sold.'
+
+
+def order_rejected(info, side, reason, continuing):
+    tail = 'Copying continues.' if continuing else 'Copying is stopped until the bot is checked.'
+    return f'⚠️ <b>Polymarket refused the {side.lower()} order</b>\n\n{market(info)}\n💬 {escape(reason)}\n{tail}'
+
+
+# --- Bot state ----------------------------------------------------------------
+
+def status(state, last_check, cash, equity, open_orders, waiting, error=None, connection_ok=True):
+    icon, label = {'running': ('🟢', 'Copying is ON'), 'paused': ('⏸', 'Paused'), 'error': ('🛑', 'Stopped')}[state]
+    lines = ['📊 <b>Reem copy bot</b>', '', f'{icon} {label}']
+    if not connection_ok:
+        lines.append('📡 Connection problem — no new trades until it\'s back')
+    if cash is not None and equity is not None:
+        lines.append(f'💰 Cash: {usd(cash)}   📈 Bets: {usd(D(equity) - D(cash))}')
+    lines.append(f'📋 Open orders: {open_orders if open_orders is not None else "unknown yet"}')
+    if waiting:
+        lines.append(f'🔔 Waiting for your approval: {waiting}')
+    lines.append(f'🕒 Last check: {clock(last_check) if last_check else "not yet"}')
+    if error:
+        lines += ['', f'⚠️ Reason: {escape(error)}', 'The bot must be checked and restarted; Resume cannot clear this.']
+    return '\n'.join(lines)
+
+
+MENU = '\n\nUse the buttons below: 📊 Status · ⏸ Pause · ▶️ Resume'
+STARTED = '🤖 <b>Copy bot is online</b>\nSports bets are copied automatically; other bets wait for your OK.'
+STARTED_PAUSED = '🤖 <b>Copy bot is online</b>\n⏸ Still paused — press ▶️ Resume to start copying.'
+STOPPED = '😴 <b>Copy bot went offline</b>\nNothing is copied until it restarts. Open orders on Polymarket stay as they are.'
+PAUSED = ('⏸ <b>Paused</b>\nNo new bets, sells or cancellations. Your open bets and orders stay as they are '
+          '(an order sent just before this can still fill).')
+RESUMED = '▶️ <b>Resumed</b>\nCatching up on anything the source did while paused.'
+RESUME_ASK = ('▶️ <b>Resume copying?</b>\nThe bot will catch up on what the source did while paused, '
+              'so some bets may be placed late, at today\'s prices.')
+RESUME_BLOCKED = '🛑 Resume is blocked by an error. The bot must be checked and restarted first.'
+CONNECTION_LOST = '📡 <b>Connection problem</b>\nNo new trades until it\'s back. Open orders may still fill.'
+CONNECTION_RESTORED = '✅ <b>Connection restored</b> — copying normally again.'
+TELEGRAM_LOST = '📡 Telegram was unreachable for a while; trading waited until it came back.'
+TELEGRAM_RESTORED = '✅ Telegram is back — any missed messages follow.'
+
+
+def halted(reason):
+    return (f'🛑 <b>Copying stopped</b>\n💬 {escape(reason)}\n\n'
+            'Nothing new will be bought or sold until the bot is checked and restarted. Your current bets are untouched.')

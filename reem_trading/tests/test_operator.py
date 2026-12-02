@@ -37,9 +37,10 @@ class OperatorTests(unittest.TestCase):
         self.buy()
         notices=list(self.db.db.execute('SELECT * FROM notices'))
         text='\n'.join(r['text'] for r in notices)
-        self.assertIn('Submitted',text)
-        self.assertIn('Confirmed fill',text)
-        self.assertIn('0.5',text)
+        self.assertIn('Bought',text)
+        self.assertIn('50¢',text)
+        self.assertIn('Hull City',text)
+        self.assertFalse(any(r['id'].startswith('submitted:') for r in notices))  # market buys report the fill only
         count=len(notices)
         self.bot.cycle([fill()],[],self.source)
         self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM notices').fetchone()[0],count)
@@ -55,7 +56,7 @@ class OperatorTests(unittest.TestCase):
         self.assertIn('unknown',ui.status().lower())
         ui.checked(3)
         self.assertIn('3',ui.status())
-        self.assertIn('Last successful',ui.status())
+        self.assertIn('Last check',ui.status())
     def test_notification_outage_does_not_leak_token_and_queue_survives(self):
         self.buy()
         ui=self.ui(lambda r:httpx.Response(503))
@@ -80,7 +81,8 @@ class OperatorTests(unittest.TestCase):
             ui.queue('backlog:'+str(n),'old trade')
         ui.command('/pause',999)
         ui.flush()
-        self.assertIn('PAUSED',sent[0]['text'])
+        self.assertIn('Paused',sent[0]['text'])
+        self.assertEqual(sent[0]['parse_mode'],'HTML')
     def test_covered_sell_reports_source_and_follower_prices(self):
         self.buy()
         self.bot.cycle([fill()],[order()],self.source)
@@ -92,7 +94,7 @@ class OperatorTests(unittest.TestCase):
         self.bot.cycle([fill(),sold],[order(matched='40')],self.source)
         row=self.db.db.execute("SELECT text FROM notices WHERE id='covered:source-sell'").fetchone()
         self.assertIn('0.800000',row['text'])
-        self.assertIn('No extra sale',row['text'])
+        self.assertIn('Nothing more to do',row['text'])
     def test_zero_size_sell_with_prior_credit_is_reported_without_division(self):
         from decimal import Decimal as D
         self.buy()
@@ -103,7 +105,7 @@ class OperatorTests(unittest.TestCase):
         sale.source_before=D('1000000000')
         self.bot.cycle([fill(),sale],[order(matched='40')],self.source)
         self.assertTrue(self.db.seen('dust'))
-        self.assertIn('precision',self.db.db.execute("SELECT text FROM notices WHERE id='skip:dust'").fetchone()['text'])
+        self.assertIn('rounds to zero',self.db.db.execute("SELECT text FROM notices WHERE id='skip:dust'").fetchone()['text'])
     def test_connection_failure_and_recovery_alerts_do_not_repeat(self):
         ui=self.ui(lambda r:httpx.Response(200,json={'ok':True,'result':[]}))
         ui.connection_failed('TimeoutError')
@@ -111,8 +113,67 @@ class OperatorTests(unittest.TestCase):
         ui.checked(1)
         ui.checked(1)
         rows=list(self.db.db.execute('SELECT text FROM notices'))
-        self.assertEqual(sum('Connection lost' in r['text'] for r in rows),1)
+        self.assertEqual(sum('Connection problem' in r['text'] for r in rows),1)
         self.assertEqual(sum('Connection restored' in r['text'] for r in rows),1)
+    def callback(self, data, user=42, update_id=5):
+        return {'update_id':update_id,'callback_query':{'id':'q','data':data,'from':{'id':user},
+                'message':{'message_id':77,'chat':{'id':user,'type':'private'}}}}
+    def approval_ui(self, updates):
+        self.broker.markets['123']={'title':'Xi Jinping out before 2027?','outcome':'Yes','sport':False}
+        self.bot.cycle([fill()],[],self.source)
+        calls=[]
+        def respond(req):
+            body=json.loads(req.content)
+            calls.append((req.url.path.rsplit('/',1)[-1],body))
+            if req.url.path.endswith('getUpdates'):
+                return httpx.Response(200,json={'ok':True,'result':updates})
+            if req.url.path.endswith('sendMessage'):
+                return httpx.Response(200,json={'ok':True,'result':{'message_id':77}})
+            return httpx.Response(200,json={'ok':True,'result':True})
+        return self.ui(respond),calls
+    def test_approval_request_has_buttons_and_approve_button_works(self):
+        ui,calls=self.approval_ui([self.callback('approve:1')])
+        self.assertTrue(ui.flush())
+        send=[b for m,b in calls if m=='sendMessage'][0]
+        self.assertIn('approval needed',send['text'])
+        self.assertEqual(send['reply_markup']['inline_keyboard'][0][0]['callback_data'],'approve:1')
+        self.assertTrue(ui.poll())
+        self.assertEqual(self.db.db.execute('SELECT state FROM approvals').fetchone()[0],'approved')
+        self.assertIn('Approved',[b for m,b in calls if m=='answerCallbackQuery'][0]['text'])
+        ui.flush()
+        edit=[b for m,b in calls if m=='editMessageText'][-1]
+        self.assertEqual(edit['message_id'],77)
+        self.assertIn('buying now',edit['text'])
+        self.bot.cycle([fill()],[],self.source)
+        self.assertEqual(len(self.broker.sent),1)
+    def test_buttons_from_others_or_after_the_deadline_are_ignored(self):
+        ui,calls=self.approval_ui([self.callback('approve:1',user=99,update_id=5)])
+        ui.flush()
+        ui.poll()
+        self.assertEqual(self.db.db.execute('SELECT state FROM approvals').fetchone()[0],'waiting')
+        self.db.db.execute('UPDATE approvals SET deadline=0')
+        ui2,calls2=self.approval_ui([self.callback('approve:1',update_id=6)])
+        ui2.poll()
+        self.assertEqual(self.db.db.execute('SELECT state FROM approvals').fetchone()[0],'expired')
+        self.assertIn('no longer open',[b for m,b in calls2 if m=='answerCallbackQuery'][0]['text'])
+        ui2.flush()
+        self.assertIn('No answer in time',[b for m,b in calls2 if m=='editMessageText'][-1]['text'])
+    def test_skip_button_declines(self):
+        ui,calls=self.approval_ui([self.callback('skip:1')])
+        ui.flush()
+        ui.poll()
+        self.bot.cycle([fill()],[],self.source)
+        self.assertEqual(self.broker.sent,[])
+        self.assertTrue(self.db.seen('buy1'))
+    def test_menu_buttons_map_to_commands(self):
+        ui=self.ui(lambda r:httpx.Response(200,json={'ok':True,'result':[]}))
+        ui.command('⏸ Pause',1)
+        self.assertTrue(self.db.paused)
+        ui.command('▶️ Resume',2)
+        self.assertTrue(self.db.paused)
+        self.assertIn('resume:confirm',self.db.db.execute("SELECT markup FROM notices WHERE id='command:2'").fetchone()[0])
+        self.assertEqual(ui.button({'data':'resume:confirm'},3),'▶️ Resumed')
+        self.assertFalse(self.db.paused)
 
 
 
@@ -172,7 +233,7 @@ class RuntimeTests(unittest.TestCase):
                 return text,cycle.call_count
     def test_late_read_failure_does_not_emit_false_recovery(self):
         text,count=self.run_runtime()
-        self.assertEqual(text.count('Connection lost'),1)
+        self.assertEqual(text.count('Connection problem'),1)
         self.assertNotIn('Connection restored',text)
     def test_resume_during_second_poll_defers_copying_until_fresh_cycle(self):
         text,count=self.run_runtime(resume=True)

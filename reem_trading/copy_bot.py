@@ -20,6 +20,8 @@ from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
 from types import SimpleNamespace
 
+import messages
+
 logger = logging.getLogger('ReemTrading')
 D = Decimal
 ZERO = D(0)
@@ -48,8 +50,17 @@ def validate_source_wallet(signer, wallet):
         raise Halt('SOURCE_SIGNER_ADDRESS does not own SOURCE_WALLET_ADDRESS; regenerate credentials using the correct source account owner key')
 
 
-def buy_amount(source_cost, source_equity, follower_equity):
-    return (positive(source_cost) / positive(source_equity) * positive(follower_equity)).quantize(CENT, rounding=ROUND_DOWN)
+MIN_BUY = D('1')  # Polymarket's minimum market BUY in dollars.
+APPROVAL_SECONDS = float(os.getenv('APPROVAL_MINUTES', '30')) * 60
+
+
+def copy_factor(source_order_total):
+    """Bets up to $50 are copied 1:1; larger bets are copied at half size."""
+    return D(1) if positive(source_order_total) <= messages.HALF_RULE_LIMIT else D('0.5')
+
+
+def buy_amount(source_cost, factor):
+    return (positive(source_cost) * D(factor)).quantize(CENT, rounding=ROUND_DOWN)
 
 
 def sell_shares(source_sold, source_before, follower_before):
@@ -108,9 +119,18 @@ class Store:
                 error TEXT
             );
             CREATE TABLE IF NOT EXISTS fills (id TEXT PRIMARY KEY, order_id TEXT, asset TEXT, side TEXT, shares TEXT, price TEXT);
+            CREATE TABLE IF NOT EXISTS order_tiers (order_id TEXT PRIMARY KEY, total TEXT NOT NULL, factor TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS approvals (
+                id INTEGER PRIMARY KEY, order_id TEXT NOT NULL, asset TEXT NOT NULL, events TEXT NOT NULL,
+                amount TEXT NOT NULL, source_cost TEXT NOT NULL, created REAL NOT NULL, deadline REAL NOT NULL,
+                state TEXT NOT NULL, reason TEXT, text TEXT, message_id INTEGER, shown TEXT, settled INTEGER NOT NULL DEFAULT 0
+            );
         ''')
         if 'price' not in {r[1] for r in self.db.execute('PRAGMA table_info(fills)')}:
             self.db.execute('ALTER TABLE fills ADD COLUMN price TEXT')
+        for table, column in (('notices', 'markup'), ('notices', 'created'), ('operations', 'note')):
+            if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
+                self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')
         identity = self.db.execute('SELECT * FROM identity').fetchone()
         if identity is None:
             with self.db:
@@ -125,9 +145,24 @@ class Store:
     def paused(self):
         row = self.db.execute("SELECT value FROM controls WHERE name='paused'").fetchone()
         return row is not None and row[0] == '1'
-    def notice(self, key, text):
-        self.db.execute('INSERT OR IGNORE INTO notices (id,text) VALUES (?,?)',
-                        (key, datetime.now(timezone.utc).isoformat() + '\n' + text))
+    def notice(self, key, text, markup=None):
+        self.db.execute('INSERT OR IGNORE INTO notices (id,text,markup,created) VALUES (?,?,?,?)',
+                        (key, text, json.dumps(markup) if markup else None, datetime.now(timezone.utc).isoformat()))
+    def order_factor(self, order_id, total):
+        """The 50$ tier is fixed the first time a source order is seen, so later partial fills follow it."""
+        row = self.db.execute('SELECT factor FROM order_tiers WHERE order_id=?', (order_id,)).fetchone()
+        if row:
+            return D(row[0])
+        factor = copy_factor(total)
+        with self.db:
+            self.db.execute('INSERT INTO order_tiers VALUES (?,?,?)', (order_id, str(total), str(factor)))
+        return factor
+    def open_approval(self, order_id):
+        return self.db.execute('SELECT * FROM approvals WHERE order_id=? AND settled=0 ORDER BY id DESC', (order_id,)).fetchone()
+    def average_cost(self, asset):
+        rows = list(self.db.execute("SELECT shares,price FROM fills WHERE asset=? AND side='BUY' AND price IS NOT NULL", (asset,)))
+        count = sum((D(r['shares']) for r in rows), ZERO)
+        return sum((D(r['shares']) * D(r['price']) for r in rows), ZERO) / count if count else None
     def close(self):
         self.db.close()
     def seen(self, event):
@@ -138,15 +173,17 @@ class Store:
         return list(self.db.execute('SELECT * FROM operations ORDER BY id'))
     def owned(self):
         return {r['follower_id'] for r in self.operations() if r['follower_id']}
-    def ingest(self, fills):
+    def ingest(self, fills, describe=None):
         owned = self.owned()
         with self.db:
             for fill in fills:
                 if fill.order_id in owned:
+                    # The text is built before inserting, so a SELL's result uses the buy cost before this sale.
+                    text = describe(fill) if describe else f'Confirmed fill: {fill.side} {fill.shares} shares at ${fill.price} per share.'
                     inserted = self.db.execute('INSERT OR IGNORE INTO fills (id,order_id,asset,side,shares,price) VALUES (?,?,?,?,?,?)',
                                                (fill.id, fill.order_id, fill.asset, fill.side, str(fill.shares), str(fill.price))).rowcount
                     if inserted:
-                        self.notice('fill:' + fill.id, f'Confirmed fill: {fill.side} {fill.shares} shares at ${fill.price} per share. Asset {fill.asset}; order {fill.order_id}.')
+                        self.notice('fill:' + fill.id, text)
     def inventory(self, asset):
         return sum((D(r['shares']) * (1 if r['side'] == 'BUY' else -1)
                     for r in self.db.execute('SELECT side,shares FROM fills WHERE asset=?', (asset,))), ZERO)
@@ -195,34 +232,46 @@ class CopyBot:
     def __init__(self, store, broker, sale_position_reader=None):
         self.store, self.broker = store, broker
         self.sale_position_reader = sale_position_reader
+    def info(self, asset):
+        return self.broker.market(asset)
+    def describe(self, fill):
+        """Telegram text for one of Reem's own confirmed fills."""
+        info = self.info(fill.asset)
+        if fill.side == 'BUY':
+            row = self.store.db.execute('SELECT note FROM operations WHERE follower_id=?', (fill.order_id,)).fetchone()
+            return messages.bought(info, fill.shares, fill.price, row['note'] if row else None)
+        return messages.sold(info, fill.shares, fill.price, self.store.average_cost(fill.asset))
     def cancel(self, operation):
         if self.store.paused:
             return
         self.broker.cancel(operation['follower_id'])
         with self.store.db:
             self.store.db.execute('UPDATE operations SET active=0 WHERE id=?', (operation['id'],))
-            self.store.notice(f"cancel:{operation['id']}", f"Cancelled copied sell order {operation['follower_id']} because the source order changed, closed, or its shares were needed for an exit.")
-    def submit(self, intent, *, event=None, credit=ZERO, source_order=None, order_fingerprint=None, source=None, available_cash=None,
-               halt_on_reject=True):
+            asset = json.loads(operation['intent'])['asset_id'] if operation.keys() and 'intent' in operation.keys() else None
+            self.store.notice(f"cancel:{operation['id']}", messages.sell_order_cancelled(self.info(asset) if asset else {}))
+    def submit(self, intent, *, events=(), credit=ZERO, source_order=None, order_fingerprint=None, source=None,
+               halt_on_reject=True, note=None, info=None):
+        """Returns 'submitted', 'skipped' or 'rejected'; None while paused."""
         if self.store.paused:
-            return
+            return None
+        events = [events] if isinstance(events, str) else list(events)
+        info = info if info is not None else self.info(intent['asset_id'])
         # The durable claim precedes POST. Unknown outcomes are never blindly replayed.
         try:
             signed = self.broker.prepare(intent)
         except SkipBuy as exc:
-            if event is None or intent['side'] != 'BUY':
+            if not events or intent['side'] != 'BUY':
                 raise
             with self.store.db:
-                self.store.mark(event, intent['asset_id'])
-                self.store.notice('skip:' + event, f'Permanently skipped source BUY: {exc}. Source: {source}. No order submitted.')
-            return
-        if intent['side'] == 'BUY' and available_cash is not None and D(intent['amount']) > available_cash:
-            raise Halt('Insufficient available cash for the total-account-sized BUY')
+                for event in events:
+                    self.store.mark(event, intent['asset_id'])
+                self.store.notice('skip:' + events[0], messages.buy_skipped(info, str(exc)))
+            return 'skipped'
         payload = dataclasses.asdict(signed) if dataclasses.is_dataclass(signed) else signed
         with self.store.db:
             cursor = self.store.db.execute('''INSERT INTO operations
-                (intent,signed,state,source_order,fingerprint) VALUES (?,?,'pending',?,?)''',
-                (json.dumps(intent), json.dumps(payload), source_order, order_fingerprint))
+                (intent,signed,state,source_order,fingerprint,note) VALUES (?,?,'pending',?,?,?)''',
+                (json.dumps(intent), json.dumps(payload), source_order, order_fingerprint, note))
             operation_id = cursor.lastrowid
         try:
             response = self.broker.post(signed)
@@ -235,20 +284,85 @@ class CopyBot:
             with self.store.db:
                 self.store.db.execute("UPDATE operations SET state='rejected',error=? WHERE id=?",
                                       (response.code, operation_id))
-                self.store.notice(f'rejected:{operation_id}', f'Copy rejected by the exchange ({response.code}); operation {operation_id}. '
-                                  f'Intent: {intent}. Source: {source}. No order was placed.' +
-                                  ('' if halt_on_reject else ' Copying continues; this source order will not be mirrored.'))
+                self.store.notice(f'rejected:{operation_id}', messages.order_rejected(info, intent['side'], str(response.code), not halt_on_reject))
             if halt_on_reject:
                 raise Halt(f'Order rejected ({response.code}); operation {operation_id} needs review')
             logger.warning('Copy rejected (%s); operation %s; continuing', response.code, operation_id)
-            return
+            return 'rejected'
         with self.store.db:
             self.store.db.execute("UPDATE operations SET state='accepted',follower_id=?,active=? WHERE id=?",
                                   (str(response.order_id), int(intent['kind'] == 'limit'), operation_id))
-            if event is not None:
+            for event in events:
                 self.store.mark(event, intent['asset_id'], credit)
-            self.store.notice(f'submitted:{operation_id}', f'Submitted copy (not yet a confirmed fill): {intent}. Source: {source}. Reem order {response.order_id}.')
-        logger.info('Copied %s %s; order %s', intent['kind'], intent['side'], response.order_id)
+            if intent['kind'] == 'limit':
+                self.store.notice(f'submitted:{operation_id}', messages.sell_order_placed(info, D(intent['size']), D(intent['price'])))
+        # Market orders are reported once their fill is confirmed.
+        logger.info('Copied %s %s; order %s; source %s', intent['kind'], intent['side'], response.order_id, source)
+        return 'submitted'
+    def buy(self, trade, trades, source_orders, follower):
+        """Copy one source BUY order (all its new fills together). Returns True when an order was attempted."""
+        approval = self.store.open_approval(trade.order_id)
+        batch = [f for f in trades if f.side == 'BUY' and f.order_id == trade.order_id and not self.store.seen(f.id)]
+        if approval is not None:
+            covered = set(json.loads(approval['events']))
+            if trade.id not in covered:
+                return False  # Later fills of this order wait until the open request is resolved.
+            batch = [f for f in batch if f.id in covered]
+        events = [f.id for f in batch]
+        info = self.info(trade.asset)
+        cost = sum((f.shares * f.price for f in batch), ZERO)
+        count = sum((f.shares for f in batch), ZERO)
+        resting = next((o for o in source_orders if o.id == trade.order_id and o.side == 'BUY'), None)
+        total = (resting.original_size * resting.price if resting is not None else
+                 sum((f.shares * f.price for f in trades if f.side == 'BUY' and f.order_id == trade.order_id), ZERO))
+        factor = self.store.order_factor(trade.order_id, total)
+        wanted = buy_amount(cost, factor)
+        price = cost / count
+        cap = price * D('1.10')
+
+        def settle(state, reason=None, notify=True):
+            with self.store.db:
+                for event in events:
+                    self.store.mark(event, trade.asset)
+                if approval is not None:
+                    self.store.db.execute('UPDATE approvals SET state=?, reason=?, settled=1 WHERE id=?',
+                                          (state, reason, approval['id']))
+                if notify and reason:
+                    self.store.notice('skip:' + trade.id, messages.buy_skipped(info, reason, cost))
+
+        if not info.get('sport'):
+            if approval is None:
+                deadline = time.time() + APPROVAL_SECONDS
+                text = messages.approval_request(info, cost, factor, wanted, price, cap, deadline)
+                with self.store.db:
+                    cursor = self.store.db.execute(
+                        "INSERT INTO approvals (order_id,asset,events,amount,source_cost,created,deadline,state,text) "
+                        "VALUES (?,?,?,?,?,?,?,'waiting',?)",
+                        (trade.order_id, trade.asset, json.dumps(events), str(wanted), str(cost), time.time(), deadline, text))
+                    self.store.notice(f'approval:{cursor.lastrowid}', text, messages.approval_buttons(cursor.lastrowid, wanted))
+                return False
+            if approval['state'] == 'waiting':
+                if time.time() >= approval['deadline']:
+                    settle('expired', notify=False)
+                return False
+            if approval['state'] == 'declined':
+                settle('declined', notify=False)
+                return False
+        amount = min(wanted, max(ZERO, D(follower.cash)).quantize(CENT, rounding=ROUND_DOWN))
+        if amount < MIN_BUY:
+            reason = (f'Not enough cash: {messages.usd(follower.cash)} available.' if wanted >= MIN_BUY else
+                      f'Your bet would be {messages.usd(wanted)}, below Polymarket\'s $1 minimum.')
+            settle('skipped', reason)
+            return False
+        intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount), max_price=str(cap.normalize()))
+        note = messages.bought_note(cost, factor, approval is not None, wanted, amount, info.get('sport'))
+        result = self.submit(intent, events=events, info=info, note=note,
+                             source=f'BUY {count} shares at ${price.normalize()}; order {trade.order_id}')
+        if approval is not None and result is not None:
+            with self.store.db:
+                self.store.db.execute('UPDATE approvals SET state=?, settled=1 WHERE id=?',
+                                      ('done' if result == 'submitted' else 'skipped', approval['id']))
+        return result is not None
     def cycle(self, source_trades, source_orders, source, *, source_pending=False):
         if self.store.paused:
             return
@@ -258,7 +372,7 @@ class CopyBot:
             raise Halt('An unresolved submission exists in the state database; automatic replay is disabled')
         rejected_sources = {r['source_order'] for r in operations if r['state'] == 'rejected' and r['source_order']}
         own = self.store.owned()
-        self.store.ingest(self.broker.fills(self.store.started))
+        self.store.ingest(self.broker.fills(self.store.started), self.describe)
         orders = {o.id: o for o in source_orders if o.side == 'SELL'}
         active = [r for r in operations if r['active']]
         # Only a complete successful source scan is allowed to drive cancellations.
@@ -289,79 +403,84 @@ class CopyBot:
         for trade in trades:
             if self.store.seen(trade.id):
                 continue
-            credit_used = ZERO
             if trade.side == 'BUY':
-                amount = buy_amount(trade.shares * trade.price, source.equity, follower.equity)
-                if amount < CENT:
-                    raise Halt('Proportional BUY is below one cent; cannot copy without changing its allocation')
-                intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount),
-                              max_price=str((positive(trade.price) * D('1.10')).normalize()))
-            else:
-                managed = min(max(ZERO, self.store.inventory(trade.asset)), follower.positions.get(trade.asset, ZERO))
-                credit = self.store.credit(trade.asset)
-                if managed + credit == 0:
-                    with self.store.db:
-                        self.store.mark(trade.id)
-                        self.store.notice('skip:' + trade.id, f'Skipped source SELL: no bot-managed holdings or prior sell credit. Asset {trade.asset}; source {trade.shares} shares at ${trade.price}.')
-                    continue
-                source_before = getattr(trade, 'source_before', None)
-                if source_before is None and self.sale_position_reader is not None:
-                    source_before = self.sale_position_reader(trade)
-                if source_before is None:
-                    raise Halt('Missing historical source balance for SELL; copying is paused')
-                desired = sell_shares(trade.shares, source_before, managed + credit)
-                if desired == 0:
-                    with self.store.db:
-                        self.store.mark(trade.id)
-                        self.store.notice('skip:' + trade.id, f'Skipped source SELL {trade.id}: proportional size rounds below share precision. Source {trade.shares} shares at ${trade.price}.')
-                    continue
-                credit_used = min(credit, desired)
-                shares = desired - credit_used
-                if shares == 0:
-                    price = self.store.credited_price(trade.asset, credit_used)
-                    with self.store.db:
-                        self.store.mark(trade.id, trade.asset, credit_used)
-                        self.store.notice('covered:' + trade.id, f'Source SELL already covered by confirmed mirrored fills: source {trade.shares} shares at ${trade.price}; Reem {credit_used} credited shares at average price {price}. No extra sale placed. Asset {trade.asset}.')
-                    continue
-                # Release copied sell reservations before a market catch-up sale.
-                for operation in active:
-                    if json.loads(operation['intent'])['asset_id'] == trade.asset:
-                        self.cancel(operation)
-                        return
-                reserved = self.broker.open_reservations(own).get(trade.asset, ZERO)
-                if shares > managed - reserved:
-                    raise Halt('Unrelated open sell orders reserve shares needed for a copied SELL')
-                intent = dict(kind='market', asset_id=trade.asset, side='SELL', shares=str(shares))
-            self.submit(intent, event=trade.id, credit=credit_used, available_cash=follower.cash,
-                        source=f'{trade.side} {trade.shares} shares at ${trade.price}; order {trade.order_id}')
+                if self.buy(trade, trades, source_orders, follower):
+                    return  # Refresh fills and balances before deciding the next order.
+                continue
+            info = self.info(trade.asset)
+            # A source exit cancels any buy of this market that is still waiting for Reem.
+            waiting = self.store.db.execute('SELECT * FROM approvals WHERE asset=? AND settled=0', (trade.asset,)).fetchall()
+            if waiting:
+                with self.store.db:
+                    for approval in waiting:
+                        for event in json.loads(approval['events']):
+                            self.store.mark(event, trade.asset)
+                        self.store.db.execute("UPDATE approvals SET state='cancelled', settled=1 WHERE id=?", (approval['id'],))
+            managed = min(max(ZERO, self.store.inventory(trade.asset)), follower.positions.get(trade.asset, ZERO))
+            credit = self.store.credit(trade.asset)
+            if managed + credit == 0:
+                with self.store.db:
+                    self.store.mark(trade.id)
+                    if not waiting:
+                        self.store.notice('skip:' + trade.id, messages.sell_nothing_to_sell(info, trade.shares, trade.price))
+                continue
+            source_before = getattr(trade, 'source_before', None)
+            if source_before is None and self.sale_position_reader is not None:
+                source_before = self.sale_position_reader(trade)
+            if source_before is None:
+                raise Halt('Missing historical source balance for SELL; copying is paused')
+            desired = sell_shares(trade.shares, source_before, managed + credit)
+            if desired == 0:
+                with self.store.db:
+                    self.store.mark(trade.id)
+                    self.store.notice('skip:' + trade.id, messages.sell_too_small(info))
+                continue
+            credit_used = min(credit, desired)
+            shares = desired - credit_used
+            if shares == 0:
+                price = self.store.credited_price(trade.asset, credit_used)
+                with self.store.db:
+                    self.store.mark(trade.id, trade.asset, credit_used)
+                    self.store.notice('covered:' + trade.id, messages.sell_covered(info, credit_used, price))
+                continue
+            # Release copied sell reservations before a market catch-up sale.
+            for operation in active:
+                if json.loads(operation['intent'])['asset_id'] == trade.asset:
+                    self.cancel(operation)
+                    return
+            reserved = self.broker.open_reservations(own).get(trade.asset, ZERO)
+            if shares > managed - reserved:
+                raise Halt('Unrelated open sell orders reserve shares needed for a copied SELL')
+            intent = dict(kind='market', asset_id=trade.asset, side='SELL', shares=str(shares))
+            self.submit(intent, events=[trade.id], credit=credit_used, info=info,
+                        source=f'SELL {trade.shares} shares at ${trade.price}; order {trade.order_id}')
             return  # Refresh fills and balances before deciding the next order.
         reserved = self.broker.open_reservations(own)
         for order in sorted(orders.values(), key=lambda o: (o.created_at, o.id)):
             if (order.created_at.timestamp() < self.store.started or order.id in rejected_sources
                     or any(r['source_order'] == order.id for r in active)):
                 continue
-            managed = min(max(ZERO, self.store.inventory(str(order.asset_id))), follower.positions.get(str(order.asset_id), ZERO))
-            source_shares = source.positions.get(str(order.asset_id), ZERO)
+            asset = str(order.asset_id)
+            managed = min(max(ZERO, self.store.inventory(asset)), follower.positions.get(asset, ZERO))
+            source_shares = source.positions.get(asset, ZERO)
             remaining = order.original_size - order.size_matched
-            available = max(ZERO, managed - reserved.get(str(order.asset_id), ZERO))
+            available = max(ZERO, managed - reserved.get(asset, ZERO))
             if not available or not source_shares or remaining <= 0:
                 continue
             if order.expires_at and order.expires_at.timestamp() < time.time() + 185:
                 with self.store.db:
-                    self.store.notice('expiry:' + order.id, f'Skipped source SELL order {order.id}: less than the SDK minimum expiry time remains.')
+                    self.store.notice('expiry:' + order.id, f'ℹ️ <b>Sell order not copied</b>\n\n{messages.market(self.info(asset))}\n'
+                                      '💬 The source\'s order expires in under 3 minutes, too soon to copy.')
                 logger.warning('Source GTD order %s is too close to expiry to recreate', order.id)
                 continue
             size = min(available, sell_shares(min(remaining, source_shares), source_shares, managed))
-            minimum = self.broker.min_order_size(str(order.asset_id))
+            minimum = self.broker.min_order_size(asset)
             if size < minimum:
                 # A resting copy is optional: when the source order actually fills, its SELL is followed by a market sale.
                 with self.store.db:
-                    self.store.notice('below-minimum:' + order.id,
-                                      f'Did not mirror source SELL limit order {order.id} ({remaining} shares at ${order.price}): '
-                                      f"Reem's proportional size {size} shares is below this market's {minimum}-share minimum for limit orders. "
-                                      'If the source order fills, Reem follows with a market sale.')
+                    self.store.notice('below-minimum:' + order.id, messages.sell_order_too_small(self.info(asset), size, minimum))
                 continue
-            intent = dict(kind='limit', asset_id=str(order.asset_id), side='SELL', price=str(order.price), size=str(size))
+            intent = dict(kind='limit', asset_id=asset, side='SELL', price=str(order.price), size=str(size))
             if order.expires_at:
                 intent['expiration'] = int(order.expires_at.timestamp())
             self.submit(intent, source_order=order.id, order_fingerprint=fingerprint(order), halt_on_reject=False,
@@ -419,6 +538,23 @@ class PolymarketBroker:
         self.position_reader = position_reader
         self._trades, self._orders = [], []
         self._minimums = {}
+        self._markets = {}
+    def market(self, asset):
+        """Market title, picked outcome and whether it is a sports market. Unknown markets count as non-sports."""
+        if asset in self._markets:
+            return self._markets[asset]
+        try:
+            page = next(iter(self.public.list_markets(clob_token_ids=[asset], include_tag=True)))
+            market = page.items[0]
+            outcome = next((o.label for o in (market.outcomes.yes, market.outcomes.no) if str(o.token_id) == asset), None)
+            tags = {str(value).lower() for tag in market.tags for value in (getattr(tag, 'slug', None), getattr(tag, 'label', None)) if value}
+            sports = getattr(market, 'sports', None)
+            sport = 'sports' in tags or bool(sports is not None and getattr(sports, 'sports_market_type', None))
+            self._markets[asset] = {'title': market.question, 'outcome': outcome, 'sport': sport}
+        except Exception as exc:
+            logger.warning('Market lookup failed for %s (%s); treating it as non-sports', asset, type(exc).__name__)
+            return {'title': None, 'outcome': None, 'sport': False}
+        return self._markets[asset]
     def fills(self, start):
         fills, self._trades = self.reader.trades(start)
         self._orders = self.reader.orders()
@@ -476,7 +612,7 @@ class PolymarketBroker:
                 if not asks:
                     raise Halt('No asks available; no BUY submitted')
                 if min(asks) > cap:
-                    raise SkipBuy(f'Current lowest ask ${min(asks)} exceeds the source price + 10% limit (${cap})')
+                    raise SkipBuy(messages.price_moved(min(asks), cap))
                 # The signed bound still protects the BUY if prices move after this read.
                 args['max_price'] = str(cap)
             return self.client.create_market_order(**args, order_type='FOK')
@@ -682,8 +818,7 @@ def main():
         store = Store(folder / 'copy_state.sqlite3', source_wallet, follower_wallet)
         stack.callback(store.close)
         ui = Operator(store, http, required('REEM_TELEGRAM_BOT_TOKEN'), required('REEM_TELEGRAM_USER_ID'))
-        ui.queue(f'start:{time.time_ns()}', 'Reem copy bot started. Send /status for controls. ' +
-                 ('Saved PAUSE is still active.' if store.paused else 'Copying is enabled.'))
+        ui.queue(f'start:{time.time_ns()}', messages.STARTED_PAUSED if store.paused else messages.STARTED)
         try:
             client = stack.enter_context(SecureClient.create(private_key=required('REEM_PRIVATE_KEY'), wallet=follower_wallet))
         except Exception as exc:
@@ -714,8 +849,8 @@ def main():
                         for asset in {str(o.asset_id) for o in orders if o.side == 'SELL'}:
                             source.positions[asset] = token_balance(http, source_wallet, asset, rpc)
                         broker.fills(store.started)
-                        store.ingest(source_fills(broker._trades, follower_wallet))
-                        broker.snapshot()
+                        store.ingest(source_fills(broker._trades, follower_wallet), bot.describe)
+                        account = broker.snapshot()
                         pending_source = any(t.status not in ('CONFIRMED', 'FAILED') for t in raw_trades)
                         ready_for_copy = not store.paused
                         if not pending_source and ready_for_copy:
@@ -724,7 +859,7 @@ def main():
                         if ui.poll() and ui.flush():
                             if ready_for_copy and not store.paused and not stopped:
                                 bot.cycle(trades, orders, source, source_pending=pending_source)
-                            ui.checked(len(broker._orders))
+                            ui.checked(len(broker._orders), account)
                     except (httpx.HTTPError, TransportError, RateLimitError) as exc:
                         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
                             ui.halt('Account authentication failed; check local API credentials')
@@ -751,7 +886,7 @@ def main():
                             bot.cancel(operation)
                         except Exception:
                             logger.error('Could not cancel tracked order %s; check it in Reem’s account', operation['follower_id'])
-            ui.queue(f'stop:{time.time_ns()}', 'Copy bot process stopped. No more copying; inspect any outstanding orders in Polymarket.')
+            ui.queue(f'stop:{time.time_ns()}', messages.STOPPED)
             ui.flush()
 
 if __name__ == '__main__':

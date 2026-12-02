@@ -19,14 +19,13 @@ The bot follows one Polymarket account (the **source**) and copies its new buys,
 
 ## 📱 Telegram controls
 
-Open the Reem bot's **private chat** and send `/start`, `/menu` or `/status`. Command buttons appear below the reply.
+Open the Reem bot's **private chat** and send `/start`. Three buttons appear below the chat:
 
-| Command | Effect |
-| --- | --- |
-| `/status` | State, last successful account check, last known open-order count |
-| `/pause` | Saves Pause and stops new trading actions |
-| `/resume` | Explains what resuming will do. Does **not** resume. |
-| `/resume confirm` | Accepts catch-up and resumes copying |
+| Button | Same as | Effect |
+| --- | --- | --- |
+| 📊 Status | `/status` | State, cash, bets, open orders, requests waiting for approval |
+| ⏸ Pause | `/pause` | Saves Pause and stops new trading actions |
+| ▶️ Resume | `/resume` | Explains what resuming will do and shows a **▶️ Yes, resume** button. Typing `/resume confirm` also works. |
 
 Only the configured Telegram user can control the bot, from their private chat. Other users, groups and channels are ignored. Reem doesn't need server access.
 
@@ -35,30 +34,32 @@ Only the configured Telegram user can control the bot, from their private chat. 
 ## 📊 Status
 
 ```text
-Reem copy bot: RUNNING
-Last successful account check: 2026-11-27T20:00:00+00:00
-Open orders (all Reem orders): 2 (last successful scan)
-Existing orders can still fill while paused.
-Pending notifications: 0
+📊 Reem copy bot
+
+🟢 Copying is ON
+💰 Cash: $225.56   📈 Bets: $194.96
+📋 Open orders: 0
+🔔 Waiting for your approval: 1
+🕒 Last check: 18:04
 ```
 
-- Times are **UTC** (`+00:00`).
+- Times are **Israel time** (set `REEM_TIMEZONE` in `.env` to change it).
 - **Open orders** counts **all** of Reem's open orders, including ones placed outside the bot. It's a snapshot from the last scan, not a live view. Before the first scan it shows **unknown**, not zero.
 
 | State | Meaning | Action |
 | --- | --- | --- |
-| 🟢 **RUNNING** | Copying is on | Check the last account-check time |
-| ⏸️ **PAUSED** | New trading actions blocked | Manage existing orders on Polymarket if needed |
-| 🔴 **STOPPED BY ERROR** | A trading or config error needs review | Host inspects logs and saved operations. Resume can't clear it. |
-| 🟠 **CONNECTION PROBLEM** | Telegram or account checks unavailable | Trading is suspended until checks succeed |
+| 🟢 **Copying is ON** | Copying is on | Check the last-check time |
+| ⏸ **Paused** | New trading actions blocked | Manage existing orders on Polymarket if needed |
+| 🛑 **Stopped** | A trading or config error needs review | Host inspects logs and saved operations. Resume can't clear it. |
+| 📡 **Connection problem** | Telegram or account checks unavailable | Trading is suspended until checks succeed |
 
-**RUNNING ≠ trading right now.** The bot may be waiting for source activity or settlement.
+**Copying is ON ≠ trading right now.** The bot may be waiting for source activity or settlement.
 
 <a id="pause"></a>
 
 ## ⏸️ Pause
 
-Send `/pause` and wait for the **PAUSED** acknowledgement. Slow networks can delay it.
+Press ⏸ Pause and wait for the **⏸ Paused** reply. Slow networks can delay it.
 
 - **While paused:** no new, changed or cancelled orders, and no closed positions. Account reads, status and notifications continue.
 - **Survives** server restarts and process stops. A stop while paused leaves orders alone.
@@ -70,27 +71,29 @@ Send `/pause` and wait for the **PAUSED** acknowledgement. Slow networks can del
 
 ## ▶️ Resume
 
-1. Send `/resume` and read the catch-up warning.
-2. Send `/resume confirm` only if you accept copying the activity missed while paused.
-3. Wait for confirmation.
+1. Press ▶️ Resume and read the catch-up warning.
+2. Press **▶️ Yes, resume** only if you accept copying the activity missed while paused.
+3. Wait for the **▶️ Resumed** reply.
 
 - Resume **catches up from saved history** and can place delayed trades, at the price available **when processed**, not the source's original price. A "new activity only" mode doesn't exist.
-  *Example:* the source bought during the break. After `/resume confirm`, the bot attempts that buy at today's price.
+  *Example:* the source bought during the break. After resuming, the bot attempts that buy at today's price (non-sports buys still ask for approval).
 - **Never delete the state database** to skip missed activity or clear an error. That breaks the record of which positions and orders the bot manages.
 
 <a id="notifications"></a>
 
 ## 🔔 Notifications
 
-Notices are saved locally first, retried until Telegram is reachable, and stamped with UTC time. They also include the asset identifier (the specific market outcome). The examples below are simplified.
+Notices are saved locally first and retried until Telegram is reachable. Every trade notice shows the market name and the pick.
 
-| Notice | Example | Meaning |
-| --- | --- | --- |
-| 📨 **Copy submitted** | `Source: BUY 100 shares at $0.50` / `Reem: market BUY for $25.00` | The order was sent. **Not a fill yet.** Shows both sides with their order references. |
-| ✅ **Confirmed fill** | `BUY 50 shares at $0.50 per share` | Actual fill price and shares. One order can produce several. Match references to compare with the source. |
-| 🔁 **Sale already covered** | `Source: 40 shares at $0.85` / `Reem: 20 credited shares… No extra sale placed.` | Reem's mirrored sell filled before the source's sale appeared, so it's credited rather than sold twice. Older records may show the price as unavailable. |
-| ⏭️ **Skipped** | | E.g. a source sale with no bot-managed holdings, or a sell order expiring too soon to recreate. Insufficient cash or an uncertain submission **stops copying for review** instead. |
-| ❌ **Failed / uncertain** | | Rejected, or the outcome is unknown (the exchange may have the order). The bot keeps the record and **doesn't blindly resubmit**. The host must reconcile Reem's orders and history before a restart. `/resume confirm` can't override it. |
+| Notice | Meaning |
+| --- | --- |
+| 🔔 **New bet — your approval needed** | A non-sports buy. Press ✅ to buy or ❌ to skip; after 30 minutes it is skipped. The message updates with the result. |
+| 🟢 **Bought** | A buy filled: amount, shares, price, the source's bet and the rule used. One order can produce several. |
+| 🔴 **Sold** | A sale filled, with the result versus the average buy price. |
+| 📌 **Sell order placed** / 🗑 **cancelled** | A waiting sell order mirrored from the source, or removed because the source changed it. |
+| ✅ **Already sold** | Reem's sell order filled before the source's sale appeared, so nothing more is sold. |
+| ⏭ **Bet skipped** / ℹ️ | E.g. the price moved more than 10%, not enough cash, or a source sale with nothing to sell. |
+| ⚠️ **Polymarket refused** / 🛑 **Copying stopped** | The exchange rejected an order, or the outcome is unknown. The bot **doesn't blindly resubmit**; the host reviews it. Resume can't override it. |
 
 **Connection notices:**
 - **Lost:** trading waits for a full successful check.
@@ -106,13 +109,16 @@ Control and error notices take priority over routine ones. Notifications retry i
 
 ## 💰 Trading rules
 
-**🟢 Buys:** same percentage of **total account value** (positions included, not just cash).
+**🟢 Buys:** bets up to **$50** are copied at the **same amount**; larger bets at **half**.
 
 ```text
-Source: $100 of $2,000 → 5%  →  Reem: 5% of $1,000 = $50
+Source bets $40  →  Reem bets $40
+Source bets $60  →  Reem bets $30
 ```
 
-Account values are sampled at processing time, and amounts are rounded down to cents. Insufficient cash **stops copying**. It never shrinks the buy.
+- The rule uses the **whole source order**: a $60 bet that fills in parts ($35 + $25) is one $30 buy.
+- **Sports markets** are bought automatically. **Other markets** send an approval request; with no answer in **30 minutes** the bet is skipped. If the source sells before Reem answers, the request is cancelled.
+- **Not enough cash:** the bot buys with what's left. Below Polymarket's $1 minimum, the bet is skipped.
 
 **💲 Price cap:** copied buys may pay at most **10% above the source fill price**, rounded down to the market's price increment (an 80¢ source buy allows up to 88¢).
 - If the lowest ask is higher, the buy is **permanently skipped** and a Telegram notice is sent.

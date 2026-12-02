@@ -381,6 +381,11 @@ class CopyBot:
         if info.get('unknown') and approval is None and time.time() - trade.timestamp < LOOKUP_GRACE_SECONDS:
             logger.info('Market details for %s unavailable; waiting before deciding on approval', trade.asset)
             return True  # Retry next cycle; later fills keep their order.
+        if (wanted < MIN_BUY and resting is not None and approval is None
+                and not any(f.side == 'SELL' and f.asset == trade.asset for f in trades)):
+            # A resting source order filling in small pieces: collect them until they reach Polymarket's $1 minimum.
+            logger.info('Source order %s filled %s so far; waiting for more before copying', trade.order_id, cost)
+            return False
 
         def settle(state, reason=None, notify=True):
             with self.store.db:
@@ -640,7 +645,9 @@ class CopyBot:
             minimum = self.broker.min_order_size(asset)
             if minimum is None:
                 continue  # Order book unavailable right now; try again next cycle.
-            if size <= 0 or size < minimum:
+            if size <= 0:
+                continue  # Only a sub-0.01 remainder is held: nothing to place, nothing worth reporting.
+            if size < minimum:
                 # A resting copy is optional: when the source order actually fills, its SELL is followed by a market sale.
                 with self.store.db:
                     self.store.notice('below-minimum:' + order.id, messages.sell_order_too_small(self.info(asset), size, minimum))

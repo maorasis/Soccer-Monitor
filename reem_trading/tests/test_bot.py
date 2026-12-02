@@ -97,6 +97,30 @@ class CopyTests(unittest.TestCase):
         self.bot.cycle(parts, [], self.source)
         self.assertEqual([s['amount'] for s in self.broker.sent], ['30.00'])
         self.assertTrue(self.db.seen('part1') and self.db.seen('part2'))
+    def test_small_fills_of_a_resting_order_are_collected_until_one_dollar(self):
+        resting = NS(id='limit-buy', side='BUY', original_size=D('20'), price=D('.5'))  # a $10 order
+        first = fill('first', size='1', order='limit-buy')  # $0.50
+        self.bot.cycle([first], [resting], self.source)
+        self.assertEqual((len(self.broker.sent), self.db.seen('first')), (0, False))
+        second = fill('second', size='1.2', order='limit-buy', timestamp=NOW + 2)  # $0.60 more
+        self.bot.cycle([first, second], [resting], self.source)
+        self.assertEqual(self.broker.sent[0]['amount'], '1.10')
+        self.assertTrue(self.db.seen('first') and self.db.seen('second'))
+    def test_small_fill_of_a_finished_order_is_skipped(self):
+        self.bot.cycle([fill('only', size='1', order='done-buy')], [], self.source)
+        self.assertTrue(self.db.seen('only'))
+        self.assertIn('$1 minimum', self.db.db.execute("SELECT text FROM notices WHERE id='skip:only'").fetchone()[0])
+    def test_small_resting_fill_is_skipped_when_the_source_already_sells(self):
+        resting = NS(id='limit-buy', side='BUY', original_size=D('20'), price=D('.5'))
+        sale = fill('sale', 'SELL', '1', 'sell-order', NOW + 2)
+        self.bot.cycle([fill('first', size='1', order='limit-buy'), sale], [resting], self.source)
+        self.assertTrue(self.db.seen('first'))
+    def test_dust_position_does_not_report_a_sell_order_below_minimum(self):
+        self.buy()
+        self.broker.positions['123'] = D('0.009')
+        self.broker.confirmed.append(fill('fs', 'SELL', '49.991', 'manual', NOW + 2))
+        self.bot.cycle([fill()], [order(key='late', size='40')], self.source)
+        self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='below-minimum:late'").fetchone())
     def test_later_fills_of_a_large_resting_order_keep_the_half_rule(self):
         resting = NS(id='limit-buy', side='BUY', original_size=D('200'), price=D('.5'))  # a $100 order
         self.bot.cycle([fill('first', size='40', order='limit-buy')], [resting], self.source)  # $20 filled so far

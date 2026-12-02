@@ -4,16 +4,21 @@ Handlers use module-level objects initialized by start_bot_polling. Edits use ai
 conversation state, and authorization is enforced on both messages and callback queries.
 """
 
+import asyncio
 import logging
+import sqlite3
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from decimal import Decimal, InvalidOperation
 from typing import Optional, Any, Callable, Awaitable
+from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, TelegramObject
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest
 
@@ -24,6 +29,7 @@ from config_manager import (
     SUPPORTED_LEAGUES,
     UNDER_DEFAULT_THRESHOLDS,
 )
+from market_diagnostics import MarketDiagnostics
 
 logger = logging.getLogger("BotUI")
 
@@ -36,6 +42,7 @@ market_snapshot: Any = None
 test_sender: Any = None
 market_fetcher: Callable[[], Awaitable[dict]] | None = None
 rearm_alert: Callable[[str, datetime], int | None] | None = None
+market_diagnostics: MarketDiagnostics | None = None
 
 
 class AuthMiddleware(BaseMiddleware):
@@ -64,6 +71,9 @@ class BotStates(StatesGroup):
     waiting_for_under_threshold = State()
     waiting_for_schedule = State()
     waiting_for_alert_cooldown = State()
+    waiting_for_market_link = State()
+    confirming_reported_match = State()
+    approving_market_tag = State()
 
 def get_main_menu_kb():
     buttons = [
@@ -127,7 +137,7 @@ def get_under_all_lines_kb():
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def get_leagues_menu_kb():
-    buttons = []
+    buttons = [[InlineKeyboardButton(text="🔎 Report Missing Alert", callback_data="report_market")]]
     for league, data in SUPPORTED_LEAGUES.items():
         is_active = league in config.active_leagues
         status = "✅" if is_active else "❌"
@@ -440,7 +450,8 @@ async def process_under_threshold(message: Message, state: FSMContext):
         await message.answer(f"{league} · Under {line} limit saved at {price * 100:g}¢.", reply_markup=get_under_lines_kb(league))
 
 @router.callback_query(F.data == "menu_leagues")
-async def cb_menu_leagues(callback: CallbackQuery):
+async def cb_menu_leagues(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     await callback.message.edit_text("🏆 *Manage Leagues*\nTap to toggle monitoring:", reply_markup=get_leagues_menu_kb(), parse_mode="Markdown")
     await callback.answer()
 
@@ -452,6 +463,129 @@ async def cb_toggle_league(callback: CallbackQuery):
     flag = SUPPORTED_LEAGUES.get(league, {}).get("flag", "")
     disp_name = f"{league} {flag}".strip()
     await callback.answer(f"Toggled {disp_name}")
+
+
+def report_keyboard(buttons):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *buttons,
+        [InlineKeyboardButton(text="⬅️ Manage Leagues", callback_data="menu_leagues")],
+    ])
+
+
+@router.callback_query(F.data == "report_market")
+async def cb_report_market(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    await callback.message.edit_text("Which competition is the missing alert for?", reply_markup=report_keyboard([
+        [InlineKeyboardButton(text=league, callback_data=f"report_league:{league}")]
+        for league in SUPPORTED_LEAGUES
+    ]))
+
+
+@router.callback_query(F.data.startswith("report_league:"))
+async def cb_report_league(callback: CallbackQuery, state: FSMContext):
+    league = callback.data.split(":", 1)[1]
+    if league not in SUPPORTED_LEAGUES or market_diagnostics is None:
+        await callback.answer("Market diagnostics are unavailable.", show_alert=True)
+        return
+    await state.set_data({"report_league": league})
+    await state.set_state(BotStates.waiting_for_market_link)
+    await callback.answer()
+    await callback.message.edit_text(
+        f"{league}\nPaste the Polymarket link to the game or market, or use /cancel.",
+        reply_markup=report_keyboard([]),
+    )
+
+
+@router.message(BotStates.waiting_for_market_link, F.text)
+async def process_market_link(message: Message, state: FSMContext):
+    try:
+        match = await market_diagnostics.resolve(message.text)
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError) as exc:
+        logger.warning("Could not resolve reported match: %s", exc)
+        await message.answer("Could not look up the match on Polymarket. Try sending the link again.")
+        return
+
+    data = await state.get_data()
+    nonce = uuid4().hex
+    market = next((market for _, market in match.markets()), None) if match.market_slug else None
+    selection = f"\nMarket: {(market.get('question') or match.market_slug)[:250]}" if market else ""
+    await state.update_data(report_match=match, report_nonce=nonce)
+    await state.set_state(BotStates.confirming_reported_match)
+    await message.answer(
+        f"Confirm the match\n{data['report_league']} · {match.title[:250]}{selection}\n"
+        f"https://polymarket.com/event/{match.slug}",
+        reply_markup=report_keyboard([
+            [InlineKeyboardButton(text="Check this match", callback_data=f"report_check:{nonce}")],
+            [InlineKeyboardButton(text="Use a different link", callback_data=f"report_league:{data['report_league']}")],
+        ]),
+    )
+
+
+@router.callback_query(F.data.regexp(r"^report_check:[0-9a-f]{32}$"))
+async def cb_check_reported_match(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if (await state.get_state() != BotStates.confirming_reported_match.state
+            or data.get("report_nonce") != callback.data.split(":")[1]):
+        await callback.answer("This match confirmation has expired.", show_alert=True)
+        return
+    await callback.answer("Checking market…")
+    try:
+        report = await market_diagnostics.diagnose(
+            data["report_match"], data["report_league"], datetime.now(timezone.utc),
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+        logger.warning("Could not diagnose reported market: %s", exc)
+        await callback.message.answer("Could not check the market. Tap Check this match to retry.")
+        return
+
+    buttons = []
+    if report.tags_to_add:
+        nonce = uuid4().hex
+        await state.update_data(report_nonce=nonce, report_tags=report.tags_to_add)
+        await state.set_state(BotStates.approving_market_tag)
+        buttons = [
+            [InlineKeyboardButton(text=f"Add tag: {tag}", callback_data=f"report_add_tag:{nonce}:{index}")]
+            for index, tag in enumerate(report.tags_to_add)
+        ]
+    else:
+        await state.clear()
+    text = f"{data['report_league']} · {data['report_match'].title[:250]}\n\n{report.text}"
+    if len(text) > 3700:
+        text = text[:3700] + "\n…"
+    await callback.message.edit_text(text, reply_markup=report_keyboard(buttons))
+
+
+@router.callback_query(F.data.regexp(r"^report_add_tag:[0-9a-f]{32}:\d{1,4}$"))
+async def cb_add_reported_tag(callback: CallbackQuery, state: FSMContext):
+    _, nonce, index = callback.data.split(":")
+    data = await state.get_data()
+    tags = data.get("report_tags", ())
+    if (await state.get_state() != BotStates.approving_market_tag.state
+            or nonce != data.get("report_nonce") or int(index) >= len(tags)):
+        await callback.answer("This tag proposal has expired.", show_alert=True)
+        return
+    league, label = data["report_league"], tags[int(index)]
+    try:
+        added = config.add_league_tag(league, label)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    except sqlite3.Error as exc:
+        logger.warning("Could not save the approved league tag: %s", exc)
+        await callback.answer("Could not save the tag. Try again.", show_alert=True)
+        return
+
+    await state.clear()
+    await callback.answer("Tag saved." if added else "Tag already saved.")
+    await callback.message.edit_text(
+        f"{label} is mapped to {league}. The next scheduled scan will use this mapping.",
+        reply_markup=report_keyboard([]),
+    )
+
 
 @router.message()
 async def catch_all_message(message: Message, state: FSMContext):
@@ -470,15 +604,17 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
                             chat_id: Optional[str], api_health: Any = None,
                             snapshot: Any = None, notification_sender: Any = None,
                             live_market_fetcher: Callable[[], Awaitable[dict]] | None = None,
-                            alert_rearmer: Callable[[str, datetime], int | None] | None = None):
+                            alert_rearmer: Callable[[str, datetime], int | None] | None = None,
+                            diagnostics: MarketDiagnostics | None = None):
     """Initialize shared UI dependencies and poll only when a valid chat ID is set."""
-    global config, allowed_chat_id, health, market_snapshot, test_sender, market_fetcher, rearm_alert
+    global config, allowed_chat_id, health, market_snapshot, test_sender, market_fetcher, rearm_alert, market_diagnostics
     config = runtime_config
     health = api_health
     market_snapshot = snapshot
     test_sender = notification_sender
     market_fetcher = live_market_fetcher
     rearm_alert = alert_rearmer
+    market_diagnostics = diagnostics
     if chat_id:
         try:
             allowed_chat_id = int(chat_id)
@@ -497,7 +633,7 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
         return
 
     bot = Bot(token=bot_token)
-    dp = Dispatcher()
+    dp = Dispatcher(events_isolation=SimpleEventIsolation())
 
     # Register auth middleware on all handler types
     router.message.middleware(AuthMiddleware())

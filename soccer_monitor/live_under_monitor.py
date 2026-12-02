@@ -6,7 +6,6 @@ after each alert) live in one SQLite file beside the config. Prices are fraction
 
 import asyncio
 import html
-import json
 import logging
 import math
 import re
@@ -14,7 +13,6 @@ import signal
 import sqlite3
 import time
 from contextlib import closing
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -33,34 +31,15 @@ from common import (
     ErrorAlertHandler,
     TelegramSender,
     error_alert_loop,
-    parse_game_total_line,
 )
-from config_manager import RuntimeConfig, UNDER_DEFAULT_THRESHOLDS
+from config_manager import RuntimeConfig
 from daily_report import clean_title, prepare_report_tables, record_alert, record_peak_bids, run_daily_reports
+from market_discovery import UnderMarket, fetch_live_markets, fetch_order_books, lowest_ask
+from market_diagnostics import MarketDiagnostics
 
 logger = logging.getLogger("LiveUnderMonitor")
-EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
-BOOKS_URL = "https://clob.polymarket.com/books"
-MAX_MATCH_AGE = timedelta(hours=4)
-# Gamma leaves "live" unset on some leagues' sub-events (e.g. Israel Premier League and
-# DFB-Pokal "-more-markets", where the Under lines are). Such an event counts as live
-# only if its main event is not finished and it kicked off at most this long ago.
-NO_LIVE_FLAG_MAX_AGE = timedelta(hours=2)
 POLL_INTERVAL_SECONDS = 15
 MAX_FAIR_VALUE_SPREAD = 0.10
-
-
-@dataclass(frozen=True)
-class UnderMarket:
-    """Metadata needed to display and evaluate one Under outcome token."""
-    league: str
-    line: float
-    title: str
-    slug: str
-    score: str
-    # Identifies the market at Polymarket; the daily report looks up its outcome by it.
-    condition_id: str = ""
-    elapsed: str = ""
 
 
 def prepare_alert_history(db: sqlite3.Connection) -> None:
@@ -89,117 +68,6 @@ def schedule_rearm(db: sqlite3.Connection, button_id: str, now: datetime) -> int
             return None
         return db.execute("SELECT cooldown_minutes FROM alert_rearms WHERE button_id = ?",
                           (button_id,)).fetchone()[0]
-
-
-def main_event(slug: str, events_by_slug: dict) -> dict:
-    """Return the main event of a sub-event slug, or {} when it is not in the scan."""
-    prefix = slug
-    while "-" in prefix:
-        prefix = prefix.rsplit("-", 1)[0]
-        if prefix in events_by_slug:
-            return events_by_slug[prefix]
-    return {}
-
-
-async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> dict[str, UnderMarket]:
-    """Return eligible live Under markets keyed by token ID, following Gamma cursors.
-
-    Only enabled leagues, recent live events, open full-game totals and configured
-    Under lines qualify. A failed page raises so callers do not treat a partial scan
-    as a complete snapshot.
-    """
-    if not config.active_leagues:
-        return {}
-
-    now = now.astimezone(timezone.utc)
-    earliest = now - MAX_MATCH_AGE
-    params = {
-        "closed": "false",
-        "tag_slug": "soccer",
-        "limit": "100",
-        "start_time_min": earliest.isoformat(timespec="seconds"),
-        "start_time_max": now.isoformat(timespec="seconds"),
-    }
-    events = []
-    while True:
-        async with session.get(EVENTS_URL, params=params) as response:
-            response.raise_for_status()
-            page = await response.json()
-        events.extend(page["events"])
-
-        cursor = page.get("next_cursor")
-        if not cursor:
-            break
-        if cursor == params.get("after_cursor"):
-            raise ValueError("Polymarket repeated the events page cursor")
-        params["after_cursor"] = cursor
-
-    # A match's main event has the plain slug; its sub-events add a suffix such as
-    # "-more-markets".
-    events_by_slug = {event.get("slug"): event for event in events}
-    markets = {}
-    for event in events:
-        if event.get("ended") is True:
-            continue
-        try:
-            kickoff = datetime.fromisoformat(event["startTime"].replace("Z", "+00:00"))
-            if not earliest <= kickoff <= now:
-                continue
-        except (AttributeError, KeyError, TypeError, ValueError):
-            continue
-        elapsed = event.get("elapsed")
-        if event.get("live") is None:
-            main = main_event(event.get("slug") or "", events_by_slug)
-            if main.get("live") is False or main.get("ended") is True or now - kickoff > NO_LIVE_FLAG_MAX_AGE:
-                continue
-            elapsed = elapsed or main.get("elapsed")
-        elif event.get("live") is not True:
-            continue
-
-        league = next((name for tag in event.get("tags", [])
-                       if (name := config.match_league_name(tag.get("label") or ""))), "")
-        if league not in config.active_leagues:
-            continue
-
-        for market in event.get("markets", []):
-            if (market.get("sportsMarketType") != "totals" or market.get("closed") is True
-                    or market.get("acceptingOrders") is not True):
-                continue
-            line = parse_game_total_line(market.get("question") or "")
-            if line not in UNDER_DEFAULT_THRESHOLDS:
-                continue
-            try:
-                outcomes = market["outcomes"]
-                tokens = market["clobTokenIds"]
-                if isinstance(outcomes, str):
-                    outcomes = json.loads(outcomes)
-                if isinstance(tokens, str):
-                    tokens = json.loads(tokens)
-                if not isinstance(tokens, list) or not isinstance(outcomes, list) or len(tokens) != len(outcomes):
-                    continue
-                token = tokens[outcomes.index("Under")]
-                if not isinstance(token, str) or not token:
-                    continue
-            except (KeyError, ValueError):
-                continue
-
-            markets[token] = UnderMarket(league, line, event["title"], event["slug"], str(event.get("score") or ""),
-                                         str(market.get("conditionId") or ""),
-                                         elapsed=str(elapsed or "").strip())
-    return markets
-
-
-def lowest_ask(book) -> float | None:
-    """Return the lowest valid positive-size ask, or None for an empty book."""
-    prices = []
-    for ask in book.get("asks") or []:
-        try:
-            price = float(ask["price"])
-            if 0 < price <= 1 and float(ask["size"]) > 0:
-                prices.append(price)
-        except (KeyError, TypeError, ValueError):
-            continue
-    return min(prices, default=None)
 
 
 def highest_bid(book) -> float | None:
@@ -381,14 +249,8 @@ async def fetch_market_books(session, config, health, now):
         if config.active_leagues:
             health.ok(DEP_GAMMA, f"{len(markets)} live Under markets")
         dependency = DEP_BOOKS
-        tokens = list(markets)
-        books = {}
-        for start in range(0, len(tokens), 100):
-            batch = tokens[start:start + 100]
-            async with session.post(BOOKS_URL, json=[{"token_id": token} for token in batch]) as response:
-                response.raise_for_status()
-                books.update((book["asset_id"], book) for book in await response.json())
-        if tokens:
+        books = await fetch_order_books(session, list(markets))
+        if markets:
             health.ok(DEP_BOOKS, f"{len(books)} books")
     except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as exc:
         detail = f"{type(exc).__name__}: {exc}"
@@ -439,10 +301,12 @@ async def main():
     history = Path(config.filepath).with_name("live_under_alerts.sqlite3")
     with closing(sqlite3.connect(history)) as db:
         prepare_alert_history(db)
+        config.use_league_tags(db)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             telegram = TelegramSender(session, health)
             send_alert = partial(telegram.send_text, report_uncertain=True)
             snapshot = {}
+            diagnostics = MarketDiagnostics(session, config, db)
             tasks = asyncio.gather(
                 run_polls(session, config, db, send_alert, health, snapshot),
                 run_daily_reports(session, config, db, send_alert),
@@ -452,6 +316,7 @@ async def main():
                     notification_sender=send_alert,
                     live_market_fetcher=partial(fetch_ui_markets, session, config, health),
                     alert_rearmer=partial(schedule_rearm, db),
+                    diagnostics=diagnostics,
                 ),
             )
             loop = asyncio.get_running_loop()

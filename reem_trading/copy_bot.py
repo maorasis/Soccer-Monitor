@@ -30,6 +30,9 @@ SHARE = D('.000001')
 LOT = D('.01')  # Polymarket order sizes have two decimals.
 SELL_ATTEMPTS = 6
 SELL_RETRY_SECONDS = 30
+BUY_RETRY_SECONDS = 120  # A buy refused because Polymarket was busy is retried this long after the source fill.
+PENDING_GRACE_SECONDS = 90  # How long a send with an unknown outcome is looked for before it counts as not placed.
+LOOKUP_GRACE_SECONDS = 120  # How long a buy waits for market details before treating the market as non-sports.
 
 class Halt(RuntimeError):
     """Stop copying until an execution or configuration problem is resolved."""
@@ -37,6 +40,10 @@ class Halt(RuntimeError):
 
 class SkipBuy(Halt):
     """Permanently skip a source BUY whose current ask exceeds its price cap."""
+
+
+class Retry(Exception):
+    """A temporary problem (chain node, API glitch): skip this cycle and try again."""
 
 
 def positive(value):
@@ -68,8 +75,8 @@ def buy_amount(source_cost, factor):
 
 def sell_shares(source_sold, source_before, follower_before):
     sold, before = positive(source_sold), positive(source_before)
-    if sold > before:
-        raise ValueError('Source sell exceeds the reconstructed source position')
+    # Rounding or a late transfer can make the sale look larger than the position: then everything was sold.
+    sold = min(sold, before)
     return (sold / before * positive(follower_before)).quantize(SHARE, rounding=ROUND_DOWN)
 
 
@@ -99,7 +106,8 @@ def source_fills(trades, wallet):
             legs = [(m.order_id, m.asset_id, m.side, m.matched_amount, m.price)
                     for m in trade.maker_orders if m.maker_address.lower() == wallet.lower()]
         for order, asset, side, shares, price in legs:
-            positive(shares)
+            if not D(shares).is_finite() or D(shares) <= 0:
+                continue  # Empty maker legs carry nothing to copy.
             if not ZERO < positive(price) <= 1:
                 raise Halt('Invalid source fill price')
             fills.append(Fill(f'{trade.id}:{order}:{asset}', str(asset), side, shares, price,
@@ -132,7 +140,8 @@ class Store:
         if 'price' not in {r[1] for r in self.db.execute('PRAGMA table_info(fills)')}:
             self.db.execute('ALTER TABLE fills ADD COLUMN price TEXT')
         for table, column in (('notices', 'markup'), ('notices', 'created'), ('operations', 'note'), ('operations', 'event'),
-                              ('operations', 'created'), ('operations', 'reconciled')):
+                              ('operations', 'created'), ('operations', 'reconciled'),
+                              ('operations', 'events'), ('operations', 'credit')):
             if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')
         identity = self.db.execute('SELECT * FROM identity').fetchone()
@@ -220,10 +229,15 @@ class Store:
 
 
 def rejection(exc):
-    """(status, reason) when the exchange definitely refused an order, else None (outcome unknown)."""
-    from polymarket.errors import RequestRejectedError, RateLimitError
-    if isinstance(exc, RequestRejectedError) and not isinstance(exc, RateLimitError) and 400 <= exc.status < 500:
+    """(status, reason) when the order was definitely not placed, else None (outcome unknown)."""
+    from polymarket.errors import (RequestRejectedError, RateLimitError, UserInputError, InsufficientAllowanceError,
+                                   InsufficientLiquidityError, SigningError)
+    if isinstance(exc, RateLimitError) or (isinstance(exc, RequestRejectedError) and exc.status == 429):
+        return 429, 'HTTP 429 rate limit: try again'
+    if isinstance(exc, RequestRejectedError) and 400 <= exc.status < 500:
         return exc.status, f'HTTP {exc.status} {exc.code or str(exc)[:160]}'
+    if isinstance(exc, (UserInputError, InsufficientAllowanceError, InsufficientLiquidityError, SigningError)):
+        return 400, f'{type(exc).__name__}: {str(exc)[:160]}'  # Raised before anything was sent.
     return None
 
 
@@ -234,8 +248,9 @@ def definite_rejection(exc):
 
 def transient(exc):
     """Read failures that should be retried rather than stop copying."""
-    from polymarket.errors import RequestRejectedError, UnexpectedResponseError
-    if isinstance(exc, UnexpectedResponseError):
+    from polymarket.errors import (RequestRejectedError, UnexpectedResponseError, RateLimitError, TransportError,
+                                   TimeoutError as SdkTimeout, ConnectionLostError)
+    if isinstance(exc, (Retry, UnexpectedResponseError, RateLimitError, TransportError, SdkTimeout, ConnectionLostError)):
         return True
     return isinstance(exc, RequestRejectedError) and (exc.status == 429 or exc.status >= 500)
 
@@ -286,8 +301,8 @@ class CopyBot:
     def submit(self, intent, *, events=(), credit=ZERO, source_order=None, order_fingerprint=None, source=None,
                note=None, info=None):
         """Returns (status, reason). status is 'submitted', 'unplaceable' (the order could not be built, e.g. the
-        price moved or the market closed) or 'rejected' (the exchange refused it); None while paused.
-        Only an unknown outcome or refused credentials stop copying."""
+        price moved or the market closed), 'rejected' (the exchange refused it) or 'unknown' (the connection failed
+        mid-send; resolved from Reem's history in later cycles); None while paused. Only refused credentials stop."""
         if self.store.paused:
             return None, None
         events = [events] if isinstance(events, str) else list(events)
@@ -306,15 +321,20 @@ class CopyBot:
         # The durable claim precedes POST. Unknown outcomes are never blindly replayed.
         with self.store.db:
             cursor = self.store.db.execute('''INSERT INTO operations
-                (intent,signed,state,source_order,fingerprint,note,event,created) VALUES (?,?,'pending',?,?,?,?,?)''',
-                (json.dumps(intent), json.dumps(payload), source_order, order_fingerprint, note, event, time.time()))
+                (intent,signed,state,source_order,fingerprint,note,event,created,events,credit)
+                VALUES (?,?,'pending',?,?,?,?,?,?,?)''',
+                (json.dumps(intent), json.dumps(payload), source_order, order_fingerprint, note, event, time.time(),
+                 json.dumps(events), str(credit)))
             operation_id = cursor.lastrowid
         try:
             response = self.broker.post(signed)
         except Exception as exc:
             found = rejection(exc)
             if found is None:
-                raise Halt(f'Submission outcome unknown for operation {operation_id}; reconcile it before restarting') from exc
+                # Never resent blindly: the next cycles look for it in Reem's orders and trades.
+                logger.warning('Submission outcome unknown for operation %s (%s); checking Reem\'s history',
+                               operation_id, type(exc).__name__)
+                return 'unknown', None
             status, reason = found
             response = SimpleNamespace(ok=False, code=reason)
             if status in (401, 403):
@@ -358,6 +378,10 @@ class CopyBot:
         price = cost / count
         cap = price * D('1.10')
 
+        if info.get('unknown') and approval is None and time.time() - trade.timestamp < LOOKUP_GRACE_SECONDS:
+            logger.info('Market details for %s unavailable; waiting before deciding on approval', trade.asset)
+            return True  # Retry next cycle; later fills keep their order.
+
         def settle(state, reason=None, notify=True):
             with self.store.db:
                 for event in events:
@@ -398,6 +422,11 @@ class CopyBot:
                                      source=f'BUY {count} shares at ${price.normalize()}; order {trade.order_id}')
         if status is None:
             return False
+        if status == 'unknown':
+            return True
+        if (status == 'rejected' and ('rate limit' in reason or 'market_not_ready' in reason.lower())
+                and time.time() - trade.timestamp < BUY_RETRY_SECONDS):
+            return True  # Busy or not open yet: retry shortly, still within the price cap.
         if status != 'submitted':
             # A refused buy is skipped, not retried later at a different price.
             settle('skipped', reason if status == 'unplaceable' else messages.friendly(reason))
@@ -461,7 +490,7 @@ class CopyBot:
         intent = dict(kind='market', asset_id=trade.asset, side='SELL', shares=str(shares))
         status, reason = self.submit(intent, events=[trade.id], credit=credit_used, info=info,
                                      source=f'SELL {trade.shares} shares at ${trade.price}; order {trade.order_id}')
-        if status in (None, 'submitted'):
+        if status in (None, 'submitted', 'unknown'):
             return True
         explanation = reason if status == 'unplaceable' else messages.friendly(reason)
         if status == 'rejected' and messages.retryable(reason) and len(attempts) + 1 < SELL_ATTEMPTS:
@@ -472,6 +501,46 @@ class CopyBot:
             self.store.mark(trade.id, trade.asset, credit_used)
             self.store.notice('sell-failed:' + trade.id, messages.sell_failed(info, shares, explanation))
         return True
+    def resolve(self, operation, owned):
+        """Settle a send whose outcome is unknown, from Reem's own orders and trades. Never resends by itself."""
+        intent = json.loads(operation['intent'])
+        info = self.info(intent['asset_id'])
+        created = float(operation['created'] or 0)
+        found = self.broker.placed(intent, created, owned)
+        events = json.loads(operation['events']) if operation['events'] else ([operation['event']] if operation['event'] else [])
+        if len(found) > 1:
+            raise Halt(f'Operation {operation["id"]} matches several of Reem\'s orders; check her account')
+        with self.store.db:
+            if found:
+                order_id, still_open = found[0]
+                self.store.db.execute("UPDATE operations SET state='accepted', follower_id=?, active=? WHERE id=?",
+                                      (order_id, int(intent['kind'] == 'limit' and still_open), operation['id']))
+                for event in events:
+                    self.store.mark(event, intent['asset_id'], D(operation['credit'] or 0))
+                self.store.notice(f'resolved:{operation["id"]}', messages.send_resolved(info, intent['side'], True))
+                logger.info('Operation %s was placed as %s', operation['id'], order_id)
+            elif time.time() - created >= PENDING_GRACE_SECONDS:
+                self.store.db.execute("UPDATE operations SET state='rejected', error=? WHERE id=?",
+                                      ('not placed (connection problem); try again', operation['id']))
+                self.store.notice(f'resolved:{operation["id"]}', messages.send_resolved(info, intent['side'], False))
+                logger.info('Operation %s was not placed', operation['id'])
+    def retire(self, operations):
+        """Stop tracking mirrors that are no longer open on Polymarket (filled, expired, or cancelled by Reem)."""
+        active = [r for r in operations if r['active']]
+        open_ids = self.broker.open_order_ids() if active else None
+        if open_ids is None:
+            return
+        for operation in active:
+            if operation['follower_id'] in open_ids:
+                continue
+            status = self.broker.order_status(operation['follower_id'])
+            if status in ('LIVE', 'DELAYED'):
+                continue  # Not in the open-order list yet.
+            with self.store.db:
+                self.store.db.execute('UPDATE operations SET active=0 WHERE id=?', (operation['id'],))
+                if status != 'MATCHED':  # Fills are reported separately.
+                    asset = json.loads(operation['intent'])['asset_id']
+                    self.store.notice(f'mirror-closed:{operation["id"]}', messages.mirror_closed(self.info(asset)))
     def reconcile(self, operations):
         """Wait for Reem's own fills to settle; report failed or unfilled orders once instead of stopping."""
         closed = {r['follower_id'] for r in operations
@@ -486,19 +555,35 @@ class CopyBot:
             for kind, order_id in problems:
                 intent = sides.get(order_id, {})
                 info = self.info(intent['asset_id']) if intent.get('asset_id') else {}
+                row = next((r for r in operations if r['follower_id'] == order_id), None)
+                if (kind == 'unfilled' and intent.get('kind') == 'market' and intent.get('side') == 'SELL'
+                        and row is not None and row['event']):
+                    # Nothing sold: put the source sale back so it is retried like any refused sell.
+                    self.store.db.execute('DELETE FROM seen WHERE id=?', (row['event'],))
+                    self.store.db.execute("UPDATE operations SET state='rejected', error=? WHERE id=?",
+                                          ('fok_not_filled: not filled after the matching delay', row['id']))
+                    self.store.notice(f'sell-retry:{row["event"]}:{order_id}', messages.sell_retrying(
+                        info, messages.friendly('fok_not_filled')))
+                    continue
                 text = (messages.settlement_failed if kind == 'failed' else messages.market_order_unfilled)(info, intent.get('side', 'order'))
                 self.store.notice(f'{kind}:{order_id}', text)
         return pending
     def cycle(self, source_trades, source_orders, source, *, source_pending=False):
         if self.store.paused:
             return
-        operations = self.store.operations()
-        # Definite exchange rejections are resolved; only unknown outcomes block automatic trading.
-        if any(r['state'] == 'pending' for r in operations):
-            raise Halt('An unresolved submission exists in the state database; automatic replay is disabled')
-        rejected_sources = {r['source_order'] for r in operations if r['state'] == 'rejected' and r['source_order']}
         own = self.store.owned()
         self.store.ingest(self.broker.fills(self.store.started), self.describe)
+        operations = self.store.operations()
+        pending = [r for r in operations if r['state'] == 'pending']
+        if pending:
+            for operation in pending:
+                self.resolve(operation, own)
+            return  # Refresh everything before trading again.
+        self.retire(operations)
+        operations = self.store.operations()
+        rejected_sources = {r['source_order'] for r in operations if r['state'] == 'rejected' and r['source_order']}
+        # A mirror that already ran (filled, or closed on Polymarket) is not placed again for the same source order.
+        mirrored = {(r['source_order'], r['fingerprint']) for r in operations if r['state'] == 'accepted' and r['source_order']}
         orders = {o.id: o for o in source_orders if o.side == 'SELL'}
         active = [r for r in operations if r['active']]
         # Only a complete successful source scan is allowed to drive cancellations.
@@ -536,7 +621,7 @@ class CopyBot:
         reserved = self.broker.open_reservations(own)
         for order in sorted(orders.values(), key=lambda o: (o.created_at, o.id)):
             if (order.created_at.timestamp() < self.store.started or order.id in rejected_sources
-                    or any(r['source_order'] == order.id for r in active)):
+                    or (order.id, fingerprint(order)) in mirrored):
                 continue
             asset = str(order.asset_id)
             managed = min(max(ZERO, self.store.inventory(asset)), follower.positions.get(asset, ZERO))
@@ -565,6 +650,8 @@ class CopyBot:
                 intent['expiration'] = int(order.expires_at.timestamp())
             status, reason = self.submit(intent, source_order=order.id, order_fingerprint=fingerprint(order),
                                          source=f'SELL limit {remaining} shares at ${order.price}; order {order.id}')
+            if status == 'unknown':
+                return
             if status in ('rejected', 'unplaceable'):
                 with self.store.db:
                     self.store.notice(f'mirror-failed:{order.id}', messages.order_rejected(self.info(asset), 'SELL', reason, True))
@@ -592,13 +679,13 @@ class SourceReader:
         while True:
             payload = self.get(path, params)
             if not isinstance(payload.get('data'), list):
-                raise Halt('Malformed authenticated source response')
+                raise Retry('Malformed authenticated source response')
             rows.extend(payload['data'])
             cursor = payload.get('next_cursor')
             if not cursor or cursor == 'LTE=':
                 return rows
             if cursor in visited:
-                raise Halt('Repeated source pagination cursor')
+                raise Retry('Repeated source pagination cursor')
             visited.add(cursor)
             params['next_cursor'] = cursor
     def orders(self):
@@ -635,8 +722,8 @@ class PolymarketBroker:
             sport = 'sports' in tags or bool(sports is not None and getattr(sports, 'sports_market_type', None))
             self._markets[asset] = {'title': market.question, 'outcome': outcome, 'sport': sport}
         except Exception as exc:
-            logger.warning('Market lookup failed for %s (%s); treating it as non-sports', asset, type(exc).__name__)
-            return {'title': None, 'outcome': None, 'sport': False}
+            logger.warning('Market lookup failed for %s (%s)', asset, type(exc).__name__)
+            return {'title': None, 'outcome': None, 'sport': False, 'unknown': True}
         return self._markets[asset]
     def fills(self, start):
         fills, self._trades = self.reader.trades(start)
@@ -676,14 +763,58 @@ class PolymarketBroker:
                 raise Halt(f'Cannot reconcile follower order {order_id}') from exc
             resolved = sum((size for status, size in legs if status in ('CONFIRMED', 'FAILED')), ZERO)
             status = str(order.status).upper()
-            waiting = open_legs or status in ('LIVE', 'DELAYED') or order.size_matched > resolved
+            # A resting (LIVE) limit order is not "settling": only matched shares that haven't settled are.
+            waiting = open_legs or status == 'DELAYED' or order.size_matched > resolved
             if order.order_type in ('FAK', 'FOK') and status not in ('LIVE', 'DELAYED') and order.size_matched < order.original_size:
-                problems.append(('unfilled', order_id))
+                problems.append(('unfilled' if order.size_matched == 0 else 'partial', order_id))
             if waiting:
                 pending = True
-            else:
+            elif status != 'LIVE':
                 done.add(order_id)
         return pending
+    def open_order_ids(self):
+        return {o.id for o in self._orders}
+    def order_status(self, order_id):
+        """Upper-case order status, or 'GONE' when Polymarket no longer knows the order."""
+        from polymarket.errors import RequestRejectedError
+        try:
+            return str(self.client.get_order(order_id=order_id).status).upper()
+        except RequestRejectedError as exc:
+            if exc.status == 404:
+                return 'GONE'
+            raise
+    def placed(self, intent, since, owned):
+        """[(order_id, still_open)] of Reem's orders that match an intent sent at `since` and aren't tracked yet."""
+        asset, side, start = str(intent['asset_id']), intent['side'], since - 5
+        taken = {}
+        for trade in self._trades:
+            if trade.matched_at.timestamp() < start:
+                continue
+            if trade.trader_side == 'TAKER':
+                if str(trade.asset_id) == asset and trade.side == side and trade.taker_order_id not in owned:
+                    taken.setdefault(trade.taker_order_id, []).append((trade.size, trade.price))
+            elif intent['kind'] == 'limit':
+                for m in trade.maker_orders:
+                    if (m.maker_address.lower() == self.wallet.lower() and str(m.asset_id) == asset and m.side == side
+                            and m.order_id not in owned):
+                        taken.setdefault(m.order_id, []).append((m.matched_amount, m.price))
+        found = []
+        for order_id, legs in taken.items():
+            shares = sum((size for size, _ in legs), ZERO)
+            spent = sum((size * price for size, price in legs), ZERO)
+            if intent['kind'] == 'market' and side == 'BUY' and abs(spent - D(intent['amount'])) > max(D('0.05'), D(intent['amount']) / 50):
+                continue
+            if intent['kind'] == 'market' and side == 'SELL' and shares != D(intent['shares']):
+                continue
+            found.append((order_id, False))
+        if intent['kind'] == 'limit':
+            for o in self._orders:
+                if (o.id not in owned and o.id not in taken and str(o.asset_id) == asset and o.side == side
+                        and D(o.price) == D(intent['price']) and D(o.original_size) == D(intent['size'])
+                        and o.created_at.timestamp() >= start):
+                    found.append((o.id, True))
+            found = [(i, any(o.id == i for o in self._orders)) for i, _ in found]
+        return found
     def open_reservations(self, owned):
         reservations = {}
         for order in self._orders:
@@ -758,12 +889,12 @@ class PolymarketBroker:
 def account_snapshot(public, wallet, cash):
     cash = D(cash)
     if not cash.is_finite() or cash < 0:
-        raise Halt('Invalid collateral balance')
+        raise Retry('Invalid collateral balance')
     positions = {str(p.asset_id): p.current_size for page in public.list_positions(user=wallet, full_history=True)
                  for p in page.items if p.current_size > 0}
     value = public.get_portfolio_value(user=wallet).value
     if not value.is_finite() or value < 0:
-        raise Halt('Invalid positions value')
+        raise Retry('Invalid positions value')
     return SimpleNamespace(cash=cash, equity=cash + value, positions=positions)
 
 
@@ -776,7 +907,7 @@ def collateral_balance(http, wallet, rpc_url):
     response.raise_for_status()
     payload = response.json()
     if 'error' in payload or not isinstance(payload.get('result'), str):
-        raise Halt('Could not read the on-chain account collateral balance')
+        raise Retry('Could not read the on-chain account collateral balance')
     return D(int(payload['result'], 16)) / 1_000_000
 
 
@@ -792,7 +923,7 @@ def rpc_call(http, rpc_url, method, params):
     response.raise_for_status()
     payload = response.json()
     if 'error' in payload or 'result' not in payload:
-        raise Halt(f'Polygon {method} failed; no trade will be sized from missing chain data')
+        raise Retry(f'Polygon {method} failed; no trade will be sized from missing chain data')
     return payload['result']
 
 
@@ -823,7 +954,7 @@ def source_sale_before(http, wallet, sale, rpc_url):
         raise Halt('A confirmed source SELL has no settlement hash')
     receipt = rpc_call(http, rpc_url, 'eth_getTransactionReceipt', [sale.tx_hash])
     if not receipt or receipt.get('status') != '0x1':
-        raise Halt('Source SELL settlement is not available on this Polygon node')
+        raise Retry('Source SELL settlement is not available on this Polygon node')
     block = receipt['blockNumber']
     single = '0x' + keccak(text='TransferSingle(address,address,address,uint256,uint256)').hex()
     batch = '0x' + keccak(text='TransferBatch(address,address,address,uint256[],uint256[])').hex()
@@ -839,7 +970,7 @@ def source_sale_before(http, wallet, sale, rpc_url):
         if len(topics) != 4 or wallet_topic not in (topics[2], topics[3]):
             continue
         if log.get('removed'):
-            raise Halt('Source SELL block was reorganized; wait for a stable chain snapshot')
+            raise Retry('Source SELL block was reorganized; wait for a stable chain snapshot')
         raw = bytes.fromhex(log['data'][2:])
         if topics[0] == single.lower():
             token, quantity = decode(['uint256', 'uint256'], raw)
@@ -880,7 +1011,7 @@ def resolve_fill_order(http, fills, rpc_url):
             if fill.tx_hash not in sequences:
                 receipt = rpc_call(http, rpc_url, 'eth_getTransactionReceipt', [fill.tx_hash])
                 if not receipt or receipt.get('status') != '0x1':
-                    raise Halt('Tied source fills do not have stable settlement receipts')
+                    raise Retry('Tied source fills do not have stable settlement receipts')
                 sequences[fill.tx_hash] = (int(receipt['blockNumber'], 16), int(receipt['transactionIndex'], 16))
         if len({sequences[f.tx_hash] for f in group}) != len(group):
             raise Halt('Same-transaction mixed-side fills require manual reconciliation')
@@ -954,7 +1085,14 @@ def main():
                                        key=credentials.key, secret=credentials.secret, passphrase=credentials.passphrase)
         broker = PolymarketBroker(client, follower_reader, public, follower_wallet, follower_cash,
                                   position_reader=lambda asset: token_balance(http, follower_wallet, asset, rpc))
-        bot = CopyBot(store, broker, sale_position_reader=lambda sale: source_sale_before(http, source_wallet, sale, rpc))
+        def sale_before(sale):
+            try:
+                return source_sale_before(http, source_wallet, sale, rpc)
+            except Halt as exc:
+                # Exact when nothing moved since the sale; otherwise a slightly smaller share is sold.
+                logger.warning('%s; estimating from the current source balance', exc)
+                return token_balance(http, source_wallet, sale.asset, rpc) + sale.shares
+        bot = CopyBot(store, broker, sale_position_reader=sale_before)
         interval = float(os.getenv('POLL_SECONDS', '2'))
         if not 0.25 <= interval <= 60:
             raise Halt('POLL_SECONDS must be between 0.25 and 60')
@@ -993,7 +1131,7 @@ def main():
                     except Exception as exc:
                         if transient(exc):
                             ui.connection_failed(type(exc).__name__)
-                            logger.warning('Read failed (%s); retaining state', type(exc).__name__)
+                            logger.warning('Temporary problem (%s: %s); retrying', type(exc).__name__, str(exc)[:200])
                         else:
                             detail = str(exc) if isinstance(exc, (Halt, ValueError)) else type(exc).__name__
                             for name, value in os.environ.items():

@@ -58,6 +58,15 @@ class Broker:
         return False
     def open_reservations(self, owned):
         return self.reserved
+    open_ids = None
+    found = ()
+    statuses = {}
+    def open_order_ids(self):
+        return self.open_ids
+    def order_status(self, order_id):
+        return self.statuses.get(order_id, 'LIVE')
+    def placed(self, intent, since, owned):
+        return list(self.found)
 
 class CopyTests(unittest.TestCase):
     def setUp(self):
@@ -128,8 +137,7 @@ class CopyTests(unittest.TestCase):
     def test_proportional_partial_and_full_sells(self):
         self.assertEqual(sell_shares(D('40'), D('100'), D('25')), D('10.00'))
         self.assertEqual(sell_shares(D('100'), D('100'), D('25')), D('25.00'))
-        with self.assertRaises(ValueError):
-            sell_shares(D('101'), D('100'), D('25'))
+        self.assertEqual(sell_shares(D('101'), D('100'), D('25')), D('25.00'))  # oversized sale sells everything
     def test_new_trade_once_across_restart_and_old_trades_ignored(self):
         self.bot.cycle([fill('old', timestamp=NOW - 1), fill()], [], self.source)
         self.db.close()
@@ -304,13 +312,105 @@ class CopyTests(unittest.TestCase):
         self.bot.cycle([fill()], [], self.source)
         self.assertEqual(len(self.broker.sent), 1)
         self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM approvals').fetchone()[0], 0)
-    def test_ambiguous_submission_is_persisted_and_never_retried(self):
+    def test_ambiguous_submission_is_never_resent_while_it_is_checked(self):
         self.broker.fail = True
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill()], [], self.source)
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill()], [], self.source)
+        self.bot.cycle([fill()], [], self.source)
+        self.broker.fail = False
+        self.bot.cycle([fill()], [], self.source)
         self.assertEqual(len(self.broker.sent), 1)
+        self.assertEqual(self.db.operations()[0]['state'], 'pending')
+        self.assertFalse(self.db.seen('buy1'))
+    def test_ambiguous_submission_found_in_history_is_adopted(self):
+        self.broker.fail = True
+        self.bot.cycle([fill()], [], self.source)
+        self.broker.fail = False
+        self.broker.found = [('real-order', False)]
+        self.bot.cycle([fill()], [], self.source)
+        row = self.db.operations()[0]
+        self.assertEqual((row['state'], row['follower_id']), ('accepted', 'real-order'))
+        self.assertTrue(self.db.seen('buy1'))
+        self.assertIn('went through', self.db.db.execute("SELECT text FROM notices WHERE id='resolved:1'").fetchone()[0])
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(len(self.broker.sent), 1)
+    def test_ambiguous_submission_missing_after_grace_is_retried(self):
+        import copy_bot
+        from unittest.mock import patch
+        self.broker.fail = True
+        self.bot.cycle([fill()], [], self.source)
+        self.broker.fail = False
+        with patch.object(copy_bot, 'PENDING_GRACE_SECONDS', 0):
+            self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(self.db.operations()[0]['state'], 'rejected')
+        self.assertIn('not placed', self.db.db.execute("SELECT text FROM notices WHERE id='resolved:1'").fetchone()[0])
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(len(self.broker.sent), 2)
+        self.assertTrue(self.db.seen('buy1'))
+    def test_ambiguous_submission_matching_several_orders_stops(self):
+        self.broker.fail = True
+        self.bot.cycle([fill()], [], self.source)
+        self.broker.found = [('a', False), ('b', False)]
+        with self.assertRaises(Halt):
+            self.bot.cycle([fill()], [], self.source)
+    def test_rate_limited_buy_is_retried_shortly_then_skipped(self):
+        import copy_bot
+        from unittest.mock import patch
+        from polymarket.errors import RequestRejectedError
+        self.broker.raise_on_post = RequestRejectedError('slow down', status=429)
+        self.bot.cycle([fill()], [], self.source)
+        self.assertFalse(self.db.seen('buy1'))
+        with patch.object(copy_bot, 'BUY_RETRY_SECONDS', -10**10):
+            self.bot.cycle([fill()], [], self.source)
+        self.assertTrue(self.db.seen('buy1'))
+        self.assertIn('busy', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+        self.assertEqual(len(self.broker.sent), 2)
+    def test_unknown_market_waits_before_asking_for_approval(self):
+        import copy_bot
+        from unittest.mock import patch
+        self.broker.markets['123'] = {'title': None, 'outcome': None, 'sport': False, 'unknown': True}
+        self.bot.cycle([fill()], [], self.source)
+        self.assertIsNone(self.db.db.execute('SELECT 1 FROM approvals').fetchone())
+        with patch.object(copy_bot, 'LOOKUP_GRACE_SECONDS', -10**10):
+            self.bot.cycle([fill()], [], self.source)
+        self.assertIsNotNone(self.db.db.execute('SELECT 1 FROM approvals').fetchone())
+        self.assertEqual(len(self.broker.sent), 0)
+    def test_mirror_closed_on_polymarket_is_retired_and_not_placed_again(self):
+        self.buy()
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        mirror = [r for r in self.db.operations() if r['active']][0]['follower_id']
+        sent = len(self.broker.sent)
+        self.broker.open_ids = set()
+        self.broker.statuses = {mirror: 'CANCELED'}
+        for _ in range(2):
+            self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.assertEqual([r for r in self.db.operations() if r['active']], [])
+        self.assertEqual(len(self.broker.sent), sent)
+        self.assertIsNotNone(self.db.db.execute("SELECT 1 FROM notices WHERE id LIKE 'mirror-closed:%'").fetchone())
+    def test_mirror_not_yet_listed_but_live_is_kept(self):
+        self.buy()
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.broker.open_ids = set()
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.assertEqual(len([r for r in self.db.operations() if r['active']]), 1)
+    def test_filled_mirror_is_retired_silently(self):
+        self.buy()
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        mirror = [r for r in self.db.operations() if r['active']][0]['follower_id']
+        self.broker.open_ids = set()
+        self.broker.statuses = {mirror: 'MATCHED'}
+        self.bot.cycle([fill()], [order(size='40')], self.source)
+        self.assertEqual([r for r in self.db.operations() if r['active']], [])
+        self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id LIKE 'mirror-closed:%'").fetchone())
+    def test_market_sell_killed_after_matching_delay_is_retried(self):
+        self.buy()
+        sale = fill('sell', 'SELL', '100', 'market-sell', NOW + 2)
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertTrue(self.db.seen('sell'))
+        killed = self.db.operations()[-1]['follower_id']
+        self.broker.unsettled = lambda ids, closed, done, problems: problems.append(('unfilled', killed)) or done.update(ids) or False
+        self.bot.cycle([fill(), sale], [], self.source)
+        self.assertFalse(self.db.seen('sell'))
+        self.assertEqual(self.db.operations()[-1]['state'], 'rejected')
+        self.assertIsNotNone(self.db.db.execute("SELECT 1 FROM notices WHERE id LIKE 'sell-retry:sell:%'").fetchone())
     def test_rejected_buy_is_skipped_with_a_reason_and_copying_continues(self):
         self.broker.rejected = True
         self.bot.cycle([fill()], [], self.source)
@@ -458,12 +558,10 @@ class CopyTests(unittest.TestCase):
     def test_server_error_on_submission_stays_unknown(self):
         from polymarket.errors import RequestRejectedError
         self.broker.raise_on_post = RequestRejectedError('gateway timeout', status=504)
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill()], [], self.source)
+        self.bot.cycle([fill()], [], self.source)
         self.assertEqual(self.db.operations()[0]['state'], 'pending')
         self.broker.raise_on_post = None
-        with self.assertRaises(Halt):
-            self.bot.cycle([fill()], [], self.source)
+        self.bot.cycle([fill()], [], self.source)
         self.assertEqual(len(self.broker.sent), 1)
     def test_different_wallets_cannot_reuse_state(self):
         with self.assertRaises(Halt):

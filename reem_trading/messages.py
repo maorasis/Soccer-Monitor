@@ -153,7 +153,7 @@ def sell_too_small(info):
     return f'ℹ️ <b>Source sold a tiny amount</b>\n\n{market(info)}\n💬 Your share rounds to zero, so nothing was sold.'
 
 
-RETRYABLE = ('fok_not_filled', 'fak_not_filled', 'fully filled', 'no orders found to match', 'market_not_ready',
+RETRYABLE = ('rate limit', 'fok_not_filled', 'fak_not_filled', 'fully filled', 'no orders found to match', 'market_not_ready',
              'not yet ready', 'unmatched', 'try again', 'delayed')
 
 
@@ -166,6 +166,8 @@ def retryable(reason):
 def friendly(reason):
     """Plain-language explanation of a Polymarket refusal."""
     text = str(reason or '').lower()
+    if 'rate limit' in text:
+        return 'Polymarket is busy right now.'
     if 'fully filled' in text or 'fok_not_filled' in text or 'fak_not_filled' in text or 'no orders found to match' in text:
         return 'Not enough buyers or sellers at a fair price right now.'
     if 'not_enough_balance' in text or 'not enough balance' in text or 'allowance' in text:
@@ -248,3 +250,18 @@ TELEGRAM_RESTORED = '✅ Telegram is back — any missed messages follow.'
 def halted(reason):
     return (f'🛑 <b>Copying stopped</b>\n💬 {escape(reason)}\n\n'
             'Nothing new will be bought or sold until the bot is checked and restarted. Your current bets are untouched.')
+
+
+def send_resolved(info, side, placed):
+    what = 'buy' if side == 'BUY' else 'sell'
+    if placed:
+        return (f'🔌 <b>Connection hiccup, order went through</b>\n\n{market(info)}\n'
+                f'💬 The connection dropped while sending your {what}, but Polymarket received it. Nothing else to do.')
+    return (f'🔌 <b>Connection hiccup, order not placed</b>\n\n{market(info)}\n'
+            f'💬 The connection dropped while sending your {what} and Polymarket never received it. Trying again.')
+
+
+def mirror_closed(info):
+    return (f'ℹ️ <b>Your copied sell order closed</b>\n\n{market(info)}\n'
+            '💬 It was cancelled or expired on Polymarket. It won\'t be placed again; '
+            'when the source sells, you sell at market.')

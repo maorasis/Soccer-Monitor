@@ -41,7 +41,8 @@ class APIContractTests(unittest.TestCase):
     def test_pagination_loop_fails_instead_of_cancelling_orders(self):
         with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={'data': [], 'next_cursor': 'same'}))) as http:
             reader = SourceReader(http, wallet=WALLET, signer=WALLET, key='k', secret='c2VjcmV0', passphrase='p')
-            with self.assertRaises(Halt):
+            from copy_bot import Retry
+            with self.assertRaises(Retry):
                 reader.pages('/data/orders')
     def test_account_equity_includes_cash_and_the_full_positions_value(self):
         public = NS(list_positions=lambda **kw: [NS(items=[NS(asset_id='123', current_size=D('20'))])],
@@ -190,8 +191,38 @@ class APIContractTests(unittest.TestCase):
         broker._trades=[taker('CONFIRMED','4')]
         problems=[]
         self.assertFalse(broker.unsettled({'our-order'},problems=problems))
-        self.assertEqual(problems,[('unfilled','our-order')])
-
+        self.assertEqual(problems,[('partial','our-order')])
+    def test_resting_limit_order_does_not_block_copying(self):
+        client=NS(get_order=lambda **kw: NS(status='LIVE',size_matched=D('0'),original_size=D('10'),order_type='GTC'))
+        broker=PolymarketBroker(client,None,None,WALLET,None)
+        done=set()
+        self.assertFalse(broker.unsettled({'our-order'},done=done))
+        self.assertEqual(done,set())  # still open: checked again later
+    def test_lost_send_is_found_by_amount_in_history(self):
+        from datetime import datetime, timezone
+        when=datetime.fromtimestamp(1_800_000_010,timezone.utc)
+        trade=NS(trader_side='TAKER',asset_id='1',side='BUY',taker_order_id='lost',size=D('20'),price=D('.5'),matched_at=when,maker_orders=())
+        broker=PolymarketBroker(None,None,None,WALLET,None)
+        broker._trades=[trade]
+        intent={'kind':'market','side':'BUY','asset_id':'1','amount':'10.00','max_price':'0.55'}
+        self.assertEqual(broker.placed(intent,1_800_000_008,set()),[('lost',False)])
+        self.assertEqual(broker.placed(intent,1_800_000_008,{'lost'}),[])
+        self.assertEqual(broker.placed(dict(intent,amount='30.00'),1_800_000_008,set()),[])
+        self.assertEqual(broker.placed(intent,1_800_000_100,set()),[])
+    def test_temporary_failures_are_retried_and_pre_send_errors_are_not_placed(self):
+        from polymarket.errors import RequestRejectedError, TimeoutError as SdkTimeout, UserInputError
+        from copy_bot import transient, rejection, Retry
+        self.assertTrue(transient(Retry('rpc')))
+        self.assertTrue(transient(SdkTimeout('slow')))
+        self.assertEqual(rejection(RequestRejectedError('slow down',status=429))[0],429)
+        self.assertEqual(rejection(UserInputError('bad tick'))[0],400)
+        self.assertIsNone(rejection(SdkTimeout('slow')))
+    def test_empty_maker_legs_are_ignored(self):
+        from datetime import datetime, timezone
+        from copy_bot import source_fills
+        maker=NS(order_id='o',asset_id='1',side='SELL',matched_amount=D('0'),price=D('.5'),maker_address=WALLET)
+        trade=NS(id='t',status='CONFIRMED',trader_side='MAKER',maker_orders=[maker],matched_at=datetime.now(timezone.utc))
+        self.assertEqual(source_fills([trade],WALLET),[])
     def test_zero_filled_completed_market_order_is_reported_and_reconciled(self):
         client=NS(get_order=lambda **kw: NS(status='CANCELED',size_matched=D('0'),original_size=D('10'),order_type='FOK'))
         broker=PolymarketBroker(client,None,None,WALLET,None)

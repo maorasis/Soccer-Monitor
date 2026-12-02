@@ -94,7 +94,8 @@ Notices are saved locally first and retried until Telegram is reachable. Every t
 | ✅ **Already sold** | Reem's sell order filled before the source's sale appeared, so nothing more is sold. |
 | ⏭ **Bet skipped** / ℹ️ | E.g. the price moved more than 10%, not enough cash, or a source sale with nothing to sell. |
 | ⚠️ **Polymarket refused** | The exchange refused a copy (closed market, no liquidity, low balance, below minimum). A buy is skipped; a sell is retried for up to about 3 minutes, then you're asked to sell it yourself. Copying continues. |
-| 🛑 **Copying stopped** | Credentials were refused, or an order's outcome is unknown. The bot **doesn't blindly resubmit**; the host reviews it. Resume can't override it. |
+| 🔌 **Connection hiccup** | The connection dropped while sending an order. The bot checked Polymarket and says whether it went through or will be retried. |
+| 🛑 **Copying stopped** | Credentials were refused, or a lost order can't be matched to exactly one of your orders. The bot **doesn't blindly resubmit**; the host reviews it. Resume can't override it. |
 
 **Connection notices:**
 - **Lost:** trading waits for a full successful check.

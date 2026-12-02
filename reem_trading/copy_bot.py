@@ -270,7 +270,9 @@ class CopyBot:
         if source_pending:
             logger.info("Waiting for source fills to settle")
             return
-        if self.broker.unsettled(own):
+        closed = {r['follower_id'] for r in operations
+                  if r['follower_id'] and not r['active'] and json.loads(r['intent'])['kind'] == 'limit'}
+        if self.broker.unsettled(own, closed):
             logger.info('Waiting for follower fills to settle')
             return
         follower = self.broker.snapshot()
@@ -428,7 +430,8 @@ class PolymarketBroker:
                 snapshot.positions[asset] = self.position_reader(asset)
         snapshot.cash -= sum(((o.original_size - o.size_matched) * o.price for o in self._orders if o.side == 'BUY'), ZERO)
         return snapshot
-    def unsettled(self, owned):
+    def unsettled(self, owned, closed=frozenset()):
+        """`closed` holds follower limit orders this bot already cancelled."""
         from polymarket.errors import RequestRejectedError
         pending = False
         for order_id in owned:
@@ -440,6 +443,11 @@ class PolymarketBroker:
             try:
                 order = self.client.get_order(order_id=order_id)
             except RequestRejectedError as exc:
+                # The exchange stops returning finished orders after a while. A fully confirmed fill
+                # history, or a limit order this bot cancelled, is already reconciled.
+                finished = (trades and all(t.status == 'CONFIRMED' for t in trades)) or order_id in closed
+                if exc.status == 404 and finished:
+                    continue
                 raise Halt(f'Cannot reconcile follower order {order_id}') from exc
             settled = sum((f.shares for f in source_fills(trades, self.wallet) if f.order_id == order_id), ZERO)
             if order.order_type in ('FAK', 'FOK') and order.status.upper() != 'DELAYED':

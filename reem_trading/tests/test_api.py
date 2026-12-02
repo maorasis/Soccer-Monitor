@@ -162,6 +162,28 @@ class APIContractTests(unittest.TestCase):
         broker=PolymarketBroker(client,None,None,WALLET,None)
         with self.assertRaises(Halt):
             broker.unsettled({'our-order'})
+    def test_purged_order_with_confirmed_fills_is_reconciled(self):
+        from polymarket.errors import RequestRejectedError
+        def missing(**kw):
+            raise RequestRejectedError('Order our-order not found', status=404)
+        broker = PolymarketBroker(NS(get_order=missing), None, None, WALLET, None)
+        broker._trades = [NS(taker_order_id='our-order', maker_orders=[], status='CONFIRMED')]
+        self.assertFalse(broker.unsettled({'our-order'}))
+        broker._trades = [NS(taker_order_id='our-order', maker_orders=[], status='MATCHED')]
+        with self.assertRaises(Halt):
+            broker.unsettled({'our-order'})
+        broker._trades = []
+        with self.assertRaises(Halt):
+            broker.unsettled({'our-order'})
+        self.assertFalse(broker.unsettled({'our-order'}, {'our-order'}))  # limit the bot already cancelled
+    def test_non_404_order_lookup_failure_still_halts(self):
+        from polymarket.errors import RequestRejectedError
+        def denied(**kw):
+            raise RequestRejectedError('forbidden', status=403)
+        broker = PolymarketBroker(NS(get_order=denied), None, None, WALLET, None)
+        broker._trades = [NS(taker_order_id='our-order', maker_orders=[], status='CONFIRMED')]
+        with self.assertRaises(Halt):
+            broker.unsettled({'our-order'})
 
 if __name__=='__main__':
     unittest.main()

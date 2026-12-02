@@ -50,7 +50,7 @@ class Broker:
         return NS(ok=True, order_id='follower-' + str(len(self.sent)))
     def cancel(self, order_id):
         self.cancelled.append(order_id)
-    def unsettled(self, order_ids):
+    def unsettled(self, order_ids, closed=frozenset()):
         return False
     def open_reservations(self, owned):
         return self.reserved
@@ -303,7 +303,7 @@ class CopyTests(unittest.TestCase):
         with self.assertRaises(Halt):
             Store(Path(self.tmp.name) / 'state.db', '0x' + '3' * 40, '0x' + '2' * 40, NOW)
     def test_follower_unsettled_fills_delay_new_orders(self):
-        self.broker.unsettled = lambda ids: True
+        self.broker.unsettled = lambda ids, closed=(): True
         self.bot.cycle([fill()], [], self.source)
         self.assertEqual(self.broker.sent, [])
     def test_multiple_sells_use_source_position_before_each_fill(self):

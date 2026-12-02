@@ -153,9 +153,64 @@ def sell_too_small(info):
     return f'ℹ️ <b>Source sold a tiny amount</b>\n\n{market(info)}\n💬 Your share rounds to zero, so nothing was sold.'
 
 
+RETRYABLE = ('rate limit', 'fok_not_filled', 'fak_not_filled', 'fully filled', 'no orders found to match', 'market_not_ready',
+             'not yet ready', 'unmatched', 'try again', 'delayed')
+
+
+def retryable(reason):
+    """Exchange refusals worth retrying later (liquidity or a temporarily closed market)."""
+    text = str(reason or '').lower()
+    return any(word in text for word in RETRYABLE)
+
+
+def friendly(reason):
+    """Plain-language explanation of a Polymarket refusal."""
+    text = str(reason or '').lower()
+    if 'rate limit' in text:
+        return 'Polymarket is busy right now.'
+    if 'fully filled' in text or 'fok_not_filled' in text or 'fak_not_filled' in text or 'no orders found to match' in text:
+        return 'Not enough buyers or sellers at a fair price right now.'
+    if 'not_enough_balance' in text or 'not enough balance' in text or 'allowance' in text:
+        return 'Not enough balance on Polymarket for this order.'
+    if 'market_not_ready' in text or 'not yet ready' in text:
+        return 'The market is not open for trading right now.'
+    if 'orderbook' in text or 'not found' in text or 'closed' in text or 'resolved' in text or 'does not exist' in text:
+        return 'This market is closed for trading.'
+    if 'maker amount' in text or 'min' in text or 'size' in text or 'rounds to zero' in text or 'amount' in text:
+        return 'The amount is below Polymarket\'s minimum.'
+    return f'Polymarket refused the order ({escape(str(reason))[:120]}).'
+
+
+def sell_retrying(info, reason):
+    return f'⏳ <b>Couldn\'t sell yet — trying again</b>\n\n{market(info)}\n💬 {reason}'
+
+
+def sell_failed(info, count, reason):
+    return (f'⚠️ <b>Couldn\'t copy this sale</b>\n\n{market(info)}\n💬 {reason}\n'
+            f'👉 You still hold about {shares(count)} shares here. Sell them on Polymarket if you want to exit too.')
+
+
+def sell_blocked_by_own_order(info):
+    return (f'⚠️ <b>Sale not copied</b>\n\n{market(info)}\n'
+            '💬 Your own open sell order on this market holds the shares. Cancel it on Polymarket if the bot should sell.')
+
+
+def settlement_failed(info, side):
+    return (f'⚠️ <b>{side.title()} did not go through</b>\n\n{market(info)}\n'
+            '💬 Polymarket could not settle this trade, so nothing changed in your account.')
+
+
+def market_order_unfilled(info, side):
+    return f'⚠️ <b>{side.title()} was not completed</b>\n\n{market(info)}\n💬 Polymarket did not fill the whole order.'
+
+
+def cancel_pending(info):
+    return f'⏳ <b>Cancelling your sell order…</b>\n\n{market(info)}\n💬 Polymarket has not confirmed it yet; retrying.'
+
+
 def order_rejected(info, side, reason, continuing):
     tail = 'Copying continues.' if continuing else 'Copying is stopped until the bot is checked.'
-    return f'⚠️ <b>Polymarket refused the {side.lower()} order</b>\n\n{market(info)}\n💬 {escape(reason)}\n{tail}'
+    return f'⚠️ <b>Polymarket refused the {side.lower()} order</b>\n\n{market(info)}\n💬 {friendly(reason)}\n{tail}'
 
 
 # --- Bot state ----------------------------------------------------------------
@@ -195,3 +250,18 @@ TELEGRAM_RESTORED = '✅ Telegram is back — any missed messages follow.'
 def halted(reason):
     return (f'🛑 <b>Copying stopped</b>\n💬 {escape(reason)}\n\n'
             'Nothing new will be bought or sold until the bot is checked and restarted. Your current bets are untouched.')
+
+
+def send_resolved(info, side, placed):
+    what = 'buy' if side == 'BUY' else 'sell'
+    if placed:
+        return (f'🔌 <b>Connection hiccup, order went through</b>\n\n{market(info)}\n'
+                f'💬 The connection dropped while sending your {what}, but Polymarket received it. Nothing else to do.')
+    return (f'🔌 <b>Connection hiccup, order not placed</b>\n\n{market(info)}\n'
+            f'💬 The connection dropped while sending your {what} and Polymarket never received it. Trying again.')
+
+
+def mirror_closed(info):
+    return (f'ℹ️ <b>Your copied sell order closed</b>\n\n{market(info)}\n'
+            '💬 It was cancelled or expired on Polymarket. It won\'t be placed again; '
+            'when the source sells, you sell at market.')

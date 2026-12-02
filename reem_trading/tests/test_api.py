@@ -41,7 +41,8 @@ class APIContractTests(unittest.TestCase):
     def test_pagination_loop_fails_instead_of_cancelling_orders(self):
         with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={'data': [], 'next_cursor': 'same'}))) as http:
             reader = SourceReader(http, wallet=WALLET, signer=WALLET, key='k', secret='c2VjcmV0', passphrase='p')
-            with self.assertRaises(Halt):
+            from copy_bot import Retry
+            with self.assertRaises(Retry):
                 reader.pages('/data/orders')
     def test_account_equity_includes_cash_and_the_full_positions_value(self):
         public = NS(list_positions=lambda **kw: [NS(items=[NS(asset_id='123', current_size=D('20'))])],
@@ -145,45 +146,146 @@ class APIContractTests(unittest.TestCase):
     def test_exchange_error_on_cancel_must_not_be_treated_as_success(self):
         client=NS(cancel_order=lambda **kw: NS(canceled=()), get_order=lambda **kw: NS(status='LIVE'))
         broker=PolymarketBroker(client,None,None,WALLET,None)
-        with self.assertRaises(Halt):
-            broker.cancel('our-order')
+        self.assertFalse(broker.cancel('our-order'))
+    def test_cancel_of_a_gone_filled_or_resolved_order_counts_as_done(self):
+        from polymarket.errors import RequestRejectedError
+        def refused(**kw):
+            raise RequestRejectedError('Order not found', status=400)
+        def missing(**kw):
+            raise RequestRejectedError('not found', status=404)
+        for get in (missing, lambda **kw: NS(status='CANCELED_MARKET_RESOLVED'), lambda **kw: NS(status='MATCHED')):
+            broker=PolymarketBroker(NS(cancel_order=refused, get_order=get),None,None,WALLET,None)
+            self.assertTrue(broker.cancel('our-order'))
+    def test_server_errors_are_transient_not_trading_errors(self):
+        from polymarket.errors import RequestRejectedError, UnexpectedResponseError
+        from copy_bot import transient
+        self.assertTrue(transient(RequestRejectedError('busy', status=503)))
+        self.assertTrue(transient(UnexpectedResponseError('bad shape')))
+        self.assertFalse(transient(RequestRejectedError('bad', status=400)))
+    def test_closed_market_or_empty_book_cannot_be_prepared(self):
+        from polymarket.errors import RequestRejectedError
+        from copy_bot import SkipBuy
+        def closed(**kw):
+            raise RequestRejectedError('No orderbook exists for the requested token id', status=404)
+        intent={'kind':'market','side':'BUY','asset_id':'1','amount':'5','max_price':'0.5'}
+        with self.assertRaisesRegex(SkipBuy,'closed'):
+            PolymarketBroker(NS(get_order_book=closed),None,None,WALLET,None).prepare(intent)
+        book=NS(tick_size=D('0.01'),asks=[])
+        with self.assertRaisesRegex(SkipBuy,'Nobody is selling'):
+            PolymarketBroker(NS(get_order_book=lambda **kw: book),None,None,WALLET,None).prepare(intent)
+        sell={'kind':'market','side':'SELL','asset_id':'1','shares':'5'}
+        with self.assertRaisesRegex(SkipBuy,'closed'):
+            PolymarketBroker(NS(create_market_order=closed),None,None,WALLET,None).prepare(sell)
+    def test_unreadable_order_book_skips_mirroring_this_cycle(self):
+        from polymarket.errors import RequestRejectedError
+        def busy(**kw):
+            raise RequestRejectedError('busy', status=503)
+        self.assertIsNone(PolymarketBroker(NS(get_order_book=busy),None,None,WALLET,None).min_order_size('1'))
     def test_delayed_follower_order_blocks_more_copying(self):
         client=NS(get_order=lambda **kw: NS(status='DELAYED',size_matched=D('0'),original_size=D('10'),order_type='FOK'))
         broker=PolymarketBroker(client,None,None,WALLET,None)
         self.assertTrue(broker.unsettled({'our-order'}))
-    def test_accepted_partial_market_fill_cannot_silently_finish_a_copy(self):
+    def test_accepted_partial_market_fill_is_reported(self):
         client=NS(get_order=lambda **kw: NS(status='MATCHED',size_matched=D('4'),original_size=D('10'),order_type='FOK'))
         broker=PolymarketBroker(client,None,None,WALLET,None)
-        with self.assertRaises(Halt):
-            broker.unsettled({'our-order'})
-
-    def test_zero_filled_completed_market_order_must_not_count_as_copied(self):
+        broker._trades=[taker('CONFIRMED','4')]
+        problems=[]
+        self.assertFalse(broker.unsettled({'our-order'},problems=problems))
+        self.assertEqual(problems,[('partial','our-order')])
+    def test_resting_limit_order_does_not_block_copying(self):
+        client=NS(get_order=lambda **kw: NS(status='LIVE',size_matched=D('0'),original_size=D('10'),order_type='GTC'))
+        broker=PolymarketBroker(client,None,None,WALLET,None)
+        done=set()
+        self.assertFalse(broker.unsettled({'our-order'},done=done))
+        self.assertEqual(done,set())  # still open: checked again later
+    def test_lost_send_is_found_by_amount_in_history(self):
+        from datetime import datetime, timezone
+        when=datetime.fromtimestamp(1_800_000_010,timezone.utc)
+        trade=NS(trader_side='TAKER',asset_id='1',side='BUY',taker_order_id='lost',size=D('20'),price=D('.5'),matched_at=when,maker_orders=())
+        broker=PolymarketBroker(None,None,None,WALLET,None)
+        broker._trades=[trade]
+        intent={'kind':'market','side':'BUY','asset_id':'1','amount':'10.00','max_price':'0.55'}
+        self.assertEqual(broker.placed(intent,1_800_000_008,set()),[('lost',False)])
+        self.assertEqual(broker.placed(intent,1_800_000_008,{'lost'}),[])
+        self.assertEqual(broker.placed(dict(intent,amount='30.00'),1_800_000_008,set()),[])
+        self.assertEqual(broker.placed(intent,1_800_000_100,set()),[])
+    def test_temporary_failures_are_retried_and_pre_send_errors_are_not_placed(self):
+        from polymarket.errors import RequestRejectedError, TimeoutError as SdkTimeout, UserInputError
+        from copy_bot import transient, rejection, Retry
+        self.assertTrue(transient(Retry('rpc')))
+        self.assertTrue(transient(SdkTimeout('slow')))
+        self.assertEqual(rejection(RequestRejectedError('slow down',status=429))[0],429)
+        self.assertEqual(rejection(UserInputError('bad tick'))[0],400)
+        self.assertIsNone(rejection(SdkTimeout('slow')))
+    def test_empty_maker_legs_are_ignored(self):
+        from datetime import datetime, timezone
+        from copy_bot import source_fills
+        maker=NS(order_id='o',asset_id='1',side='SELL',matched_amount=D('0'),price=D('.5'),maker_address=WALLET)
+        trade=NS(id='t',status='CONFIRMED',trader_side='MAKER',maker_orders=[maker],matched_at=datetime.now(timezone.utc))
+        self.assertEqual(source_fills([trade],WALLET),[])
+    def test_zero_filled_completed_market_order_is_reported_and_reconciled(self):
         client=NS(get_order=lambda **kw: NS(status='CANCELED',size_matched=D('0'),original_size=D('10'),order_type='FOK'))
         broker=PolymarketBroker(client,None,None,WALLET,None)
-        with self.assertRaises(Halt):
-            broker.unsettled({'our-order'})
+        problems,done=[],set()
+        self.assertFalse(broker.unsettled({'our-order'},done=done,problems=problems))
+        self.assertEqual((problems,done),([('unfilled','our-order')],{'our-order'}))
+    def test_failed_settlement_is_reported_and_not_waited_for(self):
+        client=NS(get_order=lambda **kw: NS(status='MATCHED',size_matched=D('10'),original_size=D('10'),order_type='FOK'))
+        broker=PolymarketBroker(client,None,None,WALLET,None)
+        broker._trades=[taker('FAILED','10')]
+        problems=[]
+        self.assertFalse(broker.unsettled({'our-order'},problems=problems))
+        self.assertEqual(problems,[('failed','our-order')])
     def test_purged_order_with_confirmed_fills_is_reconciled(self):
         from polymarket.errors import RequestRejectedError
         def missing(**kw):
             raise RequestRejectedError('Order our-order not found', status=404)
         broker = PolymarketBroker(NS(get_order=missing), None, None, WALLET, None)
-        broker._trades = [NS(taker_order_id='our-order', maker_orders=[], status='CONFIRMED')]
-        self.assertFalse(broker.unsettled({'our-order'}))
-        broker._trades = [NS(taker_order_id='our-order', maker_orders=[], status='MATCHED')]
-        with self.assertRaises(Halt):
-            broker.unsettled({'our-order'})
+        broker._trades = [taker('CONFIRMED', '5')]
+        done = set()
+        self.assertFalse(broker.unsettled({'our-order'}, done=done))
+        self.assertEqual(done, {'our-order'})
+        broker._trades = [taker('MATCHED', '5')]
+        self.assertTrue(broker.unsettled({'our-order'}))  # still settling: wait, don't stop
         broker._trades = []
-        with self.assertRaises(Halt):
-            broker.unsettled({'our-order'})
-        self.assertFalse(broker.unsettled({'our-order'}, {'our-order'}))  # limit the bot already cancelled
+        self.assertFalse(broker.unsettled({'our-order'}))
     def test_non_404_order_lookup_failure_still_halts(self):
         from polymarket.errors import RequestRejectedError
         def denied(**kw):
             raise RequestRejectedError('forbidden', status=403)
         broker = PolymarketBroker(NS(get_order=denied), None, None, WALLET, None)
-        broker._trades = [NS(taker_order_id='our-order', maker_orders=[], status='CONFIRMED')]
+        broker._trades = [taker('CONFIRMED', '5')]
         with self.assertRaises(Halt):
             broker.unsettled({'our-order'})
+    def test_other_order_lookup_failures_are_retried(self):
+        from polymarket.errors import RequestRejectedError
+        from copy_bot import Retry
+        def odd(**kw):
+            raise RequestRejectedError('bad request', status=400)
+        broker = PolymarketBroker(NS(get_order=odd), None, None, WALLET, None)
+        with self.assertRaises(Retry):
+            broker.unsettled({'our-order'})
+    def test_error_pages_and_unexpected_rows_are_temporary(self):
+        import json
+        from pydantic import BaseModel, ValidationError
+        from copy_bot import transient
+        class Row(BaseModel):
+            size: int
+        try:
+            Row.model_validate({'size': 'many'})
+        except ValidationError as exc:
+            self.assertTrue(transient(exc))
+        self.assertTrue(transient(json.JSONDecodeError('not json', '<html>', 0)))
+        self.assertFalse(transient(KeyError('bug')))
+    def test_source_leg_with_an_invalid_price_is_skipped(self):
+        from datetime import datetime, timezone
+        from copy_bot import source_fills
+        leg=lambda price: NS(order_id='o'+price,asset_id='1',side='BUY',matched_amount=D('5'),price=D(price),maker_address=WALLET)
+        trade=NS(id='t',status='CONFIRMED',trader_side='MAKER',maker_orders=[leg('0'),leg('.4')],matched_at=datetime.now(timezone.utc))
+        self.assertEqual([f.price for f in source_fills([trade],WALLET)],[D('.4')])
+
+def taker(status, size):
+    return NS(trader_side='TAKER', taker_order_id='our-order', maker_orders=[], status=status, size=D(size))
 
 if __name__=='__main__':
     unittest.main()

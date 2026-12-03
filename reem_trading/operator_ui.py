@@ -12,6 +12,8 @@ import messages
 logger = logging.getLogger('ReemTrading.Operator')
 
 KEYBOARD = {'keyboard': [['📊 Status', '⏸ Pause'], ['▶️ Resume']], 'resize_keyboard': True}
+CONNECTION_ALERT_SECONDS = 60  # Failed checks are retried silently this long before Reem is alerted.
+REMINDER_SECONDS = 300  # While the outage lasts, the alert is repeated this often.
 BUTTONS = {'📊 status': '/status', '⏸ pause': '/pause', '▶️ resume': '/resume'}
 RESUME_CONFIRM = {'inline_keyboard': [[{'text': '▶️ Yes, resume', 'callback_data': 'resume:confirm'}]]}
 
@@ -27,7 +29,8 @@ class Operator:
         self.open_orders = None
         self.account = None
         self.last_check = None
-        self.failed = False
+        self.failed = False  # True once a connection alert was sent, until a check succeeds.
+        self.failing_since = None
         self.started = time.time()
         self.last_contact = None
         self.last_reminder = 0
@@ -194,16 +197,22 @@ class Operator:
                 self.store.db.execute('UPDATE approvals SET shown=? WHERE id=?', (state, row['id']))
 
     def connection_failed(self, reason):
+        """Alert only when checks keep failing for CONNECTION_ALERT_SECONDS; a one-off failed check is retried silently."""
         now = time.time()
-        if not self.failed or now - self.last_reminder >= 300:
+        if self.failing_since is None:
+            self.failing_since = now
+        if now - self.failing_since < CONNECTION_ALERT_SECONDS:
+            return
+        if not self.failed or now - self.last_reminder >= REMINDER_SECONDS:
             self.queue(f'connection:{time.time_ns()}', messages.CONNECTION_LOST)
             self.last_reminder = now
         self.failed = True
 
     def checked(self, open_orders, account=None):
-        if self.failed:
+        if self.failed:  # Recovery is announced only after an outage was announced.
             self.queue(f'recovered:{time.time_ns()}', messages.CONNECTION_RESTORED)
         self.failed = False
+        self.failing_since = None
         self.last_check = time.time()
         self.open_orders = open_orders
         if account is not None:

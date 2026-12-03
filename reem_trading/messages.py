@@ -241,7 +241,8 @@ RESUMED = '▶️ <b>Resumed</b>\nCatching up on anything the source did while p
 RESUME_ASK = ('▶️ <b>Resume copying?</b>\nThe bot will catch up on what the source did while paused, '
               'so some bets may be placed late, at today\'s prices.')
 RESUME_BLOCKED = '🛑 Resume is blocked by an error. The bot must be checked and restarted first.'
-CONNECTION_LOST = '📡 <b>Connection problem</b>\nNo new trades until it\'s back. Open orders may still fill.'
+CONNECTION_LOST = ('📡 <b>Connection problem</b>\nPolymarket hasn\'t answered for over a minute. '
+                   'No new trades until it\'s back. Open orders may still fill.')
 CONNECTION_RESTORED = '✅ <b>Connection restored</b> — copying normally again.'
 TELEGRAM_LOST = '📡 Telegram was unreachable for a while; trading waited until it came back.'
 TELEGRAM_RESTORED = '✅ Telegram is back — any missed messages follow.'

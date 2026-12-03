@@ -121,15 +121,35 @@ class OperatorTests(unittest.TestCase):
         self.bot.cycle([fill(),sale],[order(matched='40')],self.source)
         self.assertTrue(self.db.seen('dust'))
         self.assertIn('rounds to zero',self.db.db.execute("SELECT text FROM notices WHERE id='skip:dust'").fetchone()['text'])
-    def test_connection_failure_and_recovery_alerts_do_not_repeat(self):
+    def connection_alerts(self):
+        rows=[r['text'] for r in self.db.db.execute('SELECT text FROM notices')]
+        return sum('Connection problem' in t for t in rows),sum('Connection restored' in t for t in rows)
+    def at(self, ui, seconds, failed=True):
+        with patch('operator_ui.time.time',return_value=1000+seconds):
+            ui.connection_failed('ReadTimeout') if failed else ui.checked(1)
+    def test_failures_shorter_than_a_minute_are_retried_silently(self):
         ui=self.ui(lambda r:httpx.Response(200,json={'ok':True,'result':[]}))
-        ui.connection_failed('TimeoutError')
-        ui.connection_failed('TimeoutError')
-        ui.checked(1)
-        ui.checked(1)
-        rows=list(self.db.db.execute('SELECT text FROM notices'))
-        self.assertEqual(sum('Connection problem' in r['text'] for r in rows),1)
-        self.assertEqual(sum('Connection restored' in r['text'] for r in rows),1)
+        ui.online=True
+        for second in (0,2,30,59):
+            self.at(ui,second)
+        self.assertNotIn('Connection problem',ui.status())
+        self.at(ui,61,failed=False)
+        self.at(ui,500)  # a new, separate blip: its minute starts again
+        self.at(ui,502,failed=False)
+        self.assertEqual(self.connection_alerts(),(0,0))
+    def test_lasting_outage_alerts_once_reminds_and_recovers_once(self):
+        ui=self.ui(lambda r:httpx.Response(200,json={'ok':True,'result':[]}))
+        ui.online=True
+        for second in (0,30,60,90,200):
+            self.at(ui,second)
+        self.assertEqual(self.connection_alerts(),(1,0))
+        self.assertIn('Connection problem',ui.status())
+        self.at(ui,360)  # five minutes after the first alert
+        self.assertEqual(self.connection_alerts(),(2,0))
+        self.at(ui,370,failed=False)
+        self.at(ui,372,failed=False)
+        self.assertEqual(self.connection_alerts(),(2,1))
+        self.assertNotIn('Connection problem',ui.status())
     def callback(self, data, user=42, update_id=5):
         return {'update_id':update_id,'callback_query':{'id':'q','data':data,'from':{'id':user},
                 'message':{'message_id':77,'chat':{'id':user,'type':'private'}}}}
@@ -193,7 +213,7 @@ class OperatorTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
-    def run_runtime(self, resume=False):
+    def run_runtime(self, resume=False, cycles=None, summary=None):
         import itertools, os, tempfile
         from pathlib import Path
         from types import SimpleNamespace as NS
@@ -227,6 +247,14 @@ class RuntimeTests(unittest.TestCase):
             broker=test_bot.Broker()
             broker._orders=[]
             broker._trades=[]
+            self.summaries=[]
+            def summarize():
+                self.summaries.append(1)
+                if summary is not None:
+                    raise summary
+                return NS(cash=1,equity=2)
+            broker.summary=summarize
+            self.snapshot=MagicMock(return_value=NS(positions={}))
             env={'SOURCE_WALLET_ADDRESS':'0x'+'1'*40,'REEM_WALLET_ADDRESS':'0x'+'2'*40,
                  'SOURCE_SIGNER_ADDRESS':'0x'+'1'*40,'SOURCE_API_KEY':'k','SOURCE_API_SECRET':'s',
                  'SOURCE_API_PASSPHRASE':'p','REEM_PRIVATE_KEY':'key','REEM_TELEGRAM_BOT_TOKEN':'test-secret',
@@ -234,8 +262,8 @@ class RuntimeTests(unittest.TestCase):
             with patch.dict(os.environ,env), patch('sys.argv',['copy_bot','--live']), patch.object(copy_bot,'__file__',folder+'/copy_bot.py'), \
                  patch('httpx.Client') as httpcls, patch('polymarket.PublicClient'), patch('polymarket.SecureClient.create') as create, \
                  patch.object(copy_bot,'SourceReader',return_value=reader), patch.object(copy_bot,'rpc_call',return_value='0x89'), \
-                 patch.object(copy_bot,'collateral_balance',return_value=100), patch.object(copy_bot,'account_snapshot',return_value=NS(positions={})), patch.object(copy_bot,'PolymarketBroker',return_value=broker), \
-                 patch.object(copy_bot.CopyBot,'cycle',side_effect=[httpx.ConnectError('late'),httpx.ConnectError('late'),KeyboardInterrupt()]) as cycle, \
+                 patch.object(copy_bot,'collateral_balance',return_value=100), patch.object(copy_bot,'account_snapshot',self.snapshot), patch('operator_ui.CONNECTION_ALERT_SECONDS',0), patch.object(copy_bot,'PolymarketBroker',return_value=broker), \
+                 patch.object(copy_bot.CopyBot,'cycle',side_effect=cycles or [httpx.ConnectError('late'),httpx.ConnectError('late'),KeyboardInterrupt()]) as cycle, \
                  patch('operator_ui.Operator.poll',autospec=True,side_effect=poll) if resume else __import__('contextlib').nullcontext(), \
                  patch('copy_bot.time.monotonic',side_effect=itertools.count(0,3)):
                 httpcls.return_value.__enter__.return_value=http
@@ -250,6 +278,18 @@ class RuntimeTests(unittest.TestCase):
         text,count=self.run_runtime()
         self.assertEqual(text.count('Connection problem'),1)
         self.assertNotIn('Connection restored',text)
+    def test_status_balances_are_refreshed_once_a_minute_without_source_account_reads(self):
+        text,count=self.run_runtime(cycles=[None]*5+[KeyboardInterrupt()])
+        self.assertEqual(count,6)
+        self.assertEqual(len(self.summaries),1)  # the clock advances about 12s per check here
+        self.snapshot.assert_not_called()
+        self.assertNotIn('Connection problem',text)
+    def test_failed_status_refresh_never_blocks_copying_or_alerts(self):
+        import copy_bot
+        text,count=self.run_runtime(cycles=[None]*3+[KeyboardInterrupt()],summary=copy_bot.Retry('Invalid positions value'))
+        self.assertEqual((count,len(self.summaries)),(4,3))
+        self.assertNotIn('Connection problem',text)
+        self.assertNotIn('Copying stopped',text)
     def test_resume_during_second_poll_defers_copying_until_fresh_cycle(self):
         text,count=self.run_runtime(resume=True)
         self.assertEqual(count,0)

@@ -98,9 +98,9 @@ Notices are saved locally first and retried until Telegram is reachable. Every t
 | 🛑 **Copying stopped** | Credentials were refused, or a lost order can't be matched to exactly one of your orders. The bot **doesn't blindly resubmit**; the host reviews it. Resume can't override it. |
 
 **Connection notices:**
-- **Lost:** trading waits for a full successful check.
+- **Lost:** checks have failed for over a minute; trading waits for a full successful check. Shorter blips are retried silently.
 - **Still unavailable:** reminder roughly every 5 minutes.
-- **Restored:** a full check-and-copy cycle succeeded.
+- **Restored:** a full check-and-copy cycle succeeded (sent only after a Lost notice).
 - **Telegram unavailable:** trading is suspended, since Reem can't control the bot. Notices are delivered once Telegram is back.
 
 Control and error notices take priority over routine ones. Notifications retry independently of orders. A duplicate Telegram message after a timeout is **not** a duplicate trade.

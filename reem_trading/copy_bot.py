@@ -35,6 +35,9 @@ BUY_RETRY_SECONDS = 120  # A buy refused because Polymarket was busy is retried 
 PENDING_GRACE_SECONDS = 90  # How long a send with an unknown outcome is looked for before it counts as not placed.
 LOOKUP_GRACE_SECONDS = 120  # How long a buy waits for market details before treating the market as non-sports.
 STATUS_REFRESH_SECONDS = 60  # Cash and bet value shown in Status are re-read this often, and after any account activity.
+HISTORY_LOOKBACK_SECONDS = 6 * 3600  # Trade history read on every poll, at least; older trades only while still unfinished.
+FULL_SCAN_SECONDS = 3600  # The whole history since the bot started is re-read this often, to catch a late-listed trade.
+FINAL_TRADE_STATES = ('CONFIRMED', 'FAILED')
 
 class Halt(RuntimeError):
     """Stop copying until an execution or configuration problem is resolved."""
@@ -182,6 +185,70 @@ def source_fills(trades, wallet):
             fills.append(Fill(f'{trade.id}:{order}:{asset}', str(asset), side, shares, price,
                               order, trade.matched_at.timestamp(), getattr(trade, 'transaction_hash', None)))
     return sorted(fills, key=lambda f: (f.timestamp, f.id))
+
+
+def source_unfinished(raw_trades, wallet, store):
+    """(time, reason) of source trades still settling and source fills not handled yet."""
+    items = [(t.matched_at.timestamp(), 'source trade not settled') for t in raw_trades if t.status not in FINAL_TRADE_STATES]
+    items += [(f.timestamp, 'source fill not handled yet') for f in source_fills(raw_trades, wallet) if not store.seen(f.id)]
+    return items
+
+
+def follower_unfinished(raw_trades, store):
+    """(time, reason) of Reem's trades still settling and of orders the bot sent that are not finished.
+
+    An order's fills can't precede its creation, so reading from then covers every fill it needs.
+    """
+    items = [(t.matched_at.timestamp(), 'Reem trade not settled') for t in raw_trades if t.status not in FINAL_TRADE_STATES]
+    for row in store.db.execute("SELECT state, follower_id, reconciled, created FROM operations "
+                                "WHERE state='pending' OR (follower_id IS NOT NULL AND reconciled IS NULL)"):
+        created = float(row['created']) - 5 if row['created'] else 0.0  # Unknown age (older state file): read everything.
+        items.append((created, 'send with unknown outcome' if row['state'] == 'pending' else 'Reem order not finished'))
+    return items
+
+
+class HistoryWindow:
+    """Where each poll starts reading trade history, so it stays small as the history grows.
+
+    A read covers the last HISTORY_LOOKBACK_SECONDS and reaches further back only to the oldest item that is still
+    unfinished: a trade not settled, a source fill not handled yet, or an order the bot sent that isn't finished.
+    Everything finished is already in the state file. The full history is read at startup, every FULL_SCAN_SECONDS,
+    and whenever the window can't be worked out.
+    """
+    def __init__(self, store, source_wallet):
+        self.store, self.source_wallet = store, source_wallet
+        self.source_trades = self.follower_trades = None
+        self.next_full = 0.0
+        self.logged = {}
+    def starts(self):
+        """(source_start, follower_start, full) for the next read."""
+        started = self.store.started
+        if self.source_trades is None or self.follower_trades is None or time.monotonic() >= self.next_full:
+            return started, started, True
+        try:
+            now = time.time()
+            return (self._start('source', now, source_unfinished(self.source_trades, self.source_wallet, self.store)),
+                    self._start('Reem', now, follower_unfinished(self.follower_trades, self.store)), False)
+        except Exception as exc:
+            logger.warning('Trade history window unavailable (%s); reading the full history', type(exc).__name__)
+            return started, started, True
+    def _start(self, who, now, items):
+        start = now - HISTORY_LOOKBACK_SECONDS
+        oldest = min(items, default=None)
+        if oldest is not None and oldest[0] < start:
+            start = oldest[0]
+            if self.logged.get(who) != oldest:
+                logger.info('Reading %s trade history from %s: %s', who,
+                            datetime.fromtimestamp(max(start, self.store.started), timezone.utc).strftime('%Y-%m-%d %H:%M UTC'),
+                            oldest[1])
+        self.logged[who] = oldest if oldest is not None and oldest[0] < now - HISTORY_LOOKBACK_SECONDS else None
+        return max(self.store.started, start)
+    def read(self, source_trades, follower_trades, full):
+        """Record a successful read; the next window is worked out from it."""
+        self.source_trades, self.follower_trades = list(source_trades), list(follower_trades)
+        if full:
+            self.next_full = time.monotonic() + FULL_SCAN_SECONDS
+            logger.info('Full trade history read: %d source trades, %d of Reem\'s', len(self.source_trades), len(self.follower_trades))
 
 
 class Store:
@@ -790,7 +857,7 @@ class SourceReader:
             raise Halt('Source credentials returned orders for a different wallet')
         return orders
     def trades(self, start):
-        # shortcut: scan saved-start history; add reconciled checkpoints when history makes scans slow.
+        """Confirmed fills and raw trades matched from `start` on (see HistoryWindow)."""
         from polymarket.models.clob import ClobTrade
         trades = [ClobTrade.model_validate(row) for row in self.pages('/data/trades', {'after': str(int(start) - 1)})]
         return source_fills(trades, self.wallet), trades
@@ -1203,6 +1270,7 @@ def main():
             raise Halt('POLL_SECONDS must be between 0.25 and 60')
         chain_verified = False
         source_balance = lambda asset: token_balance(http, source_wallet, asset, rpc)
+        history = HistoryWindow(store, source_wallet)
         account, next_summary, last_activity = None, 0.0, None
         failing_since, failures = None, 0
         try:
@@ -1213,11 +1281,13 @@ def main():
                             if int(rpc_call(http, rpc, 'eth_chainId', []), 16) != 137:
                                 raise Halt('POLYGON_RPC_URL must point to Polygon mainnet, chain 137')
                             chain_verified = True
-                        trades, raw_trades = source_reader.trades(store.started)
+                        source_start, follower_start, full = history.starts()
+                        trades, raw_trades = source_reader.trades(source_start)
                         orders = source_reader.orders()
                         # The source's share balances are read from the chain only for a sell order about to be mirrored.
                         source = SimpleNamespace(positions=Balances(source_balance))
-                        broker.fills(store.started)
+                        broker.fills(follower_start)
+                        history.read(raw_trades, broker._trades, full)
                         store.ingest(source_fills(broker._trades, follower_wallet), bot.describe)
                         pending_source = any(t.status not in ('CONFIRMED', 'FAILED') for t in raw_trades)
                         ready_for_copy = not store.paused
@@ -1228,7 +1298,10 @@ def main():
                             if ready_for_copy and not store.paused and not stopped:
                                 bot.cycle(trades, orders, source, source_pending=pending_source, refreshed=True)
                             # Status figures need two extra reads, so they are refreshed once a minute or after activity.
-                            activity = (len(broker._trades), len(broker._orders), sum(o.size_matched for o in broker._orders))
+                            # Reem's newest trade, her recorded fills and her open orders: unchanged by the moving read window.
+                            activity = (max(((t.matched_at, t.id) for t in broker._trades), default=None),
+                                        store.db.execute('SELECT COUNT(*) FROM fills').fetchone()[0],
+                                        sorted((o.id, o.size_matched) for o in broker._orders))
                             if time.monotonic() >= next_summary or activity != last_activity:
                                 try:
                                     account = broker.summary()

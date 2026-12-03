@@ -8,8 +8,11 @@ switching it back on before the next morning's run sends the report for the prev
 After the day's totals, alerts are listed grouped by league, then by match.
 
 Outcomes come from Polymarket's CLOB market endpoint, which marks the winning token once
-a market resolves. Results are counted per alert, as if one share had been bought at the
-alerted ask: a win earns 1 - ask and a loss costs the ask.
+a market resolves. P&L is counted per alert, as if one share had been bought at the
+alerted ask and held to the end: a won market earns 1 - ask and a lost one costs the ask.
+
+The day's win count only includes alerts whose Under won (✅) and whose bid also reached
+the 92–95¢ sell window (🎯); every other resolved alert counts as ❌.
 
 The monitor also stores the highest best bid seen after each alert while the market was
 live. The report shows the best price inside the 92–95¢ sell window that bid allowed,
@@ -200,6 +203,11 @@ def _exit_text(peak_bid: float | None) -> str:
     return " · ✗"
 
 
+def is_win(alert: dict) -> bool:
+    """A win for the day's count: the Under won and the bid also reached the sell window."""
+    return alert["outcome"] == WON and target_sell_price(alert["peak_bid"]) is not None
+
+
 def _result(alerts: list[dict]) -> float:
     """Profit of the resolved alerts, one share each at the alerted ask."""
     return sum(1 - a["ask"] if a["outcome"] == WON else -a["ask"]
@@ -229,6 +237,7 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
     won = [a for a in alerts if a["outcome"] == WON]
     lost = [a for a in alerts if a["outcome"] == LOST]
     pending = len(alerts) - len(won) - len(lost)
+    wins = sum(is_win(a) for a in alerts)
     matches = _group(alerts, lambda a: clean_title(a["title"]))
     profit = _result(alerts)
     staked = sum(a["ask"] for a in won + lost)
@@ -239,7 +248,8 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
         f"🗓 <b>Daily report · {day.isoformat()}</b>",
         "",
         f"Alerts: {len(alerts)} on {len(matches)} match{'es' if len(matches) != 1 else ''}",
-        f"✅ {len(won)} · ❌ {len(lost)}" + (f" · ⏳ {pending} pending" if pending else ""),
+        f"✅ Wins: {wins} · ❌ {len(won) + len(lost) - wins}" + (f" · ⏳ {pending} pending" if pending else ""),
+        f"<i>Win = ✅ Under and 🎯 {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢</i>",
     ]
     if staked:
         lines.append(f"💰 P&L {_cents(profit)} on {_price(staked)} staked ({profit / staked * 100:+.1f}%)")

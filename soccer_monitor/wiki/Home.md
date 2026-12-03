@@ -86,7 +86,8 @@ After a day with at least one alert, you get a summary at **09:00** (monitoring 
 - **Layout:** day totals, then the alerts **grouped by league, then by match**: the match name, and under it one line per alert with time, line, alerted ask and result: **won ✅ / lost ❌ / pending ⏳**. The " - More Markets" suffix is dropped from match names.
 - **Total:** as if you'd bought one share at each alerted ask. A win earns 100¢ − ask. A loss costs the ask.
   *Example:* 80¢ win + 85¢ loss → +20¢ and −85¢ = **−65¢ on 165¢**.
-- **Sell window (92–95¢):** after each alert the monitor records the highest bid seen while the match was live. If it reached 92¢, the alert shows **🎯 N¢**, the best price you could have sold at inside 92–95¢ (a bid above 95¢ shows as 95¢). Otherwise it shows **✗**. The summary counts how many alerts reached the window. Bids are checked every poll (15 s), so a short spike between polls can be missed.
+- **Sell window (92–95¢):** after each alert the monitor records the highest bid seen while the match was live. If it reached 92¢, the alert shows **🎯 N¢**, the best price you could have sold at inside 92–95¢ (a bid above 95¢ shows as 95¢). Otherwise it shows **✗**. The summary counts how many alerts reached the window.
+- **Wins:** the day's ✅ count includes only alerts whose Under won **and** whose bid reached 92–95¢ (✅ and 🎯 on the same line). Every other resolved alert counts as ❌. The total above is unchanged: it still holds each share to the end. Bids are checked every poll (15 s), so a short spike between polls can be missed.
 - **On/off:** **Daily Report** in `/menu` (the button shows the current state). Alerts are still recorded while it's off. Reports missed while it's off aren't sent later. Exception: turning it back on the same day still sends the previous day's report.
 
 ## 🔔 Status, testing and troubleshooting

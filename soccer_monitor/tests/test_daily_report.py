@@ -86,7 +86,8 @@ class DailyReportTests(unittest.TestCase):
         text = sender.await_args.args[0]
         self.assertIn("Daily report · 2026-11-20", text)
         self.assertIn("Alerts: 3 on 2 matches", text)
-        self.assertIn("✅ 1 · ❌ 1 · ⏳ 1 pending", text)
+        self.assertIn("✅ Wins: 0 · ❌ 2 · ⏳ 1 pending", text)  # the won Under never reached 92–95¢
+        self.assertIn("Win = ✅ Under and 🎯 92–95¢", text)
         self.assertIn("P&L -65¢ on 165¢ staked (-39.4%)", text)
         self.assertIn("━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b>\n"
                       "19:00 U5.5 @ 80¢ → ✅ +20¢\n"
@@ -142,11 +143,24 @@ class DailyReportTests(unittest.TestCase):
         asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
         text = sender.await_args.args[0]
         self.assertIn("🎯 Exit at 92–95¢ possible: 3/4 alerts", text)
+        # Only the won Under that reached the window is a win; the lost one with 🎯 is not.
+        self.assertIn("✅ Wins: 1 · ❌ 1 · ⏳ 3 pending", text)
         self.assertIn("U5.5 @ 80¢ → ✅ +20¢ · 🎯 95¢", text)  # capped at the window top
         self.assertIn("U6.5 @ 85¢ → ❌ -85¢ · 🎯 93¢", text)
         self.assertTrue(text.endswith("U7.5 @ 84¢ → ⏳ · ✗"))  # never reached the window
         self.assertIn("U2.5 @ 84¢ → ⏳ · 🎯 92¢", text)
         self.assertIn("U3.5 @ 84¢ → ⏳\n", text)  # never had a bid
+
+    def test_win_needs_both_a_won_under_and_the_sell_window(self):
+        from daily_report import format_report
+        from zoneinfo import ZoneInfo
+        def alert(outcome, peak):
+            return {"sent_at": NOW.timestamp(), "title": "A vs. B", "league": "L", "line": 2.5, "ask": 0.8,
+                    "outcome": outcome, "peak_bid": peak}
+        alerts = [alert("won", 0.92), alert("won", 0.99), alert("won", 0.919), alert("won", None),
+                  alert("lost", 0.95), alert(None, 0.95)]
+        text = format_report(NOW.date(), alerts, ZoneInfo("Asia/Jerusalem"))
+        self.assertIn("✅ Wins: 2 · ❌ 3 · ⏳ 1 pending", text)
 
     def test_peak_bid_only_rises_and_ignores_old_or_resolved_alerts(self):
         record_alert(self.db, "a", market(5.5, "c"), 0.8, NOW)

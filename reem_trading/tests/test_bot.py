@@ -38,6 +38,8 @@ class Broker:
         return self.minimum
     def snapshot(self):
         return NS(cash=self.cash, equity=self.equity, positions=self.positions)
+    def summary(self):
+        return NS(cash=self.cash, equity=self.equity)
     def fills(self, start):
         return self.confirmed
     def prepare(self, intent):
@@ -608,6 +610,93 @@ class CopyTests(unittest.TestCase):
         trades = [fill(), fill('s1', 'SELL', '40', 's1', NOW + 2), fill('s2', 'SELL', '60', 's2', NOW + 3)]
         self.bot.cycle(trades, [], self.source)
         self.assertEqual(self.broker.sent[-1]['shares'], '20.00')
+
+class LazyReadTests(unittest.TestCase):
+    """Balances are read from the chain only when a decision needs them, and a failed read changes nothing."""
+    setUp = CopyTests.setUp
+    tearDown = CopyTests.tearDown
+    buy = CopyTests.buy
+    def lazy(self):
+        from copy_bot import Account, Balances
+        self.reads, self.source_reads, self.position_error = [], [], None
+        def cash():
+            self.reads.append('cash')
+            return self.broker.cash
+        def position(asset):
+            self.reads.append(asset)
+            if self.position_error is not None:
+                raise self.position_error
+            return self.broker.positions.get(asset, D(0))
+        def source_position(asset):
+            self.source_reads.append(asset)
+            return D('100')
+        self.broker.snapshot = lambda: Account(cash, D(0), position)
+        self.source = NS(positions=Balances(source_position))
+    def test_idle_cycle_and_unowned_sell_order_read_no_balances(self):
+        self.lazy()
+        self.bot.cycle([], [], self.source)
+        self.bot.cycle([], [order()], self.source)  # Nothing bought in this market: nothing to mirror.
+        self.assertEqual((self.reads, self.source_reads, self.broker.sent), ([], [], []))
+    def test_buy_reads_cash_once_and_no_share_balance(self):
+        self.lazy()
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(self.broker.sent[0]['amount'], '50.00')
+        self.assertEqual(self.reads, ['cash'])
+    def test_buy_without_enough_cash_is_still_skipped(self):
+        self.lazy()
+        self.broker.cash = D('0.50')
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual(self.broker.sent, [])
+        self.assertTrue(self.db.seen('buy1'))
+        self.assertIn('Not enough cash', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+    def test_sell_in_a_market_never_bought_reads_no_balance(self):
+        self.lazy()
+        self.bot.cycle([fill('sale', 'SELL', '10', 'source-sale', NOW + 2)], [], self.source)
+        self.assertEqual(self.reads, [])
+        self.assertTrue(self.db.seen('sale'))
+        self.assertIn('nothing to sell', self.db.db.execute("SELECT text FROM notices WHERE id='skip:sale'").fetchone()[0])
+    def test_failed_balance_read_leaves_sale_and_waiting_approval_untouched(self):
+        from copy_bot import Retry
+        self.lazy()
+        self.buy()  # 50 copied shares
+        self.broker.markets['123'] = {'title': 'Xi Jinping out before 2027?', 'outcome': 'Yes', 'sport': False}
+        second = fill('buy2', order='second-buy', timestamp=NOW + 2)
+        sale = fill('sale', 'SELL', '50', 'source-sale', NOW + 3)
+        self.bot.cycle([fill(), second], [], self.source)
+        self.assertEqual(self.db.db.execute('SELECT state FROM approvals').fetchone()[0], 'waiting')
+        notices = self.db.db.execute('SELECT COUNT(*) FROM notices').fetchone()[0]
+        self.position_error = Retry('Polygon eth_call failed')
+        with self.assertRaises(Retry):
+            self.bot.cycle([fill(), second, sale], [], self.source)
+        self.assertEqual(self.db.db.execute('SELECT state, settled FROM approvals').fetchone()[:], ('waiting', 0))
+        self.assertFalse(self.db.seen('sale') or self.db.seen('buy2'))
+        self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM notices').fetchone()[0], notices)
+        self.position_error = None
+        self.bot.cycle([fill(), second, sale], [], self.source)
+        self.assertEqual(self.db.db.execute('SELECT state FROM approvals').fetchone()[0], 'cancelled')
+        self.assertEqual((self.broker.sent[-1]['side'], self.broker.sent[-1]['shares']), ('SELL', '25.00'))
+        self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='skip:sale'").fetchone())
+    def test_sell_order_mirror_reads_each_balance_once(self):
+        self.lazy()
+        self.buy()
+        self.reads.clear()
+        self.bot.cycle([fill()], [order()], self.source)
+        self.assertEqual(self.broker.sent[-1]['kind'], 'limit')
+        self.assertEqual((self.reads, self.source_reads), (['123'], ['123']))
+    def test_balances_are_read_once_per_cycle(self):
+        from copy_bot import Balances
+        calls = []
+        balances = Balances(lambda asset: calls.append(asset) or D('5'))
+        self.assertEqual((balances.get('7'), balances.get(7), balances.get('8', D(0))), (D('5'), D('5'), D('5')))
+        self.assertEqual(calls, ['7', '8'])
+    def test_refreshed_cycle_does_not_read_fills_again(self):
+        calls = []
+        self.broker.fills = lambda start: calls.append(start) or []
+        self.bot.cycle([], [], self.source, refreshed=True)
+        self.assertEqual(calls, [])
+        self.bot.cycle([], [], self.source)
+        self.assertEqual(calls, [NOW])
+
 
 class SourceTests(unittest.TestCase):
     def test_maker_trade_uses_own_side_asset_and_size_not_taker_values(self):

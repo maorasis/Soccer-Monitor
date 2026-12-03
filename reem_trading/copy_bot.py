@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import sqlite3
 import time
@@ -33,6 +34,10 @@ SELL_RETRY_SECONDS = 30
 BUY_RETRY_SECONDS = 120  # A buy refused because Polymarket was busy is retried this long after the source fill.
 PENDING_GRACE_SECONDS = 90  # How long a send with an unknown outcome is looked for before it counts as not placed.
 LOOKUP_GRACE_SECONDS = 120  # How long a buy waits for market details before treating the market as non-sports.
+STATUS_REFRESH_SECONDS = 60  # Cash and bet value shown in Status are re-read this often, and after any account activity.
+HISTORY_LOOKBACK_SECONDS = 6 * 3600  # Trade history read on every poll, at least; older trades only while still unfinished.
+FULL_SCAN_SECONDS = 3600  # The whole history since the bot started is re-read this often, to catch a late-listed trade.
+FINAL_TRADE_STATES = ('CONFIRMED', 'FAILED')
 
 class Halt(RuntimeError):
     """Stop copying until an execution or configuration problem is resolved."""
@@ -44,6 +49,72 @@ class SkipBuy(Halt):
 
 class Retry(Exception):
     """A temporary problem (chain node, API glitch): skip this cycle and try again."""
+
+
+class Balances:
+    """Share balances read from the chain on first use and kept for the rest of one cycle.
+
+    Most cycles copy nothing, so balances are only read for a decision that needs them.
+    """
+    def __init__(self, read):
+        self._read, self._cache = read, {}
+    def get(self, asset, default=ZERO):
+        asset = str(asset)
+        if asset not in self._cache:
+            self._cache[asset] = self._read(asset)
+        return self._cache[asset]
+
+
+class Account:
+    """Reem's cash (net of her open BUY orders) and share balances for one cycle, read on first use."""
+    def __init__(self, cash_reader, reserved, position_reader):
+        self._cash_reader, self._reserved, self._cash = cash_reader, reserved, None
+        self.positions = Balances(position_reader)
+    @property
+    def cash(self):
+        if self._cash is None:
+            self._cash = valid_cash(self._cash_reader()) - self._reserved
+        return self._cash
+
+
+def valid_cash(value):
+    cash = D(value)
+    if not cash.is_finite() or cash < 0:
+        raise Retry('Invalid collateral balance')
+    return cash
+
+
+def redact(text):
+    """Remove credentials from text bound for logs: secret settings, and URL paths that can hold API keys."""
+    text = re.sub(r'(https?://)(?:[^@/\s\'"]*@)?([^/\s\'"]+)[^\s\'"]*', r'\1\2/…', str(text))
+    for name, value in os.environ.items():
+        if value and len(value) >= 6 and (name == 'POLYGON_RPC_URL'
+                                         or any(word in name for word in ('TOKEN', 'KEY', 'SECRET', 'PASSPHRASE'))):
+            text = text.replace(value, '[REDACTED]')
+    return text
+
+
+def describe_failure(exc):
+    """'Type (host, HTTP status): message' for a failed read, without URLs or credentials."""
+    host = status = None
+    for error in (exc, exc.__cause__, exc.__context__):
+        if error is None:
+            continue
+        try:
+            host = host or error.request.url.host
+        except Exception:
+            pass
+        response = getattr(error, 'response', None)
+        status = status or getattr(response, 'status_code', None) or getattr(error, 'status', None)
+    where = ', '.join(str(part) for part in (host, status and f'HTTP {status}') if part)
+    # An HTTP status error's text only repeats the status and the full URL.
+    message = '' if status and hasattr(exc, 'response') else redact(str(exc))[:200]
+    cause = exc.__cause__
+    if cause is not None and not message:
+        message = type(cause).__name__
+    elif cause is not None:
+        message += f' [{type(cause).__name__}]'
+    return type(exc).__name__ + (f' ({where})' if where else '') + (f': {message}' if message else '')
 
 
 def positive(value):
@@ -114,6 +185,70 @@ def source_fills(trades, wallet):
             fills.append(Fill(f'{trade.id}:{order}:{asset}', str(asset), side, shares, price,
                               order, trade.matched_at.timestamp(), getattr(trade, 'transaction_hash', None)))
     return sorted(fills, key=lambda f: (f.timestamp, f.id))
+
+
+def source_unfinished(raw_trades, wallet, store):
+    """(time, reason) of source trades still settling and source fills not handled yet."""
+    items = [(t.matched_at.timestamp(), 'source trade not settled') for t in raw_trades if t.status not in FINAL_TRADE_STATES]
+    items += [(f.timestamp, 'source fill not handled yet') for f in source_fills(raw_trades, wallet) if not store.seen(f.id)]
+    return items
+
+
+def follower_unfinished(raw_trades, store):
+    """(time, reason) of Reem's trades still settling and of orders the bot sent that are not finished.
+
+    An order's fills can't precede its creation, so reading from then covers every fill it needs.
+    """
+    items = [(t.matched_at.timestamp(), 'Reem trade not settled') for t in raw_trades if t.status not in FINAL_TRADE_STATES]
+    for row in store.db.execute("SELECT state, follower_id, reconciled, created FROM operations "
+                                "WHERE state='pending' OR (follower_id IS NOT NULL AND reconciled IS NULL)"):
+        created = float(row['created']) - 5 if row['created'] else 0.0  # Unknown age (older state file): read everything.
+        items.append((created, 'send with unknown outcome' if row['state'] == 'pending' else 'Reem order not finished'))
+    return items
+
+
+class HistoryWindow:
+    """Where each poll starts reading trade history, so it stays small as the history grows.
+
+    A read covers the last HISTORY_LOOKBACK_SECONDS and reaches further back only to the oldest item that is still
+    unfinished: a trade not settled, a source fill not handled yet, or an order the bot sent that isn't finished.
+    Everything finished is already in the state file. The full history is read at startup, every FULL_SCAN_SECONDS,
+    and whenever the window can't be worked out.
+    """
+    def __init__(self, store, source_wallet):
+        self.store, self.source_wallet = store, source_wallet
+        self.source_trades = self.follower_trades = None
+        self.next_full = 0.0
+        self.logged = {}
+    def starts(self):
+        """(source_start, follower_start, full) for the next read."""
+        started = self.store.started
+        if self.source_trades is None or self.follower_trades is None or time.monotonic() >= self.next_full:
+            return started, started, True
+        try:
+            now = time.time()
+            return (self._start('source', now, source_unfinished(self.source_trades, self.source_wallet, self.store)),
+                    self._start('Reem', now, follower_unfinished(self.follower_trades, self.store)), False)
+        except Exception as exc:
+            logger.warning('Trade history window unavailable (%s); reading the full history', type(exc).__name__)
+            return started, started, True
+    def _start(self, who, now, items):
+        start = now - HISTORY_LOOKBACK_SECONDS
+        oldest = min(items, default=None)
+        if oldest is not None and oldest[0] < start:
+            start = oldest[0]
+            if self.logged.get(who) != oldest:
+                logger.info('Reading %s trade history from %s: %s', who,
+                            datetime.fromtimestamp(max(start, self.store.started), timezone.utc).strftime('%Y-%m-%d %H:%M UTC'),
+                            oldest[1])
+        self.logged[who] = oldest if oldest is not None and oldest[0] < now - HISTORY_LOOKBACK_SECONDS else None
+        return max(self.store.started, start)
+    def read(self, source_trades, follower_trades, full):
+        """Record a successful read; the next window is worked out from it."""
+        self.source_trades, self.follower_trades = list(source_trades), list(follower_trades)
+        if full:
+            self.next_full = time.monotonic() + FULL_SCAN_SECONDS
+            logger.info('Full trade history read: %d source trades, %d of Reem\'s', len(self.source_trades), len(self.follower_trades))
 
 
 class Store:
@@ -283,6 +418,10 @@ class CopyBot:
         self.sale_position_reader = sale_position_reader
     def info(self, asset):
         return self.broker.market(asset)
+    def managed(self, follower, asset):
+        """Shares of `asset` this bot bought that Reem still holds. Her balance is read only when the bot bought some."""
+        inventory = self.store.inventory(asset)
+        return min(inventory, follower.positions.get(asset, ZERO)) if inventory > 0 else ZERO
     def describe(self, fill):
         """Telegram text for one of Reem's own confirmed fills."""
         info = self.info(fill.asset)
@@ -448,6 +587,9 @@ class CopyBot:
     def sell(self, trade, follower, active, own):
         """Copy one source SELL fill. Returns True when the cycle must stop and refresh."""
         info = self.info(trade.asset)
+        # Read balances before changing anything: a failed read must leave this sale untouched for the next cycle.
+        managed = self.managed(follower, trade.asset)
+        credit = self.store.credit(trade.asset)
         # A source exit cancels any buy of this market that is still waiting for Reem.
         waiting = self.store.db.execute('SELECT * FROM approvals WHERE asset=? AND settled=0', (trade.asset,)).fetchall()
         if waiting:
@@ -456,8 +598,6 @@ class CopyBot:
                     for event in json.loads(approval['events']):
                         self.store.mark(event, trade.asset)
                     self.store.db.execute("UPDATE approvals SET state='cancelled', settled=1 WHERE id=?", (approval['id'],))
-        managed = min(max(ZERO, self.store.inventory(trade.asset)), follower.positions.get(trade.asset, ZERO))
-        credit = self.store.credit(trade.asset)
         if managed + credit == 0:
             with self.store.db:
                 self.store.mark(trade.id)
@@ -579,11 +719,13 @@ class CopyBot:
                 text = (messages.settlement_failed if kind == 'failed' else messages.market_order_unfilled)(info, intent.get('side', 'order'))
                 self.store.notice(f'{kind}:{order_id}', text)
         return pending
-    def cycle(self, source_trades, source_orders, source, *, source_pending=False):
+    def cycle(self, source_trades, source_orders, source, *, source_pending=False, refreshed=False):
+        """One copy pass. `refreshed` means the caller has just read and stored Reem's fills and orders."""
         if self.store.paused:
             return
         own = self.store.owned()
-        self.store.ingest(self.broker.fills(self.store.started), self.describe)
+        if not refreshed:
+            self.store.ingest(self.broker.fills(self.store.started), self.describe)
         operations = self.store.operations()
         pending = [r for r in operations if r['state'] == 'pending']
         if pending:
@@ -637,11 +779,16 @@ class CopyBot:
                     or (order.id, fingerprint(order)) in mirrored):
                 continue
             asset = str(order.asset_id)
-            managed = min(max(ZERO, self.store.inventory(asset)), follower.positions.get(asset, ZERO))
-            source_shares = source.positions.get(asset, ZERO)
             remaining = order.original_size - order.size_matched
+            if remaining <= 0:
+                continue
+            # Cheapest checks first: chain balances are read only for an order that could be mirrored.
+            managed = self.managed(follower, asset)
             available = max(ZERO, managed - reserved.get(asset, ZERO))
-            if not available or not source_shares or remaining <= 0:
+            if not available:
+                continue
+            source_shares = source.positions.get(asset, ZERO)
+            if not source_shares:
                 continue
             if order.expires_at and order.expires_at.timestamp() < time.time() + 185:
                 with self.store.db:
@@ -710,7 +857,7 @@ class SourceReader:
             raise Halt('Source credentials returned orders for a different wallet')
         return orders
     def trades(self, start):
-        # shortcut: scan saved-start history; add reconciled checkpoints when history makes scans slow.
+        """Confirmed fills and raw trades matched from `start` on (see HistoryWindow)."""
         from polymarket.models.clob import ClobTrade
         trades = [ClobTrade.model_validate(row) for row in self.pages('/data/trades', {'after': str(int(start) - 1)})]
         return source_fills(trades, self.wallet), trades
@@ -744,13 +891,19 @@ class PolymarketBroker:
         fills, self._trades = self.reader.trades(start)
         self._orders = self.reader.orders()
         return fills
+    def buy_reserved(self):
+        """Cash held by Reem's open BUY orders."""
+        return sum(((o.original_size - o.size_matched) * o.price for o in self._orders if o.side == 'BUY'), ZERO)
     def snapshot(self):
-        snapshot = account_snapshot(self.public, self.wallet, self.cash_reader())
-        if self.position_reader is not None:
-            for asset in {f.asset for f in source_fills(self._trades, self.wallet)}:
-                snapshot.positions[asset] = self.position_reader(asset)
-        snapshot.cash -= sum(((o.original_size - o.size_matched) * o.price for o in self._orders if o.side == 'BUY'), ZERO)
-        return snapshot
+        """Reem's account for trading decisions; cash and each share balance are read from the chain on first use."""
+        return Account(self.cash_reader, self.buy_reserved(), self.position_reader)
+    def summary(self):
+        """Cash (net of open BUY orders) and total equity, for the Status message only."""
+        cash = valid_cash(self.cash_reader())
+        value = self.public.get_portfolio_value(user=self.wallet).value
+        if not value.is_finite() or value < 0:
+            raise Retry('Invalid positions value')
+        return SimpleNamespace(cash=cash - self.buy_reserved(), equity=cash + value)
     def unsettled(self, owned, closed=frozenset(), done=None, problems=None):
         """True while any of `owned` still has unsettled fills. Fully settled orders are added to `done` so they are
         not looked up again; failed settlements and unfilled market orders are reported in `problems` instead of
@@ -904,9 +1057,7 @@ class PolymarketBroker:
 
 
 def account_snapshot(public, wallet, cash):
-    cash = D(cash)
-    if not cash.is_finite() or cash < 0:
-        raise Retry('Invalid collateral balance')
+    cash = valid_cash(cash)
     positions = {str(p.asset_id): p.current_size for page in public.list_positions(user=wallet, full_history=True)
                  for p in page.items if p.current_size > 0}
     value = public.get_portfolio_value(user=wallet).value
@@ -924,7 +1075,7 @@ def collateral_balance(http, wallet, rpc_url):
     response.raise_for_status()
     payload = response.json()
     if 'error' in payload or not isinstance(payload.get('result'), str):
-        raise Retry('Could not read the on-chain account collateral balance')
+        raise Retry('Could not read the on-chain account collateral balance' + rpc_error(payload))
     return D(int(payload['result'], 16)) / 1_000_000
 
 
@@ -940,8 +1091,16 @@ def rpc_call(http, rpc_url, method, params):
     response.raise_for_status()
     payload = response.json()
     if 'error' in payload or 'result' not in payload:
-        raise Retry(f'Polygon {method} failed; no trade will be sized from missing chain data')
+        raise Retry(f'Polygon {method} failed; no trade will be sized from missing chain data' + rpc_error(payload))
     return payload['result']
+
+
+def rpc_error(payload):
+    """The node's own error text (often a rate limit), for the log."""
+    error = payload.get('error') if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        return f" ({error.get('code')}: {str(error.get('message'))[:120]})"
+    return f' ({str(error)[:120]})' if error else ''
 
 
 def asset_number(asset):
@@ -1110,6 +1269,10 @@ def main():
         if not 0.25 <= interval <= 60:
             raise Halt('POLL_SECONDS must be between 0.25 and 60')
         chain_verified = False
+        source_balance = lambda asset: token_balance(http, source_wallet, asset, rpc)
+        history = HistoryWindow(store, source_wallet)
+        account, next_summary, last_activity = None, 0.0, None
+        failing_since, failures = None, 0
         try:
             while not stopped:
                 if ui.poll() and ui.flush() and ui.error is None:
@@ -1118,14 +1281,14 @@ def main():
                             if int(rpc_call(http, rpc, 'eth_chainId', []), 16) != 137:
                                 raise Halt('POLYGON_RPC_URL must point to Polygon mainnet, chain 137')
                             chain_verified = True
-                        trades, raw_trades = source_reader.trades(store.started)
+                        source_start, follower_start, full = history.starts()
+                        trades, raw_trades = source_reader.trades(source_start)
                         orders = source_reader.orders()
-                        source = account_snapshot(public, source_wallet, source_cash())
-                        for asset in {str(o.asset_id) for o in orders if o.side == 'SELL'}:
-                            source.positions[asset] = token_balance(http, source_wallet, asset, rpc)
-                        broker.fills(store.started)
+                        # The source's share balances are read from the chain only for a sell order about to be mirrored.
+                        source = SimpleNamespace(positions=Balances(source_balance))
+                        broker.fills(follower_start)
+                        history.read(raw_trades, broker._trades, full)
                         store.ingest(source_fills(broker._trades, follower_wallet), bot.describe)
-                        account = broker.snapshot()
                         pending_source = any(t.status not in ('CONFIRMED', 'FAILED') for t in raw_trades)
                         ready_for_copy = not store.paused
                         if not pending_source and ready_for_copy:
@@ -1133,7 +1296,21 @@ def main():
                         # Drain Pause commands after slow reads, before any trading action.
                         if ui.poll() and ui.flush():
                             if ready_for_copy and not store.paused and not stopped:
-                                bot.cycle(trades, orders, source, source_pending=pending_source)
+                                bot.cycle(trades, orders, source, source_pending=pending_source, refreshed=True)
+                            # Status figures need two extra reads, so they are refreshed once a minute or after activity.
+                            # Reem's newest trade, her recorded fills and her open orders: unchanged by the moving read window.
+                            activity = (max(((t.matched_at, t.id) for t in broker._trades), default=None),
+                                        store.db.execute('SELECT COUNT(*) FROM fills').fetchone()[0],
+                                        sorted((o.id, o.size_matched) for o in broker._orders))
+                            if time.monotonic() >= next_summary or activity != last_activity:
+                                try:
+                                    account = broker.summary()
+                                    next_summary, last_activity = time.monotonic() + STATUS_REFRESH_SECONDS, activity
+                                except Exception as exc:  # Status only: never blocks copying.
+                                    logger.warning('Status balances not refreshed (%s)', describe_failure(exc))
+                            if failing_since is not None:
+                                logger.info('Connection back after %.0fs (%d failed checks)', time.monotonic() - failing_since, failures)
+                                failing_since, failures = None, 0
                             ui.checked(len(broker._orders), account)
                     except (httpx.HTTPError, TransportError, RateLimitError) as exc:
                         if (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403)
@@ -1141,16 +1318,17 @@ def main():
                             ui.halt('Account authentication failed; check local API credentials')
                         else:
                             ui.connection_failed(type(exc).__name__)
-                        logger.warning('Read failed (%s); retaining state', type(exc).__name__)
+                            failing_since = time.monotonic() if failing_since is None else failing_since
+                            failures += 1
+                        logger.warning('Read failed (%s); retaining state', describe_failure(exc))
                     except Exception as exc:
                         if transient(exc):
                             ui.connection_failed(type(exc).__name__)
-                            logger.warning('Temporary problem (%s: %s); retrying', type(exc).__name__, str(exc)[:200])
+                            failing_since = time.monotonic() if failing_since is None else failing_since
+                            failures += 1
+                            logger.warning('Temporary problem (%s); retrying', describe_failure(exc))
                         else:
-                            detail = str(exc) if isinstance(exc, (Halt, ValueError)) else type(exc).__name__
-                            for name, value in os.environ.items():
-                                if value and any(word in name for word in ('TOKEN', 'KEY', 'SECRET', 'PASSPHRASE')):
-                                    detail = detail.replace(value, '[REDACTED]')
+                            detail = redact(str(exc)) if isinstance(exc, (Halt, ValueError)) else type(exc).__name__
                             ui.halt(detail)
                             logger.error('Copying stopped (%s: %s); review saved operations', type(exc).__name__, detail)
                 ui.flush()

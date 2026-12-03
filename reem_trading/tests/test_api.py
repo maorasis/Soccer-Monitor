@@ -287,5 +287,74 @@ class APIContractTests(unittest.TestCase):
 def taker(status, size):
     return NS(trader_side='TAKER', taker_order_id='our-order', maker_orders=[], status=status, size=D(size))
 
+class ReadEfficiencyTests(unittest.TestCase):
+    def broker(self, cash=D('100')):
+        self.cash_calls, self.position_calls = [], []
+        public = NS(get_portfolio_value=lambda user: NS(value=D('50')))
+        broker = PolymarketBroker(None, None, public, WALLET, lambda: self.cash_calls.append(1) or cash,
+                                  position_reader=lambda asset: self.position_calls.append(asset) or D('7'))
+        broker._orders = [NS(side='BUY', original_size=D('10'), size_matched=D('4'), price=D('.5')),
+                          NS(side='SELL', original_size=D('10'), size_matched=D('0'), price=D('.9'))]
+        return broker
+    def test_trading_snapshot_reads_the_chain_only_on_use_and_once(self):
+        account = self.broker().snapshot()
+        self.assertEqual((self.cash_calls, self.position_calls), ([], []))
+        self.assertEqual((account.cash, account.cash), (D('97'), D('97')))  # $3 held by the open BUY
+        self.assertEqual((account.positions.get('5'), account.positions.get('5')), (D('7'), D('7')))
+        self.assertEqual((len(self.cash_calls), self.position_calls), (1, ['5']))
+    def test_invalid_cash_is_a_temporary_problem(self):
+        from copy_bot import Retry
+        for bad in (D('-1'), D('NaN')):
+            with self.assertRaises(Retry):
+                self.broker(bad).snapshot().cash
+            with self.assertRaises(Retry):
+                self.broker(bad).summary()
+    def test_status_summary_reads_cash_and_total_value_only(self):
+        summary = self.broker().summary()
+        self.assertEqual((summary.cash, summary.equity), (D('97'), D('150')))
+        self.assertEqual(self.position_calls, [])
+
+
+class FailureLogTests(unittest.TestCase):
+    def test_status_error_names_host_and_status_without_url_secrets(self):
+        from copy_bot import describe_failure
+        request = httpx.Request('POST', 'https://polygon-mainnet.example.com/v2/secret-api-key-123')
+        error = httpx.HTTPStatusError("Client error '429 Too Many Requests' for url "
+                                      "'https://polygon-mainnet.example.com/v2/secret-api-key-123'",
+                                      request=request, response=httpx.Response(429, request=request))
+        text = describe_failure(error)
+        self.assertEqual(text, 'HTTPStatusError (polygon-mainnet.example.com, HTTP 429)')
+    def test_network_error_names_host_and_reason(self):
+        from copy_bot import describe_failure
+        error = httpx.ReadTimeout('timed out', request=httpx.Request('GET', 'https://clob.polymarket.com/data/trades'))
+        self.assertEqual(describe_failure(error), 'ReadTimeout (clob.polymarket.com): timed out')
+    def test_node_error_text_is_kept_for_the_log(self):
+        from copy_bot import describe_failure, rpc_call, Retry
+        def respond(request):
+            return httpx.Response(200, json={'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32005, 'message': 'rate limit exceeded'}})
+        with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+            with self.assertRaises(Retry) as caught:
+                rpc_call(http, 'https://rpc.example/key', 'eth_call', [])
+        self.assertEqual(describe_failure(caught.exception),
+                         'Retry: Polygon eth_call failed; no trade will be sized from missing chain data '
+                         '(-32005: rate limit exceeded)')
+    def test_wrapped_error_names_the_host_of_its_cause(self):
+        from copy_bot import describe_failure
+        from polymarket.errors import TransportError
+        try:
+            try:
+                raise httpx.ConnectError('connection refused', request=httpx.Request('GET', 'https://data-api.polymarket.com/value'))
+            except httpx.ConnectError as exc:
+                raise TransportError('request failed') from exc
+        except TransportError as exc:
+            self.assertEqual(describe_failure(exc), 'TransportError (data-api.polymarket.com): request failed [ConnectError]')
+    def test_redact_hides_url_paths_credentials_and_secret_settings(self):
+        import os
+        from copy_bot import redact
+        with patch.dict(os.environ, {'POLYGON_RPC_URL': 'https://user:pw@rpc.example/abc', 'SOURCE_API_SECRET': 'very-secret'}):
+            text = redact('failed https://user:pw@rpc.example/abc/def?k=1 and very-secret')
+        self.assertEqual(text, 'failed https://rpc.example/… and [REDACTED]')
+
+
 if __name__=='__main__':
     unittest.main()

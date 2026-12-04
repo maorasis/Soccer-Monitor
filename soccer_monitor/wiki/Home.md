@@ -84,10 +84,11 @@ To change: **Change schedule** → send `start end timezone`, e.g. `14:00 23:00 
 After a day with at least one alert, you get a summary at **09:00** (monitoring timezone). No alerts, no report.
 
 - **Layout:** day totals, then the alerts **grouped by league, then by match**: the match name, and under it one line per alert with time, line, alerted ask and result: **won ✅ / lost ❌ / pending ⏳**. The " - More Markets" suffix is dropped from match names.
-- **Total:** as if you'd bought one share at each alerted ask. A win earns 100¢ − ask. A loss costs the ask.
-  *Example:* 80¢ win + 85¢ loss → +20¢ and −85¢ = **−65¢ on 165¢**.
+- **Per-line result:** a won Under earns 100¢ − ask. A lost Under that reached 🎯 earns the sell price − ask. A lost Under that never reached 🎯 costs the ask. There is no daily P&L total.
 - **Sell window (92–95¢):** after each alert the monitor records the highest bid seen while the match was live. If it reached 92¢, the alert shows **🎯 N¢**, the best price you could have sold at inside 92–95¢ (a bid above 95¢ shows as 95¢). Otherwise it shows **✗**. The summary counts how many alerts reached the window.
-- **Wins:** the day's ✅ count includes only alerts whose Under won **and** whose bid reached 92–95¢ (✅ and 🎯 on the same line). Every other resolved alert counts as ❌. The total above is unchanged: it still holds each share to the end. Bids are checked every poll (15 s), so a short spike between polls can be missed.
+- **Wins:** an alert is ✅ when its Under won **or** its bid reached 92–95¢ (even if the match then went Over). A won Under never shows ✗: its price must have passed 92¢ on the way to 100¢, even if no poll caught it. Only a lost Under that never reached 🎯 counts as ❌, and it shows no ✗ beside it (❌ already says it). So ✗ appears only on pending alerts. Bids are checked every poll (15 s), so a short spike between polls can be missed.
+- **Time to 🎯:** next to 🎯, how many minutes after the alert a poll first saw the bid reach 92¢, e.g. **🎯 94¢ (+18 min)**. Alerts from before this was recorded show 🎯 without it.
+- **Bottom of the report:** below a ━━━ line that separates it from the match list. **📊 Last 7 days**: win rate overall and by line (U5.5, U6.5…). **💲 Wins by alert price**: win rate by alerted ask, <82¢ / 82–84¢ / 85–87¢ / 88¢+. Both cover the report's day and the 6 before it, and leave pending alerts out. They always fit: when a long day is cut short, the match list is shortened, not these.
 - **On/off:** **Daily Report** in `/menu` (the button shows the current state). Alerts are still recorded while it's off. Reports missed while it's off aren't sent later. Exception: turning it back on the same day still sends the previous day's report.
 
 ## 🔔 Status, testing and troubleshooting
@@ -155,7 +156,7 @@ The earlier websocket monitor (`soccer_monitor.py`, with API-Football) and its t
 2. **Outcomes:** each unresolved alert is looked up at the CLOB market endpoint by condition ID (Gamma's `conditionId`). This alert's token marked `winner` = win. Another token marked `winner` = loss. No winner yet = pending.
 3. **Retries:** failed lookups retry every minute until 10:00. After that, the report is sent with those alerts pending.
 4. **Math:** one share at the alerted ask. A win earns `1 - ask`, a loss costs the ask. Pending alerts are excluded from the total.
-   **Peak bid:** every poll, `record_peak_bids` raises `alert_log.peak_bid` to the current best bid for unresolved alerts on that token from the last 6 hours. The report shows `min(peak_bid, 95¢)` when it is at least 92¢ (`SELL_TARGET_MIN` / `SELL_TARGET_MAX`), otherwise ✗.
+   **Peak bid:** every poll, `record_peak_bids` raises `alert_log.peak_bid` to the current best bid for unresolved alerts on that token from the last 6 hours. The report shows `min(peak_bid, 95¢)` when it is at least 92¢ (`SELL_TARGET_MIN` / `SELL_TARGET_MAX`), otherwise ✗. The first poll whose bid is at least 92¢ also sets `alert_log.target_at`, used for the "(+N min)" next to 🎯.
    **Layout:** `format_report` groups alerts by league, then by match (`clean_title` drops " - More Markets"), and stops listing matches near 4000 characters with an "…and N more" line.
 5. **Delivery:** an explicit Telegram failure retries on the next check. A sent or uncertain report is recorded in `daily_reports` and not repeated.
 

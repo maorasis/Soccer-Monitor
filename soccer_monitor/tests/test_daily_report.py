@@ -86,9 +86,9 @@ class DailyReportTests(unittest.TestCase):
         text = sender.await_args.args[0]
         self.assertIn("Daily report · 2026-11-20", text)
         self.assertIn("Alerts: 3 on 2 matches", text)
-        self.assertIn("✅ Wins: 0 · ❌ 2 · ⏳ 1 pending", text)  # the won Under never reached 92–95¢
-        self.assertIn("Win = ✅ Under and 🎯 92–95¢", text)
-        self.assertIn("P&L -65¢ on 165¢ staked (-39.4%)", text)
+        self.assertIn("✅ Wins: 1 · ❌ 1 · ⏳ 1 pending", text)
+        self.assertIn("Win = ✅ Under or 🎯 92–95¢", text)
+        self.assertNotIn("P&L", text)
         self.assertIn("━━ 🏆 <b>Premier League</b> ━━\n<b>Arsenal vs. Chelsea</b>\n"
                       "19:00 U5.5 @ 80¢ → ✅ +20¢\n"
                       "19:05 U6.5 @ 85¢ → ❌ -85¢", text)
@@ -143,24 +143,34 @@ class DailyReportTests(unittest.TestCase):
         asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
         text = sender.await_args.args[0]
         self.assertIn("🎯 Exit at 92–95¢ possible: 3/4 alerts", text)
-        # Only the won Under that reached the window is a win; the lost one with 🎯 is not.
-        self.assertIn("✅ Wins: 1 · ❌ 1 · ⏳ 3 pending", text)
+        # Reaching the window is a win even when the match went Over, and so is the
+        # still-pending alert that reached it.
+        self.assertIn("✅ Wins: 3 · ❌ 0 · ⏳ 2 pending", text)
         self.assertIn("U5.5 @ 80¢ → ✅ +20¢ · 🎯 95¢", text)  # capped at the window top
-        self.assertIn("U6.5 @ 85¢ → ❌ -85¢ · 🎯 93¢", text)
-        self.assertTrue(text.endswith("U7.5 @ 84¢ → ⏳ · ✗"))  # never reached the window
+        self.assertIn("U6.5 @ 85¢ → ✅ +8¢ · 🎯 93¢", text)  # went Over, sold at 93¢
+        self.assertIn("U7.5 @ 84¢ → ⏳ · ✗\n", text)  # never reached the window
         self.assertIn("U2.5 @ 84¢ → ⏳ · 🎯 92¢", text)
         self.assertIn("U3.5 @ 84¢ → ⏳\n", text)  # never had a bid
 
-    def test_win_needs_both_a_won_under_and_the_sell_window(self):
+    def test_win_is_a_won_under_or_the_sell_window(self):
         from daily_report import format_report
         from zoneinfo import ZoneInfo
         def alert(outcome, peak):
             return {"sent_at": NOW.timestamp(), "title": "A vs. B", "league": "L", "line": 2.5, "ask": 0.8,
                     "outcome": outcome, "peak_bid": peak}
         alerts = [alert("won", 0.92), alert("won", 0.99), alert("won", 0.919), alert("won", None),
-                  alert("lost", 0.95), alert(None, 0.95)]
+                  alert("lost", 0.95), alert(None, 0.95), alert("lost", 0.919), alert("lost", None),
+                  alert(None, 0.5)]
         text = format_report(NOW.date(), alerts, ZoneInfo("Asia/Jerusalem"))
-        self.assertIn("✅ Wins: 2 · ❌ 3 · ⏳ 1 pending", text)
+        self.assertIn("✅ Wins: 6 · ❌ 2 · ⏳ 1 pending", text)
+        # A won Under never shows ✗, even when no poll saw its bid reach the window.
+        self.assertIn("U2.5 @ 80¢ → ✅ +20¢\n", text)
+        self.assertNotIn("✅ +20¢ · ✗", text)
+        self.assertIn("U2.5 @ 80¢ → ✅ +15¢ · 🎯 95¢", text)  # went Over, sold at 95¢
+        # ❌ already says the bid never reached the window, so no ✗ beside it.
+        self.assertIn("U2.5 @ 80¢ → ❌ -80¢\n", text)
+        self.assertNotIn("❌ -80¢ · ✗", text)
+        self.assertIn("U2.5 @ 80¢ → ⏳ · ✗", text)  # ✗ stays on pending alerts
 
     def test_peak_bid_only_rises_and_ignores_old_or_resolved_alerts(self):
         record_alert(self.db, "a", market(5.5, "c"), 0.8, NOW)
@@ -191,8 +201,36 @@ class DailyReportTests(unittest.TestCase):
         sender = AsyncMock(return_value=True)
         asyncio.run(send_due_report(self.record_day(), self.config, self.db, sender, AT_REPORT))
         text = sender.await_args.args[0]
-        self.assertRegex(text, r"…and \d+ more alerts on \d+ matches$")
+        self.assertRegex(text, r"…and \d+ more alerts on \d+ matches\n\n━+\n📊")
+        self.assertIn("💲 <b>Wins by alert price</b>", text)  # the stats always fit
         self.assertLess(len(text), 4096)
+
+    def test_report_shows_how_long_the_bid_took_to_reach_the_window(self):
+        api = self.record_day()
+        for minutes, bid in ((5, 0.90), (18, 0.93), (30, 0.96)):
+            record_peak_bids(self.db, {"won": bid}, NOW + timedelta(minutes=minutes))
+        self.assertEqual(self.db.execute("SELECT target_at FROM alert_log WHERE token_id = 'won'").fetchone()[0],
+                         (NOW + timedelta(minutes=18)).timestamp())
+        sender = AsyncMock(return_value=True)
+        asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
+        self.assertIn("U5.5 @ 80¢ → ✅ +20¢ · 🎯 95¢ (+18 min)", sender.await_args.args[0])
+
+    def test_stats_at_the_bottom_cover_the_last_seven_days(self):
+        api = self.record_day()  # report day: won @80¢, lost @85¢, pending @84¢
+        serie_a = UnderMarket("Serie A", 6.5, "Inter vs. Genoa", "slug", "0-0", "c-inter")
+        record_alert(self.db, "inter", serie_a, 0.86, NOW - timedelta(days=6))  # unresolved until now
+        record_alert(self.db, "old", market(5.5, "c-old"), 0.80, NOW - timedelta(days=7))  # too old
+        api.winners.update({"c-inter": {"inter": True}, "c-old": {"old": True}})
+        sender = AsyncMock(return_value=True)
+        asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
+        text = sender.await_args.args[0]
+        self.assertTrue(text.endswith(
+            "\n\n━━━━━━━━━━━━━━━━\n📊 <b>Last 7 days</b>\n"
+            "Wins: 67% (2/3)\n"
+            "Lines: U5.5 100% (1/1) · U6.5 50% (1/2)\n\n"
+            "💲 <b>Wins by alert price</b> (7 days)\n"
+            "&lt;82¢ 100% (1/1) · 85–87¢ 50% (1/2)"), text)  # escaped for Telegram HTML
+        self.assertNotIn("c-old", api.requested)
 
 
 class AlertLogTests(unittest.TestCase):

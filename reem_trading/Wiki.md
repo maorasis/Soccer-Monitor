@@ -52,7 +52,7 @@ Only the configured Telegram user can control the bot, from their private chat. 
 | 🟢 **Copying is ON** | Copying is on | Check the last-check time |
 | ⏸ **Paused** | New trading actions blocked | Manage existing orders on Polymarket if needed |
 | 🛑 **Stopped** | A trading or config error needs review | Host inspects logs and saved operations. Resume can't clear it. |
-| 📡 **Connection problem** | Telegram unreachable, or account checks failing for over a minute | Trading is suspended until checks succeed |
+| 📡 **Connection problem** | Telegram unreachable, or account checks failing, for over a minute | Trading is suspended until checks succeed |
 
 **Copying is ON ≠ trading right now.** The bot may be waiting for source activity or settlement.
 
@@ -90,9 +90,10 @@ Notices are saved locally first and retried until Telegram is reachable. Every t
 | --- | --- |
 | 🔔 **New bet — your approval needed** | A non-sports buy. Press ✅ to buy or ❌ to skip; after 30 minutes it is skipped. The message updates with the result. |
 | 🟢 **Bought** | A buy filled: amount, shares, price, the source's bet and the rule used. One order can produce several. |
-| 🔴 **Sold** | A sale filled, with the result versus the average buy price. |
+| 🔴 **Sold** | A sale filled, with the result versus the average buy price. When Reem's own sell order sold before the source's sale appeared, this is the only message: nothing more is sold or sent. |
 | 📌 **Sell order placed** / 🗑 **cancelled** | A waiting sell order mirrored from the source, or removed because the source changed it. |
-| ✅ **Already sold** | Reem's sell order filled before the source's sale appeared, so nothing more is sold. |
+| 🤖 **Copy bot is online** / 🔄 **was upgraded** | The bot started. After a code update it says it was upgraded instead; either way one message per restart. |
+| 😴 **Copy bot went offline** | The bot stopped unexpectedly. A planned stop (e.g. for an upgrade) sends nothing; the next start message covers it. |
 | ⏭ **Bet skipped** / ℹ️ | E.g. the price moved more than 10%, not enough cash, or a source sale with nothing to sell. |
 | ⚠️ **Polymarket refused** | The exchange refused a copy (closed market, no liquidity, low balance, below minimum). A buy is skipped; a sell is retried for up to about 3 minutes, then you're asked to sell it yourself. Copying continues. |
 | 🔌 **Connection hiccup** | The connection dropped while sending an order. The bot checked Polymarket and says whether it went through or will be retried. |
@@ -102,7 +103,7 @@ Notices are saved locally first and retried until Telegram is reachable. Every t
 - **Lost:** checks have failed for over a minute; trading waits for a full successful check. Shorter blips are retried silently.
 - **Still unavailable:** reminder roughly every 5 minutes.
 - **Restored:** a full check-and-copy cycle succeeded (sent only after a Lost notice).
-- **Telegram unavailable:** trading is suspended, since Reem can't control the bot. Notices are delivered once Telegram is back.
+- **Telegram unavailable:** trading is suspended from the first failed check, since Reem can't control the bot. Reem is only told about it (📡 then ✅ Telegram is back) when Telegram stayed unreachable for over a minute; a shorter blip is retried silently. Notices are delivered once Telegram is back.
 
 Control and error notices take priority over routine ones. Notifications retry independently of orders. A duplicate Telegram message after a timeout is **not** a duplicate trade.
 

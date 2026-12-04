@@ -292,8 +292,10 @@ class Store:
         self.started = identity['started']
     @property
     def paused(self):
-        row = self.db.execute("SELECT value FROM controls WHERE name='paused'").fetchone()
-        return row is not None and row[0] == '1'
+        return self.control('paused') == '1'
+    def control(self, name):
+        row = self.db.execute('SELECT value FROM controls WHERE name=?', (name,)).fetchone()
+        return None if row is None else row[0]
     def notice(self, key, text, markup=None):
         self.db.execute('INSERT OR IGNORE INTO notices (id,text,markup,created) VALUES (?,?,?,?)',
                         (key, text, json.dumps(markup) if markup else None, datetime.now(timezone.utc).isoformat()))
@@ -343,25 +345,6 @@ class Store:
         used = sum((D(r['credit']) for r in self.db.execute('SELECT credit FROM seen WHERE asset=?', (asset,))), ZERO)
         return max(ZERO, sold - used)
 
-    def credited_price(self, asset, shares):
-        used = sum((D(r['credit']) for r in self.db.execute('SELECT credit FROM seen WHERE asset=?', (asset,))), ZERO)
-        limits = {r['follower_id'] for r in self.operations() if json.loads(r['intent'])['kind'] == 'limit'}
-        remaining, cost = shares, ZERO
-        for row in self.db.execute("SELECT * FROM fills WHERE asset=? AND side='SELL' ORDER BY rowid", (asset,)):
-            if row['order_id'] not in limits:
-                continue
-            quantity = D(row['shares'])
-            skipped = min(used, quantity)
-            used -= skipped
-            quantity = min(quantity - skipped, remaining)
-            if quantity:
-                if row['price'] is None:
-                    return 'not recorded before this upgrade'
-                cost += quantity * D(row['price'])
-                remaining -= quantity
-            if remaining == 0:
-                return '$' + str((cost / shares).quantize(D('.000001')))
-        return 'unknown'
 
 
 def rejection(exc):
@@ -614,12 +597,11 @@ class CopyBot:
         # Exchange sizes have two decimals; a remainder below that cannot be sold.
         shares = (desired - credit_used).quantize(LOT, rounding=ROUND_DOWN)
         if shares == 0:
-            price = self.store.credited_price(trade.asset, credit_used) if credit_used > 0 else None
             with self.store.db:
                 self.store.mark(trade.id, trade.asset, credit_used)
-                if credit_used > 0:
-                    self.store.notice('covered:' + trade.id, messages.sell_covered(info, credit_used, price))
-                else:
+                # Fully covered by Reem's own sell order: its fills were already reported as 🔴 Sold,
+                # so there is nothing new to tell her.
+                if credit_used == 0:
                     self.store.notice('skip:' + trade.id, messages.sell_too_small(info))
             return False
         # Release copied sell reservations before a market catch-up sale.
@@ -1190,6 +1172,14 @@ def resolve_fill_order(http, fills, rpc_url):
     return [dataclasses.replace(f, chain_sequence=sequences[f.tx_hash]) if f.tx_hash in sequences else f for f in fills]
 
 
+def code_version(folder):
+    """A fingerprint of the bot's own code, to tell an upgrade from a plain restart."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(folder).glob('*.py')):
+        digest.update(path.name.encode() + b'\0' + path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--live', action='store_true', help='Enable real trading; default only checks read access and balances')
@@ -1245,7 +1235,17 @@ def main():
         store = Store(folder / 'copy_state.sqlite3', source_wallet, follower_wallet)
         stack.callback(store.close)
         ui = Operator(store, http, required('REEM_TELEGRAM_BOT_TOKEN'), required('REEM_TELEGRAM_USER_ID'))
-        ui.queue(f'start:{time.time_ns()}', messages.STARTED_PAUSED if store.paused else messages.STARTED)
+        # One message for the restart: "upgraded" when the code changed since the last run, else "online".
+        version, previous = code_version(folder), store.control('code_version')
+        if previous is not None and previous != version:
+            ui.queue(f'start:{time.time_ns()}', messages.UPGRADED_PAUSED if store.paused else messages.UPGRADED)
+        else:
+            ui.queue(f'start:{time.time_ns()}', messages.STARTED_PAUSED if store.paused else messages.STARTED)
+        with store.db:
+            store.db.execute("INSERT OR REPLACE INTO controls VALUES ('code_version',?)", (version,))
+        # Its own connection: a long-poll request held open must not hold up order traffic.
+        ui.start_listener(stack.enter_context(httpx.Client()))
+        stack.callback(ui.stop_listener)
         try:
             client = stack.enter_context(SecureClient.create(private_key=required('REEM_PRIVATE_KEY'), wallet=follower_wallet))
         except Exception as exc:
@@ -1344,7 +1344,10 @@ def main():
                             bot.cancel(operation)
                         except Exception:
                             logger.error('Could not cancel tracked order %s; check it in Reem’s account', operation['follower_id'])
-            ui.queue(f'stop:{time.time_ns()}', messages.STOPPED)
+            if not stopped:
+                # An unexpected exit. A planned stop (systemctl stop/restart, e.g. for an upgrade) is
+                # announced by the start message instead, so a restart is one message, not two.
+                ui.queue(f'stop:{time.time_ns()}', messages.STOPPED)
             ui.flush()
 
 if __name__ == '__main__':

@@ -508,7 +508,9 @@ class CopyTests(unittest.TestCase):
             self.bot.cycle([fill('b', size='63.959716', order='buy-order'), sale], [], self.source)
         self.assertEqual(len(self.broker.sent), sent)
         self.assertTrue(self.db.seen('s'))
-        self.assertIn('Already sold', self.db.db.execute("SELECT text FROM notices WHERE id='covered:s'").fetchone()[0])
+        # Reem's own sell order covered the sale: it was reported once, as Sold, and nothing else.
+        self.assertIn('Sold', self.db.db.execute("SELECT text FROM notices WHERE id='fill:fs'").fetchone()[0])
+        self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='covered:s'").fetchone())
     def test_market_sell_is_rounded_to_exchange_size(self):
         self.buy()
         self.broker.positions['123'] = D('50.004')

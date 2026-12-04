@@ -3,6 +3,8 @@ import html
 import json
 import re
 import logging
+import queue
+import threading
 import time
 
 import httpx
@@ -14,6 +16,10 @@ logger = logging.getLogger('ReemTrading.Operator')
 KEYBOARD = {'keyboard': [['📊 Status', '⏸ Pause'], ['▶️ Resume']], 'resize_keyboard': True}
 CONNECTION_ALERT_SECONDS = 60  # Failed checks are retried silently this long before Reem is alerted.
 REMINDER_SECONDS = 300  # While the outage lasts, the alert is repeated this often.
+# The listener's getUpdates waits this long for a button press before Telegram answers empty.
+# A press is still received at once; this only bounds how long a silently dropped request goes unnoticed.
+LONG_POLL_SECONDS = 10
+LISTEN_RETRY_SECONDS = 2  # Pause between listener requests after a failed one.
 BUTTONS = {'📊 status': '/status', '⏸ pause': '/pause', '▶️ resume': '/resume'}
 RESUME_CONFIRM = {'inline_keyboard': [[{'text': '▶️ Yes, resume', 'callback_data': 'resume:confirm'}]]}
 
@@ -34,6 +40,85 @@ class Operator:
         self.started = time.time()
         self.last_contact = None
         self.last_reminder = 0
+        self.telegram_down_since = None  # First failed Telegram poll of the current outage.
+        self.telegram_alerted = False  # True once TELEGRAM_LOST was queued, until a poll succeeds.
+        # Background listener (start_listener). Without it, poll() asks Telegram itself every time.
+        self.listener = None
+        self.inbox = queue.Queue()  # Batches of updates received by the listener, handled by poll().
+        self.handled = threading.Event()  # Set by poll() once a batch is handled and its offset saved.
+        self.stopping = threading.Event()
+        self.listen_ok = False  # Whether the listener's last request worked.
+        self.listen_offset = 0
+
+    def get_updates(self, http, offset, wait):
+        response = http.post(f'https://api.telegram.org/bot{self.token}/getUpdates', timeout=wait + 5,
+                             json={'offset': offset, 'timeout': wait, 'allowed_updates': ['message', 'callback_query']})
+        response.raise_for_status()
+        payload = response.json()
+        if not payload.get('ok'):
+            raise ValueError('Telegram request rejected')
+        return payload['result']
+
+    def start_listener(self, http):
+        """Wait for Reem's button presses in a background thread, with Telegram long polling.
+
+        Telegram holds each request open until a press arrives or LONG_POLL_SECONDS pass, so a
+        press is seen at once with a few requests a minute instead of two every trading cycle.
+        The thread only does network reads: updates are handled, and their offset saved, by
+        poll() on the main thread, and the next request (which confirms them to Telegram) waits
+        until then, so a crash cannot lose a Pause.
+        """
+        row = self.store.db.execute("SELECT value FROM controls WHERE name='telegram_offset'").fetchone()
+        self.listen_offset = int(row[0]) if row else 0
+        self.handled.set()
+        # The first request answers at once, here, so the first poll() already knows whether Telegram is reachable.
+        self._listen_once(http, 0)
+        self.listener = threading.Thread(target=self._listen, args=(http,), name='telegram-listener', daemon=True)
+        self.listener.start()
+
+    def stop_listener(self):
+        self.stopping.set()
+        self.handled.set()
+
+    def _listen_once(self, http, wait):
+        try:
+            updates = self.get_updates(http, self.listen_offset, wait)
+        except Exception as exc:
+            # Never log HTTP exception text: Telegram URLs contain the bot token.
+            logger.warning('Telegram listener request failed (%s)', type(exc).__name__)
+            self.listen_ok = False
+            return False
+        self.listen_ok = True
+        if updates:
+            self.handled.clear()
+            self.inbox.put(updates)
+        return True
+
+    def _listen(self, http):
+        while not self.stopping.is_set():
+            self.handled.wait()  # Until poll() has handled the last batch and saved its offset.
+            if self.stopping.is_set():
+                break
+            if not self._listen_once(http, LONG_POLL_SECONDS):
+                self.stopping.wait(LISTEN_RETRY_SECONDS)
+
+    def handle_updates(self, updates):
+        for update in updates:
+            message = update.get('message', {})
+            chat, sender = message.get('chat', {}), message.get('from', {})
+            query = update.get('callback_query')
+            answer = None
+            with self.store.db:
+                if (chat.get('type') == 'private' and chat.get('id') == self.user_id
+                        and sender.get('id') == self.user_id and not sender.get('is_bot', False)):
+                    self.command(message.get('text', ''), update['update_id'])
+                elif (query and query.get('from', {}).get('id') == self.user_id
+                      and query.get('message', {}).get('chat', {}).get('id') == self.user_id):
+                    answer = self.button(query, update['update_id'])
+                self.store.db.execute("INSERT OR REPLACE INTO controls VALUES ('telegram_offset',?)",
+                                      (str(update['update_id'] + 1),))
+            if answer:
+                self.answer(query, answer)
 
     def api(self, method, **data):
         # Never log HTTP exception text: Telegram URLs contain the bot token.
@@ -110,35 +195,48 @@ class Operator:
         return '✅ Approved — buying now' if not self.store.paused else '✅ Approved — buys when you resume'
 
     def poll(self):
+        """Handle Reem's new commands; return whether Telegram is reachable (trading waits while it is not).
+
+        With the listener running this only drains what it received, without a network request,
+        so it is cheap to call twice a cycle. Without it, Telegram is asked directly.
+        """
         try:
-            row = self.store.db.execute("SELECT value FROM controls WHERE name='telegram_offset'").fetchone()
-            updates = self.api('getUpdates', offset=int(row[0]) if row else 0,
-                               timeout=0, allowed_updates=['message', 'callback_query'])
-            for update in updates:
-                message = update.get('message', {})
-                chat, sender = message.get('chat', {}), message.get('from', {})
-                query = update.get('callback_query')
-                answer = None
-                with self.store.db:
-                    if (chat.get('type') == 'private' and chat.get('id') == self.user_id
-                            and sender.get('id') == self.user_id and not sender.get('is_bot', False)):
-                        self.command(message.get('text', ''), update['update_id'])
-                    elif (query and query.get('from', {}).get('id') == self.user_id
-                          and query.get('message', {}).get('chat', {}).get('id') == self.user_id):
-                        answer = self.button(query, update['update_id'])
-                    self.store.db.execute("INSERT OR REPLACE INTO controls VALUES ('telegram_offset',?)",
-                                          (str(update['update_id'] + 1),))
-                if answer:
-                    self.answer(query, answer)
-            if self.last_contact is not None and not self.online:
+            if self.listener is None:
+                row = self.store.db.execute("SELECT value FROM controls WHERE name='telegram_offset'").fetchone()
+                self.handle_updates(self.get_updates(self.http, int(row[0]) if row else 0, 0))
+            else:
+                try:
+                    updates = self.inbox.get_nowait()
+                except queue.Empty:
+                    updates = None
+                if updates is not None:
+                    try:
+                        self.handle_updates(updates)
+                    finally:
+                        # Requested next from what was saved, so anything not handled is fetched again.
+                        row = self.store.db.execute("SELECT value FROM controls WHERE name='telegram_offset'").fetchone()
+                        self.listen_offset = int(row[0]) if row else 0
+                        self.handled.set()
+                if not self.listen_ok:
+                    raise ConnectionError('Telegram listener requests are failing')
+            if self.telegram_alerted:  # Recovery is announced only after an outage was announced.
                 self.queue(f'telegram-recovered:{time.time_ns()}', messages.TELEGRAM_RESTORED)
+            self.telegram_alerted = False
+            self.telegram_down_since = None
             self.online = True
             self.last_contact = time.time()
             return True
         except Exception as exc:
             logger.warning('Telegram control unavailable (%s); no new trading actions', type(exc).__name__)
-            if self.online:
+            # Trading still waits from the first failed poll. Reem is only told once Telegram has
+            # stayed unreachable for CONNECTION_ALERT_SECONDS, like the account checks: a one-off
+            # timeout is retried silently instead of sending a lost/back pair seconds apart.
+            now = time.time()
+            if self.telegram_down_since is None:
+                self.telegram_down_since = now
+            if not self.telegram_alerted and now - self.telegram_down_since >= CONNECTION_ALERT_SECONDS:
                 self.queue(f'telegram-lost:{time.time_ns()}', messages.TELEGRAM_LOST)
+                self.telegram_alerted = True
             self.online = False
             return False
 

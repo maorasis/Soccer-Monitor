@@ -144,11 +144,6 @@ def sell_nothing_to_sell(info, count, price):
             f'👤 Source sold {shares(count)} shares at {cents(price)}\n💬 You have no copied shares in this market.')
 
 
-def sell_covered(info, count, price):
-    return (f'✅ <b>Already sold</b>\n\n{market(info)}\n'
-            f'💬 Your sell order already sold {shares(count)} shares, average {price}. Nothing more to do.')
-
-
 def sell_too_small(info):
     return f'ℹ️ <b>Source sold a tiny amount</b>\n\n{market(info)}\n💬 Your share rounds to zero, so nothing was sold.'
 
@@ -234,7 +229,9 @@ def status(state, last_check, cash, equity, open_orders, waiting, error=None, co
 MENU = '\n\nUse the buttons below: 📊 Status · ⏸ Pause · ▶️ Resume'
 STARTED = '🤖 <b>Copy bot is online</b>\nSports bets are copied automatically; other bets wait for your OK.'
 STARTED_PAUSED = '🤖 <b>Copy bot is online</b>\n⏸ Still paused — press ▶️ Resume to start copying.'
-STOPPED = '😴 <b>Copy bot went offline</b>\nNothing is copied until it restarts. Open orders on Polymarket stay as they are.'
+UPGRADED = '🔄 <b>Copy bot was upgraded</b>\nIt restarted and is back online, copying as before.'
+UPGRADED_PAUSED = '🔄 <b>Copy bot was upgraded</b>\nIt restarted and is back online.\n⏸ Still paused — press ▶️ Resume to start copying.'
+STOPPED ='😴 <b>Copy bot went offline</b>\nNothing is copied until it restarts. Open orders on Polymarket stay as they are.'
 PAUSED = ('⏸ <b>Paused</b>\nNo new bets, sells or cancellations. Your open bets and orders stay as they are '
           '(an order sent just before this can still fill).')
 RESUMED = '▶️ <b>Resumed</b>\nCatching up on anything the source did while paused.'

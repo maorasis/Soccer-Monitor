@@ -8,16 +8,22 @@ switching it back on before the next morning's run sends the report for the prev
 After the day's totals, alerts are listed grouped by league, then by match.
 
 Outcomes come from Polymarket's CLOB market endpoint, which marks the winning token once
-a market resolves. P&L is counted per alert, as if one share had been bought at the
-alerted ask and held to the end: a won market earns 1 - ask and a lost one costs the ask.
-
-The day's win count only includes alerts whose Under won (✅) and whose bid also reached
-the 92–95¢ sell window (🎯); every other resolved alert counts as ❌.
+a market resolves.
 
 The monitor also stores the highest best bid seen after each alert while the market was
 live. The report shows the best price inside the 92–95¢ sell window that bid allowed,
 or ✗ when it never reached the window. Bids are sampled once per poll, so a
 spike between polls can be missed.
+
+An alert is a win (✅) when its Under won, or when its bid reached the 92–95¢ sell window
+(🎯): a sell there locks in the profit even if the match then goes Over. A won Under never
+shows ✗, since its price must have passed the window on the way to 100¢ even if no poll
+caught it. Only a lost Under whose bid never reached the window counts as ❌, and it
+shows no ✗ either, since ❌ already says so: ✗ appears only on pending alerts.
+
+Next to 🎯 the report shows how many minutes after the alert a poll first saw the bid
+reach the window. The bottom of the report gives the win rates of the last 7 days
+(overall and by line) and by alert price; pending alerts are left out of them.
 """
 
 import asyncio
@@ -48,6 +54,12 @@ WON, LOST = "won", "lost"
 # the window still counts as selling at the top: a limit sell there would have filled.
 SELL_TARGET_MIN = 0.92
 SELL_TARGET_MAX = 0.95
+# Win rates at the bottom of the report cover this many days, ending with the report's day.
+STATS_DAYS = 7
+# Full-width rule between the match list and the stats; short enough not to wrap on a phone.
+STATS_SEPARATOR = "━" * 16
+# Alert price groups for the win rate by price: (upper bound in cents, exclusive; label).
+ASK_BUCKETS = ((82, "<82¢"), (85, "82–84¢"), (88, "85–87¢"), (float("inf"), "88¢+"))
 
 
 def prepare_report_tables(db: sqlite3.Connection) -> None:
@@ -71,6 +83,9 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     if "peak_bid" not in columns:
         # Highest best bid seen from the alert until the market left the live list.
         db.execute("ALTER TABLE alert_log ADD COLUMN peak_bid REAL")
+    if "target_at" not in columns:
+        # When a poll first saw the bid reach the sell window after the alert.
+        db.execute("ALTER TABLE alert_log ADD COLUMN target_at REAL")
     db.execute("CREATE TABLE IF NOT EXISTS daily_reports (day TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
 
 
@@ -88,7 +103,8 @@ def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: dateti
     """Raise the stored peak bid of recent unresolved alerts on these tokens.
 
     Called on every poll with the current best bid per token, so each alert ends up
-    with the highest bid seen while its market stayed live after the alert.
+    with the highest bid seen while its market stayed live after the alert. The first
+    poll whose bid reaches the sell window also stamps target_at.
     """
     if not bids:
         return
@@ -99,6 +115,11 @@ def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: dateti
             WHERE token_id = ? AND sent_at <= ? AND sent_at >= ? AND outcome IS NULL
               AND (peak_bid IS NULL OR peak_bid < ?)
         """, [(bid, token, newest, oldest, bid) for token, bid in bids.items()])
+        db.executemany("""
+            UPDATE alert_log SET target_at = ?
+            WHERE token_id = ? AND sent_at <= ? AND sent_at >= ? AND outcome IS NULL
+              AND target_at IS NULL
+        """, [(newest, token, newest, oldest) for token, bid in bids.items() if bid >= SELL_TARGET_MIN])
 
 
 def day_bounds(day: date, zone: ZoneInfo) -> tuple[float, float]:
@@ -108,13 +129,16 @@ def day_bounds(day: date, zone: ZoneInfo) -> tuple[float, float]:
     return start.timestamp(), end.timestamp()
 
 
-def alerts_for_day(db: sqlite3.Connection, day: date, zone: ZoneInfo) -> list[dict]:
-    start, end = day_bounds(day, zone)
-    rows = db.execute("""
-        SELECT id, token_id, condition_id, sent_at, title, league, line, ask, outcome, peak_bid
+def alerts_for_day(db: sqlite3.Connection, day: date, zone: ZoneInfo, days: int = 1) -> list[dict]:
+    """Alerts sent on this local day, or on the `days` local days ending with it."""
+    start, _ = day_bounds(day - timedelta(days=days - 1), zone)
+    _, end = day_bounds(day, zone)
+    keys = ("id", "token_id", "condition_id", "sent_at", "title", "league", "line", "ask", "outcome",
+            "peak_bid", "target_at")
+    rows = db.execute(f"""
+        SELECT {", ".join(keys)}
         FROM alert_log WHERE sent_at >= ? AND sent_at < ? ORDER BY sent_at, id
     """, (start, end)).fetchall()
-    keys = ("id", "token_id", "condition_id", "sent_at", "title", "league", "line", "ask", "outcome", "peak_bid")
     return [dict(zip(keys, row)) for row in rows]
 
 
@@ -204,14 +228,13 @@ def _exit_text(peak_bid: float | None) -> str:
 
 
 def is_win(alert: dict) -> bool:
-    """A win for the day's count: the Under won and the bid also reached the sell window."""
-    return alert["outcome"] == WON and target_sell_price(alert["peak_bid"]) is not None
+    """A win: the Under won, or the bid reached the sell window whatever the outcome."""
+    return alert["outcome"] == WON or target_sell_price(alert["peak_bid"]) is not None
 
 
-def _result(alerts: list[dict]) -> float:
-    """Profit of the resolved alerts, one share each at the alerted ask."""
-    return sum(1 - a["ask"] if a["outcome"] == WON else -a["ask"]
-               for a in alerts if a["outcome"] in (WON, LOST))
+def is_loss(alert: dict) -> bool:
+    """A loss: the Under lost and the bid never reached the sell window."""
+    return alert["outcome"] == LOST and not is_win(alert)
 
 
 def _group(alerts: list[dict], key) -> dict[str, list[dict]]:
@@ -223,24 +246,69 @@ def _group(alerts: list[dict], key) -> dict[str, list[dict]]:
 
 def _alert_line(alert: dict, zone: ZoneInfo) -> str:
     sent = datetime.fromtimestamp(alert["sent_at"], timezone.utc).astimezone(zone).strftime("%H:%M")
+    sell = target_sell_price(alert["peak_bid"])
+    exit_text = _exit_text(alert["peak_bid"])
     if alert["outcome"] == WON:
         result = f"✅ {_cents(1 - alert['ask'])}"
     elif alert["outcome"] == LOST:
-        result = f"❌ {_cents(-alert['ask'])}"
+        # Went Over: still a win if the bid reached the window, counted as a sell there.
+        result = f"✅ {_cents(sell - alert['ask'])}" if sell is not None else f"❌ {_cents(-alert['ask'])}"
     else:
         result = "⏳"
-    return f"{sent} U{alert['line']:g} @ {_price(alert['ask'])} → {result}{_exit_text(alert['peak_bid'])}"
+    if alert["outcome"] is not None and sell is None:
+        # A won Under passed the window on its way to 100¢ even if no poll caught it,
+        # and ❌ already says a lost one never reached it: ✗ is only for pending alerts.
+        exit_text = ""
+    if sell is not None and alert.get("target_at") is not None:
+        # How long after the alert the bid first reached the window.
+        minutes = max(0, round((alert["target_at"] - alert["sent_at"]) / 60))
+        exit_text += f" (+{minutes} min)"
+    return f"{sent} U{alert['line']:g} @ {_price(alert['ask'])} → {result}{exit_text}"
 
 
-def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
-    """Build the HTML report text for one day's alerts, grouped by league and match."""
-    won = [a for a in alerts if a["outcome"] == WON]
-    lost = [a for a in alerts if a["outcome"] == LOST]
-    pending = len(alerts) - len(won) - len(lost)
+def _rate(alerts: list[dict]) -> str:
+    """Win rate of the decided alerts, as "75% (3/4)"."""
     wins = sum(is_win(a) for a in alerts)
+    return f"{round(wins / len(alerts) * 100)}% ({wins}/{len(alerts)})"
+
+
+def _ask_bucket(ask: float) -> int:
+    cents = round(ask * 100, 1)
+    return next((i for i, (top, _) in enumerate(ASK_BUCKETS) if cents < top), len(ASK_BUCKETS) - 1)
+
+
+def stats_lines(history: list[dict]) -> list[str]:
+    """Win rates over the last STATS_DAYS days: overall, by line and by alert price.
+
+    Pending alerts are left out; an alert counts once it is a win or a loss.
+    """
+    decided = [a for a in history if is_win(a) or is_loss(a)]
+    if not decided:
+        return []
+    by_line = _group(sorted(decided, key=lambda a: a["line"]), lambda a: f"U{a['line']:g}")
+    by_ask = _group(sorted(decided, key=lambda a: a["ask"]), lambda a: ASK_BUCKETS[_ask_bucket(a["ask"])][1])
+    return [
+        "",
+        STATS_SEPARATOR,  # same ━ as the league headings, set apart from the match list
+        f"📊 <b>Last {STATS_DAYS} days</b>",
+        f"Wins: {_rate(decided)}",
+        "Lines: " + " · ".join(f"{line} {_rate(group)}" for line, group in by_line.items()),
+        "",
+        f"💲 <b>Wins by alert price</b> ({STATS_DAYS} days)",
+        " · ".join(f"{html.escape(label)} {_rate(group)}" for label, group in by_ask.items()),
+    ]
+
+
+def format_report(day: date, alerts: list[dict], zone: ZoneInfo, history: list[dict] | None = None) -> str:
+    """Build the HTML report text for one day's alerts, grouped by league and match.
+
+    `history` holds the alerts of the last STATS_DAYS days, for the win rates at the bottom.
+    """
+    footer = stats_lines(history or [])
+    wins = sum(is_win(a) for a in alerts)
+    losses = sum(is_loss(a) for a in alerts)
+    pending = len(alerts) - wins - losses
     matches = _group(alerts, lambda a: clean_title(a["title"]))
-    profit = _result(alerts)
-    staked = sum(a["ask"] for a in won + lost)
     tracked = [a for a in alerts if a["peak_bid"] is not None]
     hit = [a for a in tracked if target_sell_price(a["peak_bid"]) is not None]
 
@@ -248,11 +316,9 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
         f"🗓 <b>Daily report · {day.isoformat()}</b>",
         "",
         f"Alerts: {len(alerts)} on {len(matches)} match{'es' if len(matches) != 1 else ''}",
-        f"✅ Wins: {wins} · ❌ {len(won) + len(lost) - wins}" + (f" · ⏳ {pending} pending" if pending else ""),
-        f"<i>Win = ✅ Under and 🎯 {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢</i>",
+        f"✅ Wins: {wins} · ❌ {losses}" + (f" · ⏳ {pending} pending" if pending else ""),
+        f"<i>Win = ✅ Under or 🎯 {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢</i>",
     ]
-    if staked:
-        lines.append(f"💰 P&L {_cents(profit)} on {_price(staked)} staked ({profit / staked * 100:+.1f}%)")
     if tracked:
         lines.append(f"🎯 Exit at {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢ possible: "
                      f"{len(hit)}/{len(tracked)} alerts")
@@ -266,7 +332,7 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
             blocks.append((group, (heading or [""]) + body))
             heading = None
 
-    budget = MAX_MESSAGE_CHARS - TRUNCATION_RESERVE - len("\n".join(lines))
+    budget = MAX_MESSAGE_CHARS - TRUNCATION_RESERVE - len("\n".join(lines + footer)) - 1
     left_alerts, left_matches = len(alerts), len(matches)
     for group, block in blocks:
         size = len("\n".join(block)) + 1
@@ -279,7 +345,7 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo) -> str:
     if left_matches:
         lines += ["", f"…and {left_alerts} more alert{'s' if left_alerts != 1 else ''} "
                       f"on {left_matches} match{'es' if left_matches != 1 else ''}"]
-    return "\n".join(lines)
+    return "\n".join(lines + footer)
 
 
 async def send_due_report(session, config, db: sqlite3.Connection, send_text, now: datetime) -> bool:
@@ -293,7 +359,13 @@ async def send_due_report(session, config, db: sqlite3.Connection, send_text, no
     if not complete and now.astimezone(zone).time() < REPORT_DEADLINE:
         return False  # retry the failed lookups on the next check
 
-    delivered = await send_text(format_report(day, alerts, zone))
+    # Earlier days' alerts may still be unresolved (a day whose report was off, or a
+    # lookup that failed then). Try them once; a failure only leaves them out of the stats.
+    history = alerts_for_day(db, day, zone, days=STATS_DAYS)
+    day_ids = {alert["id"] for alert in alerts}
+    await resolve_outcomes(session, db, [a for a in history if a["id"] not in day_ids])
+
+    delivered = await send_text(format_report(day, alerts, zone, history))
     if delivered is False:
         return False  # explicit failure: retry on the next check
     # Delivered, or uncertain: Telegram may already have shown it, so do not repeat it.

@@ -2,6 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 import httpx
+import messages
 import test_bot
 from test_bot import fill, order, NOW
 from operator_ui import Operator
@@ -29,6 +30,75 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(ui.flush())
         self.assertEqual(sent,['bad broken & text','fine'])
         self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM notices WHERE sent=0').fetchone()[0],0)
+    def test_short_telegram_outage_is_silent_and_long_one_is_announced(self):
+        state={'down':True}
+        def respond(req):
+            if state['down']:
+                raise httpx.ConnectError('offline')
+            return httpx.Response(200,json={'ok':True,'result':[]})
+        ui=self.ui(respond)
+        notices=lambda:[r['text'] for r in self.db.db.execute("SELECT text FROM notices WHERE id LIKE 'telegram-%' ORDER BY rowid")]
+        with patch('operator_ui.time.time',return_value=1000):
+            self.assertFalse(ui.poll())
+        state['down']=False
+        with patch('operator_ui.time.time',return_value=1010):
+            self.assertTrue(ui.poll())
+        state['down']=True
+        with patch('operator_ui.time.time',return_value=1020):
+            self.assertFalse(ui.poll())
+        with patch('operator_ui.time.time',return_value=1050):
+            self.assertFalse(ui.poll())
+        self.assertFalse(ui.online)  # trading waits from the first failed poll
+        self.assertEqual(notices(),[])  # a blip under a minute sends nothing
+        for now in (1080,1200):
+            with patch('operator_ui.time.time',return_value=now):
+                self.assertFalse(ui.poll())
+        self.assertEqual(notices(),[messages.TELEGRAM_LOST])  # once, not on every failed poll
+        state['down']=False
+        with patch('operator_ui.time.time',return_value=1210):
+            self.assertTrue(ui.poll())
+        self.assertEqual(notices(),[messages.TELEGRAM_LOST,messages.TELEGRAM_RESTORED])
+    def test_listener_long_polls_and_hands_commands_to_poll(self):
+        import threading, time as clock
+        requests=[]
+        def respond(req):
+            body=json.loads(req.content)
+            requests.append((body['offset'],body['timeout']))
+            if len(requests)==1:
+                return httpx.Response(200,json={'ok':True,'result':[
+                    {'update_id':5,'message':{'chat':{'id':42,'type':'private'},'from':{'id':42},'text':'/pause'}}]})
+            clock.sleep(.02)  # stands in for Telegram holding the request open
+            return httpx.Response(200,json={'ok':True,'result':[]})
+        ui=self.ui(respond)
+        listen=httpx.Client(transport=httpx.MockTransport(respond))
+        self.addCleanup(listen.close)
+        ui.start_listener(listen)
+        self.addCleanup(ui.stop_listener)
+        self.assertEqual(requests,[(0,0)])  # the first request answers at once, before the thread starts
+        clock.sleep(.1)
+        self.assertEqual(len(requests),1)  # nothing more is asked until the batch is handled
+        self.assertFalse(self.db.paused)
+        self.assertTrue(ui.poll())  # handled on this thread, without its own request
+        self.assertTrue(self.db.paused)
+        deadline=clock.monotonic()+5
+        while len(requests)<2 and clock.monotonic()<deadline:
+            clock.sleep(.01)
+        self.assertEqual(requests[1],(6,10))  # long poll from the saved offset
+        ui.stop_listener()
+        ui.listener.join(5)
+        self.assertFalse(ui.listener.is_alive())
+        self.assertTrue(ui.poll())
+    def test_listener_failure_stops_trading_until_it_answers(self):
+        def respond(req):
+            raise httpx.ConnectError('offline')
+        ui=self.ui(respond)
+        listen=httpx.Client(transport=httpx.MockTransport(respond))
+        self.addCleanup(listen.close)
+        with patch('operator_ui.LISTEN_RETRY_SECONDS',60):
+            ui.start_listener(listen)
+            self.addCleanup(ui.stop_listener)
+            self.assertFalse(ui.poll())
+            self.assertFalse(ui.online)
     def test_private_chat_owner_only_and_durable_pause(self):
         self.buy()
         self.bot.cycle([fill()],[order()],self.source)
@@ -98,7 +168,20 @@ class OperatorTests(unittest.TestCase):
         ui.flush()
         self.assertIn('Paused',sent[0]['text'])
         self.assertEqual(sent[0]['parse_mode'],'HTML')
-    def test_covered_sell_reports_source_and_follower_prices(self):
+    def test_code_version_changes_with_the_code(self):
+        import tempfile
+        from pathlib import Path
+        from copy_bot import code_version
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder)/'copy_bot.py').write_text('a=1')
+            (Path(folder)/'notes.txt').write_text('ignored')
+            before=code_version(folder)
+            self.assertEqual(code_version(folder),before)
+            (Path(folder)/'notes.txt').write_text('still ignored')
+            self.assertEqual(code_version(folder),before)
+            (Path(folder)/'copy_bot.py').write_text('a=2')
+            self.assertNotEqual(code_version(folder),before)
+    def test_covered_sell_is_reported_once_as_sold(self):
         self.buy()
         self.bot.cycle([fill()],[order()],self.source)
         sold=fill('source-sell','SELL','40','sell1',NOW+2)
@@ -107,9 +190,11 @@ class OperatorTests(unittest.TestCase):
         self.broker.confirmed.append(follower)
         self.broker.positions['123']=__import__('decimal').Decimal('30')
         self.bot.cycle([fill(),sold],[order(matched='40')],self.source)
-        row=self.db.db.execute("SELECT text FROM notices WHERE id='covered:source-sell'").fetchone()
-        self.assertIn('0.800000',row['text'])
-        self.assertIn('Nothing more to do',row['text'])
+        self.assertTrue(self.db.seen('source-sell'))
+        row=self.db.db.execute("SELECT text FROM notices WHERE id='fill:follower-sell'").fetchone()
+        self.assertIn('80¢',row['text'])
+        # No second "Already sold" message for the same sale.
+        self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='covered:source-sell'").fetchone())
     def test_zero_size_sell_with_prior_credit_is_reported_without_division(self):
         from decimal import Decimal as D
         self.buy()
@@ -213,13 +298,14 @@ class OperatorTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
-    def run_runtime(self, resume=False, cycles=None, summary=None):
+    def run_runtime(self, resume=False, cycles=None, summary=None, version=None, interrupted=True):
         import itertools, os, tempfile
         from pathlib import Path
         from types import SimpleNamespace as NS
         from unittest.mock import MagicMock, patch
         import copy_bot
-        with tempfile.TemporaryDirectory() as folder:
+        # ignore_cleanup_errors: on Windows the state file can still be open when the folder is removed.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             http=MagicMock()
             http.post.return_value=NS(raise_for_status=lambda:None,json=lambda:{'ok':True,'result':[]})
             client=MagicMock()
@@ -232,10 +318,13 @@ class RuntimeTests(unittest.TestCase):
                     raise KeyboardInterrupt()
                 return [],[]
             reader=NS(trades=trades,orders=lambda:[])
-            if resume:
+            if resume or version:
                 state=copy_bot.Store(Path(folder)/'copy_state.sqlite3','0x'+'1'*40,'0x'+'2'*40)
                 with state.db:
-                    state.db.execute("INSERT INTO controls VALUES ('paused','1')")
+                    if resume:
+                        state.db.execute("INSERT INTO controls VALUES ('paused','1')")
+                    if version:
+                        state.db.execute("INSERT INTO controls VALUES ('code_version',?)",(version,))
                 state.close()
             polls=[]
             def poll(ui):
@@ -265,10 +354,14 @@ class RuntimeTests(unittest.TestCase):
                  patch.object(copy_bot,'collateral_balance',return_value=100), patch.object(copy_bot,'account_snapshot',self.snapshot), patch('operator_ui.CONNECTION_ALERT_SECONDS',0), patch.object(copy_bot,'PolymarketBroker',return_value=broker), \
                  patch.object(copy_bot.CopyBot,'cycle',side_effect=cycles or [httpx.ConnectError('late'),httpx.ConnectError('late'),KeyboardInterrupt()]) as cycle, \
                  patch('operator_ui.Operator.poll',autospec=True,side_effect=poll) if resume else __import__('contextlib').nullcontext(), \
+                 patch('operator_ui.Operator.start_listener'), \
                  patch('copy_bot.time.monotonic',side_effect=itertools.count(0,3)):
                 httpcls.return_value.__enter__.return_value=http
                 create.return_value.__enter__.return_value=client
-                with self.assertRaises(KeyboardInterrupt):
+                if interrupted:
+                    with self.assertRaises(KeyboardInterrupt):
+                        copy_bot.main()
+                else:
                     copy_bot.main()
             import sqlite3
             with sqlite3.connect(Path(folder)/'copy_state.sqlite3') as db:
@@ -294,5 +387,28 @@ class RuntimeTests(unittest.TestCase):
         text,count=self.run_runtime(resume=True)
         self.assertEqual(count,0)
         self.assertIn('Resumed',text)
+    def test_restart_after_an_upgrade_is_one_upgraded_message(self):
+        import copy_bot, signal
+        from pathlib import Path
+        current=copy_bot.code_version(Path(__import__('tempfile').gettempdir())/'no-such-folder')  # empty folder
+        def planned_stop():
+            calls=[]
+            def cycle(*_,**__):
+                calls.append(1)
+                if len(calls)==2:
+                    signal.getsignal(signal.SIGTERM)(signal.SIGTERM,None)  # what systemctl stop sends
+            return cycle
+        text,count=self.run_runtime(cycles=planned_stop(),version='older-code',interrupted=False)
+        self.assertEqual(count,2)
+        self.assertIn('was upgraded',text)
+        self.assertNotIn('Copy bot is online',text)
+        self.assertNotIn('went offline',text)  # a planned stop sends nothing; the start message covers it
+        text,_=self.run_runtime(cycles=planned_stop(),version=current,interrupted=False)
+        self.assertIn('Copy bot is online',text)  # same code: a plain restart
+        self.assertNotIn('was upgraded',text)
+    def test_unexpected_exit_still_reports_going_offline(self):
+        text,_=self.run_runtime(cycles=[None,KeyboardInterrupt()])
+        self.assertIn('went offline',text)
+        self.assertIn('Copy bot is online',text)  # first run: no earlier version to compare with
 
 if __name__=="__main__": unittest.main()

@@ -296,6 +296,8 @@ class Store:
     def control(self, name):
         row = self.db.execute('SELECT value FROM controls WHERE name=?', (name,)).fetchone()
         return None if row is None else row[0]
+    def set_control(self, name, value):
+        self.db.execute('INSERT OR REPLACE INTO controls VALUES (?,?)', (name, value))
     def notice(self, key, text, markup=None):
         self.db.execute('INSERT OR IGNORE INTO notices (id,text,markup,created) VALUES (?,?,?,?)',
                         (key, text, json.dumps(markup) if markup else None, datetime.now(timezone.utc).isoformat()))
@@ -358,11 +360,6 @@ def rejection(exc):
     if isinstance(exc, (UserInputError, InsufficientAllowanceError, InsufficientLiquidityError, SigningError)):
         return 400, f'{type(exc).__name__}: {str(exc)[:160]}'  # Raised before anything was sent.
     return None
-
-
-def definite_rejection(exc):
-    found = rejection(exc)
-    return found[1] if found else None
 
 
 def transient(exc):
@@ -609,7 +606,7 @@ class CopyBot:
             if json.loads(operation['intent'])['asset_id'] == trade.asset:
                 self.cancel(operation)
                 return True
-        reserved = self.broker.open_reservations(own).get(trade.asset, ZERO)
+        reserved = self.broker.open_reservations().get(trade.asset, ZERO)
         if shares > managed - reserved:
             with self.store.db:
                 self.store.mark(trade.id, trade.asset, credit_used)
@@ -755,7 +752,7 @@ class CopyBot:
                 continue
             if self.sell(trade, follower, active, own):
                 return
-        reserved = self.broker.open_reservations(own)
+        reserved = self.broker.open_reservations()
         for order in sorted(orders.values(), key=lambda o: (o.created_at, o.id)):
             if (order.created_at.timestamp() < self.store.started or order.id in rejected_sources
                     or (order.id, fingerprint(order)) in mirrored):
@@ -798,7 +795,7 @@ class CopyBot:
                 return
             if status in ('rejected', 'unplaceable'):
                 with self.store.db:
-                    self.store.notice(f'mirror-failed:{order.id}', messages.order_rejected(self.info(asset), 'SELL', reason, True))
+                    self.store.notice(f'mirror-failed:{order.id}', messages.order_rejected(self.info(asset), 'SELL', reason))
             return
 
 
@@ -882,9 +879,7 @@ class PolymarketBroker:
     def summary(self):
         """Cash (net of open BUY orders) and total equity, for the Status message only."""
         cash = valid_cash(self.cash_reader())
-        value = self.public.get_portfolio_value(user=self.wallet).value
-        if not value.is_finite() or value < 0:
-            raise Retry('Invalid positions value')
+        value = positions_value(self.public, self.wallet)
         return SimpleNamespace(cash=cash - self.buy_reserved(), equity=cash + value)
     def unsettled(self, owned, closed=frozenset(), done=None, problems=None):
         """True while any of `owned` still has unsettled fills. Fully settled orders are added to `done` so they are
@@ -898,7 +893,7 @@ class PolymarketBroker:
             legs = own_legs(self._trades, self.wallet, order_id)
             if any(status == 'FAILED' for status, _ in legs):
                 problems.append(('failed', order_id))
-            open_legs = any(status not in ('CONFIRMED', 'FAILED') for status, _ in legs)
+            open_legs = any(status not in FINAL_TRADE_STATES for status, _ in legs)
             try:
                 order = self.client.get_order(order_id=order_id)
             except RequestRejectedError as exc:
@@ -913,7 +908,7 @@ class PolymarketBroker:
                 if exc.status in (401, 403):
                     raise Halt(f'Polymarket refused reading follower order {order_id}; check the credentials') from exc
                 raise Retry(f'Cannot read follower order {order_id} (HTTP {exc.status})') from exc
-            resolved = sum((size for status, size in legs if status in ('CONFIRMED', 'FAILED')), ZERO)
+            resolved = sum((size for status, size in legs if status in FINAL_TRADE_STATES), ZERO)
             status = str(order.status).upper()
             # A resting (LIVE) limit order is not "settling": only matched shares that haven't settled are.
             waiting = open_legs or status == 'DELAYED' or order.size_matched > resolved
@@ -967,7 +962,7 @@ class PolymarketBroker:
                     found.append((o.id, True))
             found = [(i, any(o.id == i for o in self._orders)) for i, _ in found]
         return found
-    def open_reservations(self, owned):
+    def open_reservations(self):
         reservations = {}
         for order in self._orders:
             if order.side == 'SELL':
@@ -1042,23 +1037,30 @@ def account_snapshot(public, wallet, cash):
     cash = valid_cash(cash)
     positions = {str(p.asset_id): p.current_size for page in public.list_positions(user=wallet, full_history=True)
                  for p in page.items if p.current_size > 0}
+    return SimpleNamespace(cash=cash, equity=cash + positions_value(public, wallet), positions=positions)
+
+
+def positions_value(public, wallet):
     value = public.get_portfolio_value(user=wallet).value
     if not value.is_finite() or value < 0:
         raise Retry('Invalid positions value')
-    return SimpleNamespace(cash=cash, equity=cash + value, positions=positions)
+    return value
 
 
 def collateral_balance(http, wallet, rpc_url):
     # pUSD on Polygon, from the official production SDK's environment configuration.
-    response = http.post(rpc_url, json={'jsonrpc': '2.0', 'id': 1, 'method': 'eth_call', 'params': [{
+    result = rpc_call(http, rpc_url, 'eth_call', [{
         'to': '0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB',
-        'data': '0x70a08231' + wallet[2:].lower().zfill(64),
-    }, 'latest']})
-    response.raise_for_status()
-    payload = response.json()
-    if 'error' in payload or not isinstance(payload.get('result'), str):
-        raise Retry('Could not read the on-chain account collateral balance' + rpc_error(payload))
-    return D(int(payload['result'], 16)) / 1_000_000
+        'data': '0x70a08231' + address_word(wallet),
+    }, 'latest'])
+    if not isinstance(result, str):
+        raise Retry('Could not read the on-chain account collateral balance')
+    return D(int(result, 16)) / 1_000_000
+
+
+def address_word(wallet):
+    """A wallet address as one 32-byte ABI word (hex, no 0x)."""
+    return wallet[2:].lower().zfill(64)
 
 
 def position_contract(asset):
@@ -1095,7 +1097,7 @@ def asset_number(asset):
 def token_balance(http, wallet, asset, rpc_url, block='latest'):
     result = rpc_call(http, rpc_url, 'eth_call', [{
         'to': position_contract(asset),
-        'data': '0x00fdd58e' + wallet[2:].lower().zfill(64) + f'{asset_number(asset):064x}',
+        'data': '0x00fdd58e' + address_word(wallet) + f'{asset_number(asset):064x}',
     }, block])
     return D(int(result, 16)) / 1_000_000
 
@@ -1120,7 +1122,7 @@ def source_sale_before(http, wallet, sale, rpc_url):
         'address': position_contract(sale.asset), 'fromBlock': block, 'toBlock': block,
         'topics': [[single, batch]],
     }])
-    wallet_topic = '0x' + wallet[2:].lower().zfill(64)
+    wallet_topic = '0x' + address_word(wallet)
     asset = asset_number(sale.asset)
     movements = []
     for log in logs:
@@ -1242,7 +1244,7 @@ def main():
         else:
             ui.queue(f'start:{time.time_ns()}', messages.STARTED_PAUSED if store.paused else messages.STARTED)
         with store.db:
-            store.db.execute("INSERT OR REPLACE INTO controls VALUES ('code_version',?)", (version,))
+            store.set_control('code_version', version)
         # Its own connection: a long-poll request held open must not hold up order traffic.
         ui.start_listener(stack.enter_context(httpx.Client()))
         stack.callback(ui.stop_listener)
@@ -1273,6 +1275,12 @@ def main():
         history = HistoryWindow(store, source_wallet)
         account, next_summary, last_activity = None, 0.0, None
         failing_since, failures = None, 0
+
+        def connection_failed(exc):
+            nonlocal failing_since, failures
+            ui.connection_failed(type(exc).__name__)
+            failing_since = time.monotonic() if failing_since is None else failing_since
+            failures += 1
         try:
             while not stopped:
                 if ui.poll() and ui.flush() and ui.error is None:
@@ -1289,7 +1297,7 @@ def main():
                         broker.fills(follower_start)
                         history.read(raw_trades, broker._trades, full)
                         store.ingest(source_fills(broker._trades, follower_wallet), bot.describe)
-                        pending_source = any(t.status not in ('CONFIRMED', 'FAILED') for t in raw_trades)
+                        pending_source = any(t.status not in FINAL_TRADE_STATES for t in raw_trades)
                         ready_for_copy = not store.paused
                         if not pending_source and ready_for_copy:
                             trades = resolve_fill_order(http, [f for f in trades if f.timestamp >= store.started and not store.seen(f.id)], rpc)
@@ -1317,15 +1325,11 @@ def main():
                                 and exc.request.url.host.endswith('polymarket.com')):
                             ui.halt('Account authentication failed; check local API credentials')
                         else:
-                            ui.connection_failed(type(exc).__name__)
-                            failing_since = time.monotonic() if failing_since is None else failing_since
-                            failures += 1
+                            connection_failed(exc)
                         logger.warning('Read failed (%s); retaining state', describe_failure(exc))
                     except Exception as exc:
                         if transient(exc):
-                            ui.connection_failed(type(exc).__name__)
-                            failing_since = time.monotonic() if failing_since is None else failing_since
-                            failures += 1
+                            connection_failed(exc)
                             logger.warning('Temporary problem (%s); retrying', describe_failure(exc))
                         else:
                             detail = redact(str(exc)) if isinstance(exc, (Halt, ValueError)) else type(exc).__name__

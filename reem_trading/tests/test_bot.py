@@ -58,7 +58,7 @@ class Broker:
         return True
     def unsettled(self, order_ids, closed=frozenset(), done=None, problems=None):
         return False
-    def open_reservations(self, owned):
+    def open_reservations(self):
         return self.reserved
     open_ids = None
     found = ()

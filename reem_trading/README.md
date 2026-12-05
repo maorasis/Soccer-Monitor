@@ -74,7 +74,7 @@ Polling defaults to two seconds plus request and processing time. Each poll read
 
 The bot reads on-chain share balances for traded assets, only when a decision needs them: cash before a copied BUY, and a share balance before a copied SELL or a mirrored sell order in a market where the bot bought shares. A cycle with nothing to copy reads only the source's and Reem's trades and orders. For a copied SELL, it reconstructs the source balance immediately before its share transfer, including earlier transfers in that block; later transfers or redemptions cannot change that sell fraction. This requires a Polygon RPC endpoint—a server that reads blockchain data—that serves recent historical balances and logs. Mixed-side fills sharing a timestamp use chain transaction order, including sales that fund buys of other assets. Ambiguous batched transfers (for example, multiple identical-size source sells of the same asset in one transaction, or mixed BUY/SELL fills in one transaction) pause copying rather than guessing. Position *valuations* still depend on the Data API. These reads and the source fill feed are not an atomic historical snapshot, so rapid concurrent activity and price changes can affect BUY allocations. Small exchange rounding differences and fee differences are possible.
 
-History is scanned from the saved start boundary, including confirmed follower fills. This is intentionally simple; long histories increase API work and latency. Introduce a reconciled checkpoint before using it for sustained high-volume trading.
+Because each poll reads only the recent window, a long history no longer slows every check; only the hourly full read grows with it.
 
 ## Oracle installation
 

@@ -205,8 +205,9 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
             message += " · ".join(match_details) + "\n"
         message += f"🔗 https://polymarket.com/event/{html.escape(market.slug)}"
         markup = {"inline_keyboard": [[{
-            "text": f"Rearm in {cooldown} min",
+            "text": f"🔁 Rearm in {cooldown} min",
             "callback_data": f"rearm_alert:{button_id}",
+            "style": "primary",  # blue; turns green once tapped (bot_ui.cb_rearm_alert)
         }]]}
         delivered = await send_text(message, reply_markup=markup)
         if delivered is not False:

@@ -103,7 +103,8 @@ class LiveUnderMonitorTests(unittest.TestCase):
                 prepare_alert_history(db)
                 asyncio.run(poll_once(api, config, db, sender, health, NOW))
                 button = sender.await_args_list[0].kwargs["reply_markup"]["inline_keyboard"][0][0]
-                self.assertEqual(button["text"], "Rearm in 15 min")
+                self.assertEqual(button["text"], "🔁 Rearm in 15 min")
+                self.assertEqual(button["style"], "primary")
                 button_id = button["callback_data"].split(":")[1]
                 self.assertTrue(config.set_alert_cooldown(25))
                 self.assertEqual(schedule_rearm(db, button_id, NOW), 15)
@@ -125,7 +126,7 @@ class LiveUnderMonitorTests(unittest.TestCase):
                 self.assertEqual(sender.await_count, 4)
                 self.assertIn("Under 5.5", sender.await_args.args[0])
                 followup = sender.await_args.kwargs["reply_markup"]["inline_keyboard"][0][0]
-                self.assertEqual(followup["text"], "Rearm in 25 min")
+                self.assertEqual(followup["text"], "🔁 Rearm in 25 min")
                 self.assertIsNone(schedule_rearm(db, button_id, NOW + timedelta(minutes=19)))
 
     def test_default_window_follows_israel_local_time(self):

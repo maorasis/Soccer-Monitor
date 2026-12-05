@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One-time setup for the "Deploy to Oracle" GitHub workflow.
 #
-# Run on the owner's computer (where the Oracle SSH access works), from a checkout of this repo:
+# Run on the owner's computer (where the Oracle SSH access works), from a checkout of this repo.
+# On Windows, run it with Git Bash: "C:\Program Files\Git\bin\bash.exe" scripts/setup_deploy_access.sh
 #     scripts/setup_deploy_access.sh                       # uses the `polymarket-new` SSH shortcut
 #     scripts/setup_deploy_access.sh -i ~/.ssh/oracle_polymarket_new ubuntu@151.145.94.231
 #
@@ -32,8 +33,9 @@ else
 fi
 
 echo "==> 2. Install the deploy command on the server"
-"${SSH[@]}" "mkdir -p ~/bin && cat > $COMMAND.new && chmod 755 $COMMAND.new && mv $COMMAND.new $COMMAND" \
-    < scripts/deploy_oracle.sh
+# tr: a Windows checkout may have CRLF line endings, which bash on the server can't run.
+tr -d '\r' < scripts/deploy_oracle.sh | "${SSH[@]}" \
+    "mkdir -p ~/bin && cat > $COMMAND.new && chmod 755 $COMMAND.new && mv $COMMAND.new $COMMAND"
 echo "Installed: $COMMAND"
 
 echo "==> 3. Authorize the deploy key for that command only"

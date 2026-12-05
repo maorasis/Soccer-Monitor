@@ -1,0 +1,46 @@
+name: Deploy to Oracle
+
+# Manual only: runs when the owner asks for a redeploy (Actions tab → Run workflow,
+# or the REST dispatch in CLAUDE.md). A push to main never deploys by itself.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-deploy
+  cancel-in-progress: false
+
+env:
+  ORACLE_HOST: 151.145.94.231   # also in ORACLE_RELOAD.md
+
+jobs:
+  deploy:
+    name: Redeploy soccer + SMA bots
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Set up SSH
+        env:
+          ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          ORACLE_KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$ORACLE_SSH_KEY" ] || [ -z "$ORACLE_KNOWN_HOSTS" ]; then
+            echo "::error::Missing secrets ORACLE_SSH_KEY / ORACLE_KNOWN_HOSTS (ORACLE_RELOAD.md, automatic deploy)."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$ORACLE_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$ORACLE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      # The key can run only /home/ubuntu/bin/soccer-deploy (scripts/deploy_oracle.sh) on the server.
+      - name: Deploy
+        run: |
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o ServerAliveInterval=30 "ubuntu@$ORACLE_HOST"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

@@ -136,8 +136,8 @@ APPROVAL_SECONDS = float(os.getenv('APPROVAL_MINUTES', '30')) * 60
 
 
 def copy_factor(source_order_total):
-    """Bets up to $50 are copied 1:1; larger bets are copied at half size."""
-    return D(1) if positive(source_order_total) <= messages.HALF_RULE_LIMIT else D('0.5')
+    """Bets up to $50 are copied 1:1; larger bets are copied at 80%."""
+    return D(1) if positive(source_order_total) <= messages.SAME_AMOUNT_LIMIT else messages.LARGE_BET_FACTOR
 
 
 def buy_amount(source_cost, factor):

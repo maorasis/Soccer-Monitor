@@ -44,11 +44,11 @@ Open the bot's **private chat** → `/start`. Three buttons appear:
 | Source bet | Reem bets |
 | --- | --- |
 | ≤ $50 | **Same amount** |
-| > $50 | **Half** |
+| > $50 | **80%** |
 
 ```text
 Source $40  →  Reem $40
-Source $60  →  Reem $30   (even if it filled as $35 + $25)
+Source $60  →  Reem $48   (even if it filled as $35 + $25)
 ```
 
 - ⚽ **Sports markets:** bought automatically.

@@ -85,19 +85,24 @@ class CopyTests(unittest.TestCase):
         self.broker.confirmed = [fill('follower-fill', order='follower-1', size='50')]
         self.broker.positions = {'123': D('50')}
         self.bot.cycle([fill()], [], self.source)
-    def test_bets_up_to_50_are_copied_one_to_one_and_larger_bets_at_half(self):
+    def test_bets_up_to_50_are_copied_one_to_one_and_larger_bets_at_80_percent(self):
         from copy_bot import copy_factor
-        self.assertEqual((copy_factor(D('50')), copy_factor(D('50.01'))), (D(1), D('0.5')))
+        self.assertEqual((copy_factor(D('50')), copy_factor(D('50.01'))), (D(1), D('0.8')))
         self.assertEqual(buy_amount(D('40'), copy_factor(D('40'))), D('40.00'))
-        self.assertEqual(buy_amount(D('60'), copy_factor(D('60'))), D('30.00'))
+        self.assertEqual(buy_amount(D('60'), copy_factor(D('60'))), D('48.00'))
         self.bot.cycle([fill()], [], self.source)  # $50 bet
         self.assertEqual(self.broker.sent[0]['amount'], '50.00')
         self.bot.cycle([fill(), fill('big', size='120', order='big-order', timestamp=NOW + 2)], [], self.source)  # $60 bet
-        self.assertEqual(self.broker.sent[1]['amount'], '30.00')
+        self.assertEqual(self.broker.sent[1]['amount'], '48.00')
+    def test_sizing_text_names_the_order_tier(self):
+        import messages
+        self.assertEqual(messages.sizing(D('60'), D('0.8')), '👤 Source bet: $60.00 → 80% (over $50)')
+        self.assertEqual(messages.sizing(D('60'), D('0.5')), '👤 Source bet: $60.00 → 50% (over $50)')  # stored older tier
+        self.assertEqual(messages.sizing(D('40'), D(1)), '👤 Source bet: $40.00 → same amount (up to $50)')
     def test_split_fills_of_one_order_are_sized_and_bought_together(self):
         parts = [fill('part1', size='70', order='big-order'), fill('part2', size='50', order='big-order')]  # $35 + $25
         self.bot.cycle(parts, [], self.source)
-        self.assertEqual([s['amount'] for s in self.broker.sent], ['30.00'])
+        self.assertEqual([s['amount'] for s in self.broker.sent], ['48.00'])
         self.assertTrue(self.db.seen('part1') and self.db.seen('part2'))
     def test_small_fills_of_a_resting_order_are_collected_until_one_dollar(self):
         resting = NS(id='limit-buy', side='BUY', original_size=D('20'), price=D('.5'))  # a $10 order
@@ -123,10 +128,10 @@ class CopyTests(unittest.TestCase):
         self.broker.confirmed.append(fill('fs', 'SELL', '49.991', 'manual', NOW + 2))
         self.bot.cycle([fill()], [order(key='late', size='40')], self.source)
         self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='below-minimum:late'").fetchone())
-    def test_later_fills_of_a_large_resting_order_keep_the_half_rule(self):
+    def test_later_fills_of_a_large_resting_order_keep_the_80_percent_rule(self):
         resting = NS(id='limit-buy', side='BUY', original_size=D('200'), price=D('.5'))  # a $100 order
         self.bot.cycle([fill('first', size='40', order='limit-buy')], [resting], self.source)  # $20 filled so far
-        self.assertEqual(self.broker.sent[0]['amount'], '10.00')
+        self.assertEqual(self.broker.sent[0]['amount'], '16.00')
     def test_low_cash_buys_with_what_is_left_or_skips_below_one_dollar(self):
         self.broker.cash = D('20.509')
         self.bot.cycle([fill()], [], self.source)

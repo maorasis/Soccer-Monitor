@@ -105,10 +105,20 @@ def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: dateti
     Called on every poll with the current best bid per token, so each alert ends up
     with the highest bid seen while its market stayed live after the alert. The first
     poll whose bid reaches the sell window also stamps target_at.
+
+    Most live markets have no such alert, so the tokens that do are looked up first and
+    only their rows are written; a poll with none of them writes nothing.
     """
     if not bids:
         return
     newest, oldest = now.timestamp(), (now - max_age).timestamp()
+    tracked = {token for (token,) in db.execute("""
+        SELECT DISTINCT token_id FROM alert_log
+        WHERE sent_at <= ? AND sent_at >= ? AND outcome IS NULL
+    """, (newest, oldest))}
+    bids = {token: bid for token, bid in bids.items() if token in tracked}
+    if not bids:
+        return
     with db:
         db.executemany("""
             UPDATE alert_log SET peak_bid = ?

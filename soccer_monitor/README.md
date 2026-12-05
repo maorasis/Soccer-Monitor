@@ -11,7 +11,7 @@ internals for maintainers.
 | Under 6.5 goals | 85¢ |
 | Under 7.5 goals | 85¢ |
 
-The first poll at or below the limit triggers a Telegram alert. Tap **Rearm in 15 min** to allow one follow-up for that exact line. After the delay, the first scheduled poll that finds the market still live and at or below your current limit sends the follow-up. Use **Alert Cooldown** in the bot menu to change the delay shown on future alerts.
+The first poll at or below the limit triggers a Telegram alert. Tap **🔁 Rearm in 15 min** to allow one follow-up for that exact line; the button turns green and shows when the line can alert again. After the delay, the first scheduled poll that finds the market still live and at or below your current limit sends the follow-up. Use **Edit Cooldown** in Settings to change the delay shown on future alerts. The daily report lists a rearmed market once, marked 🔁×N.
 
 **Live Markets** fetches markets and asks when you open the view or change pages. Keep the SQLite alert history file when moving the service to a new host so scheduled rearms survive the move.
 

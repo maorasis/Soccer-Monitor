@@ -9,8 +9,15 @@ from unittest.mock import AsyncMock, patch
 
 import bot_ui
 from config_manager import RuntimeConfig
-from live_under_monitor import ApiHealth, UnderMarket, poll_once, prepare_alert_history
+from live_under_monitor import ApiHealth, UnderMarket, fetch_ui_markets, poll_once, prepare_alert_history
 from tests.test_live_under_monitor import MarketAPI, NOW
+
+
+class FrozenClock(datetime):
+    """datetime whose now() is the test's NOW."""
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
 
 
 class BotFeatureTests(unittest.TestCase):
@@ -75,12 +82,14 @@ class BotFeatureTests(unittest.TestCase):
         self.assertIn("Under 5.5: 75¢ ✏️", text)
         self.assertIn("Under 6.5: 85¢", text)
 
-    def test_snapshot_records_poll_and_live_view_uses_current_limit(self):
-        snapshot = {}
-        with sqlite3.connect(":memory:") as db:
-            prepare_alert_history(db)
-            asyncio.run(poll_once(MarketAPI(), self.config, db, AsyncMock(return_value=True), ApiHealth(), NOW, snapshot))
+    def test_live_view_fetches_current_markets_and_uses_current_limit(self):
+        # fetch_ui_markets is what the Live Markets screen calls on every open or page change.
+        with patch("live_under_monitor.datetime", FrozenClock):
+            snapshot = asyncio.run(fetch_ui_markets(MarketAPI(), self.config, ApiHealth()))
         self.assertEqual(snapshot["at"], NOW)
+        # Only the live, open, full-game lines of enabled leagues; a market without asks is kept with no price.
+        self.assertEqual(sorted(((market.line, price) for market, price in snapshot["markets"]), key=str),
+                         sorted([(5.5, .80), (6.5, .85), (7.5, .851), (5.5, None), (7.5, .86)], key=str))
         bot_ui.market_fetcher = AsyncMock(return_value=snapshot)
         self.config.set_under_threshold("Premier League", 5.5, .81)
         callback = self.callback("live_markets:0")

@@ -141,7 +141,17 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 **🗓 Report flow**
 
 - From 09:00, results come from CLOB by `conditionId`. Failed lookups retry until 10:00, then show as ⏳.
-- Every poll raises `peak_bid` for alerts from the last 6 h, and sets `target_at` the first time the bid is ≥ 92¢.
+- Every poll raises `peak_bid` for alerts from the last 6 h, and sets `target_at` the first time the bid is ≥ 92¢. Only tokens with such an alert are written.
+
+**🔐 Control panel and errors**
+
+- Messages and button presses are accepted only from `TELEGRAM_CHAT_ID`. The panel refuses to start if it is missing or invalid.
+- `ApiHealth` records the calls the daemon already makes. **Status** never probes a service.
+- ERROR logs are sent to Telegram, at most once per hour per code location. An API that keeps failing for 30 min sends one alert. A failure to send to Telegram is never reported through Telegram.
+
+**🧰 Helper script**
+
+- [`fetch_and_plot_trades.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/scripts/fetch_and_plot_trades.py): fetches a market's price history and writes a CSV and a plot to the working directory. ⚠️ It calls external services and writes files, so check its constants first. The `1 - price` series is calculated, not fetched.
 
 **🧪 Tests and deployment**
 

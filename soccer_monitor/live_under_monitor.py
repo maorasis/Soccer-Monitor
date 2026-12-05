@@ -34,11 +34,17 @@ from common import (
 )
 from config_manager import RuntimeConfig
 from daily_report import clean_title, prepare_report_tables, record_alert, record_peak_bids, run_daily_reports
-from market_discovery import UnderMarket, fetch_live_markets, fetch_order_books, lowest_ask
+from market_discovery import (
+    POLL_INTERVAL_SECONDS,
+    UnderMarket,
+    fetch_live_markets,
+    fetch_order_books,
+    highest_bid,
+    lowest_ask,
+)
 from market_diagnostics import MarketDiagnostics
 
 logger = logging.getLogger("LiveUnderMonitor")
-POLL_INTERVAL_SECONDS = 15
 MAX_FAIR_VALUE_SPREAD = 0.10
 
 
@@ -68,19 +74,6 @@ def schedule_rearm(db: sqlite3.Connection, button_id: str, now: datetime) -> int
             return None
         return db.execute("SELECT cooldown_minutes FROM alert_rearms WHERE button_id = ?",
                           (button_id,)).fetchone()[0]
-
-
-def highest_bid(book) -> float | None:
-    """Return the highest valid positive-size bid, or None when nobody is bidding."""
-    prices = []
-    for bid in book.get("bids") or []:
-        try:
-            price = float(bid["price"])
-            if 0 < price <= 1 and float(bid["size"]) > 0:
-                prices.append(price)
-        except (KeyError, TypeError, ValueError):
-            continue
-    return max(prices, default=None)
 
 
 def poisson_under(max_goals: int, expected_goals: float) -> float:
@@ -149,12 +142,11 @@ def estimate_fair_value(target: UnderMarket, markets, books) -> float | None:
 
 
 async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send_text,
-                    health: ApiHealth, now: datetime, snapshot=None) -> None:
-    """Fetch markets and books, update the optional UI snapshot, and send alerts.
+                    health: ApiHealth, now: datetime) -> None:
+    """Fetch markets and books, send alerts and record the bids the daily report tracks.
 
     A qualifying token is claimed in SQLite before delivery. An explicit failure
     releases the claim for retry; uncertain delivery retains it to avoid duplicates.
-    Failed discovery/book requests leave the previous successful snapshot intact.
     """
     try:
         markets, books = await fetch_market_books(session, config, health, now)
@@ -162,9 +154,6 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
         return
 
     logger.info("Polled %d live Under markets, received %d order books", len(markets), len(books))
-    if snapshot is not None:
-        snapshot["at"] = now
-        snapshot["markets"] = [(market, lowest_ask(books.get(token, {}))) for token, market in markets.items()]
     for token, market in markets.items():
         if market.league not in config.active_leagues:
             continue
@@ -268,7 +257,7 @@ async def fetch_ui_markets(session, config, health):
     ]}
 
 
-async def run_polls(session, config, db, send_text, health, snapshot=None):
+async def run_polls(session, config, db, send_text, health):
     """Poll on POLL_INTERVAL_SECONDS boundaries inside the saved local-time monitoring window."""
     while True:
         now = datetime.now(timezone.utc)
@@ -280,7 +269,7 @@ async def run_polls(session, config, db, send_text, health, snapshot=None):
                 close = (local + timedelta(days=1)).replace(hour=hour, minute=minute, second=0, microsecond=0)
             seconds = (close.astimezone(timezone.utc) - now.astimezone(timezone.utc)).total_seconds()
             try:
-                await asyncio.wait_for(poll_once(session, config, db, send_text, health, now, snapshot), max(0, seconds))
+                await asyncio.wait_for(poll_once(session, config, db, send_text, health, now), max(0, seconds))
             except asyncio.TimeoutError:
                 logger.info("Polling window closed during the final poll")
         await asyncio.sleep(POLL_INTERVAL_SECONDS - time.time() % POLL_INTERVAL_SECONDS)
@@ -305,14 +294,13 @@ async def main():
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             telegram = TelegramSender(session, health)
             send_alert = partial(telegram.send_text, report_uncertain=True)
-            snapshot = {}
             diagnostics = MarketDiagnostics(session, config, db)
             tasks = asyncio.gather(
-                run_polls(session, config, db, send_alert, health, snapshot),
+                run_polls(session, config, db, send_alert, health),
                 run_daily_reports(session, config, db, send_alert),
                 error_alert_loop(telegram, error_queue),
                 start_bot_polling(
-                    TELEGRAM_BOT_TOKEN, config, TELEGRAM_CHAT_ID, health, snapshot,
+                    TELEGRAM_BOT_TOKEN, config, TELEGRAM_CHAT_ID, health,
                     notification_sender=send_alert,
                     live_market_fetcher=partial(fetch_ui_markets, session, config, health),
                     alert_rearmer=partial(schedule_rearm, db),

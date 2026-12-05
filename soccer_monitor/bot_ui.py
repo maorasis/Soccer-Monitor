@@ -30,6 +30,7 @@ from config_manager import (
     UNDER_DEFAULT_THRESHOLDS,
 )
 from market_diagnostics import MarketDiagnostics
+from market_discovery import POLL_INTERVAL_SECONDS
 
 logger = logging.getLogger("BotUI")
 
@@ -38,7 +39,6 @@ config: RuntimeConfig = None
 # Set by start_bot_polling, like config.
 health: Any = None
 allowed_chat_id: Optional[int] = None
-market_snapshot: Any = None
 test_sender: Any = None
 market_fetcher: Callable[[], Awaitable[dict]] | None = None
 rearm_alert: Callable[[str, datetime], int | None] | None = None
@@ -187,7 +187,7 @@ async def cb_menu_status(callback: CallbackQuery):
     overrides = sum(len(prices) for prices in config.under_thresholds.values())
     hours = f"{config.monitor_start}–{config.monitor_end} ({config.monitor_timezone})"
     report = "on" if config.daily_report_enabled else "off"
-    text += (f"Polling: every 15 seconds, {hours}\nDefault limits: {defaults}\nCustom limits: {overrides}\n"
+    text += (f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}\nDefault limits: {defaults}\nCustom limits: {overrides}\n"
              f"Daily report: {report}")
     if health is not None:
         # Recorded from calls the daemon already makes; opening this menu probes nothing.
@@ -602,15 +602,14 @@ async def catch_all_message(message: Message, state: FSMContext):
 
 async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
                             chat_id: Optional[str], api_health: Any = None,
-                            snapshot: Any = None, notification_sender: Any = None,
+                            notification_sender: Any = None,
                             live_market_fetcher: Callable[[], Awaitable[dict]] | None = None,
                             alert_rearmer: Callable[[str, datetime], int | None] | None = None,
                             diagnostics: MarketDiagnostics | None = None):
     """Initialize shared UI dependencies and poll only when a valid chat ID is set."""
-    global config, allowed_chat_id, health, market_snapshot, test_sender, market_fetcher, rearm_alert, market_diagnostics
+    global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics
     config = runtime_config
     health = api_health
-    market_snapshot = snapshot
     test_sender = notification_sender
     market_fetcher = live_market_fetcher
     rearm_alert = alert_rearmer

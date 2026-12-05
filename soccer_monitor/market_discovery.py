@@ -11,6 +11,8 @@ GAMMA_URL = "https://gamma-api.polymarket.com"
 EVENTS_URL = f"{GAMMA_URL}/events/keyset"
 BOOKS_URL = "https://clob.polymarket.com/books"
 MAX_MATCH_AGE = timedelta(hours=4)
+# The live monitor polls on these boundaries; the status menu shows it.
+POLL_INTERVAL_SECONDS = 15
 # Gamma leaves "live" unset on some leagues' sub-events (e.g. Israel Premier League and
 # DFB-Pokal "-more-markets", where the Under lines are). Such an event counts as live
 # only if its main event is not finished and it kicked off at most this long ago.
@@ -155,14 +157,24 @@ async def fetch_order_books(session, tokens: list[str]) -> dict:
     return books
 
 
-def lowest_ask(book) -> float | None:
-    """Return the lowest valid positive-size ask, or None for an empty book."""
+def valid_prices(levels) -> list[float]:
+    """Prices of the order-book levels with a price in (0, 1] and a positive size; malformed levels are skipped."""
     prices = []
-    for ask in book.get("asks") or []:
+    for level in levels or []:
         try:
-            price = float(ask["price"])
-            if 0 < price <= 1 and float(ask["size"]) > 0:
+            price = float(level["price"])
+            if 0 < price <= 1 and float(level["size"]) > 0:
                 prices.append(price)
         except (KeyError, TypeError, ValueError):
             continue
-    return min(prices, default=None)
+    return prices
+
+
+def lowest_ask(book) -> float | None:
+    """Return the lowest valid positive-size ask, or None for an empty book."""
+    return min(valid_prices(book.get("asks")), default=None)
+
+
+def highest_bid(book) -> float | None:
+    """Return the highest valid positive-size bid, or None when nobody is bidding."""
+    return max(valid_prices(book.get("bids")), default=None)

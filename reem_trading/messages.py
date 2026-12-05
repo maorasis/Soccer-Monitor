@@ -5,7 +5,8 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from html import escape
 
 D = Decimal
-HALF_RULE_LIMIT = D('50')
+SAME_AMOUNT_LIMIT = D('50')  # bets up to this are copied 1:1
+LARGE_BET_FACTOR = D('0.8')  # larger bets are copied at this share
 
 
 def _zone():
@@ -49,7 +50,8 @@ def market(info):
 
 
 def sizing(source_cost, factor):
-    rule = 'same amount (up to $50)' if D(factor) == 1 else 'half (over $50)'
+    # A tier stored before a rule change keeps its own factor, so the text uses the order's factor.
+    rule = 'same amount (up to $50)' if D(factor) == 1 else f'{(D(factor) * 100).normalize():f}% (over $50)'
     return f'👤 Source bet: {usd(source_cost)} → {rule}'
 
 

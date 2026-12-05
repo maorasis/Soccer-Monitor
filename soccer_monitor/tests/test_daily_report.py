@@ -229,9 +229,9 @@ class DailyReportTests(unittest.TestCase):
         self.assertTrue(text.endswith(
             "\n\n━━━━━━━━━━━━━━━━\n📊 <b>Last 7 days</b>\n"
             "Wins: 67% (2/3)\n"
-            "Lines: U5.5 100% (1/1) · U6.5 50% (1/2)\n\n"
+            "• U5.5 100% (1/1)\n• U6.5 50% (1/2)\n\n"
             "💲 <b>Wins by alert price</b> (7 days)\n"
-            "&lt;82¢ 100% (1/1) · 85–87¢ 50% (1/2)"), text)  # escaped for Telegram HTML
+            "• &lt;82¢ 100% (1/1)\n• 85–87¢ 50% (1/2)"), text)  # escaped for Telegram HTML
         self.assertNotIn("c-old", api.requested)
 
 
@@ -261,7 +261,7 @@ class DailyReportTests(unittest.TestCase):
         text = sender.await_args.args[0]
         self.assertIn("19:00 U5.5 @ 80¢ → ✅ +20¢ · 🔁×3\n", text)
         self.assertIn("Wins: 50% (1/2)", text)
-        self.assertIn("Lines: U5.5 100% (1/1) · U6.5 0% (0/1)", text)
+        self.assertIn("Wins: 50% (1/2)\n• U5.5 100% (1/1)\n• U6.5 0% (0/1)\n", text)
 
     def test_follow_up_after_midnight_stays_with_the_first_alert(self):
         zone = daily_report.ZoneInfo(self.config.monitor_timezone)

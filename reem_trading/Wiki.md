@@ -142,6 +142,7 @@ uv run --frozen python copy_bot.py --live # go live
 
 - 🚚 **Moving servers:** stop the old instance → copy the database **with its sidecar files** → run only one live instance.
 - 🔁 **Restart:** keeps pending activity and the Pause state. A normal unpaused stop tries to cancel the copied sell orders. Check Polymarket after a crash.
+- 🚀 **Deploys need no Pause:** the deploy restarts Reem only when its code changed. It sends `SIGUSR1`: Reem finishes its check, exits **keeping its open orders**, and restarts on the new code (🔄 **Upgraded**). Down only for the pull.
 
 ## 🧰 Troubleshooting
 

@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Redeploy the soccer and SMA bots on the Oracle server from origin/main.
+# Redeploy the bots on the Oracle server from origin/main.
 #
 # Runs ON the server as ubuntu. A copy lives at /home/ubuntu/bin/soccer-deploy: the
 # "Deploy to Oracle" GitHub workflow logs in with a key that can run only that command
 # (authorized_keys "restrict,command=..."; see scripts/setup_deploy_access.sh), and each
 # deploy refreshes the copy from the new code. It can also be run by hand on the server.
-# Same steps as ORACLE_RELOAD.md section 3, plus checks so it can run unattended:
+# Same steps as ORACLE_RELOAD.md sections 3 and 4, plus checks so it can run unattended:
 #   - stops before any change if tracked files have local edits or the update is not a
 #     fast-forward;
-#   - Reem (ORACLE_RELOAD.md section 4): if reem_trading is running it must already be paused
-#     from Telegram (read-only check of its saved pause flag), else nothing changes. It is
-#     then stopped with the other bots, updated, and started again still paused;
+#   - soccer_monitor and sma_crossover_bot are always restarted on the new code;
+#   - reem_trading, if running, is restarted only when its own code changed, and needs no
+#     /pause: it gets SIGUSR1 ("restart for an upgrade"), finishes its cycle and exits
+#     without cancelling its open orders, which the new code keeps managing. It is stopped
+#     last and started first, so it is down only for the pull. Running code older than
+#     that signal still needs /pause (read-only check of its saved pause flag);
 #   - runs the soccer (and Reem) tests on the new code before any bot is stopped;
 #   - never resets, cleans or stashes, never reads .env, and only reads Reem's pause flag.
 # Starts by switching to main's version of this script if it differs from the server copy.
@@ -23,8 +26,13 @@ CHECK=${DEPLOY_CHECK:-/home/ubuntu/deploy-check}
 SELF=${DEPLOY_SELF:-/home/ubuntu/bin/soccer-deploy}
 SERVICES=(soccer_monitor sma_crossover_bot)
 REEM_SERVICE=reem_trading
+REEM_STOP_SECONDS=150   # the service allows 120 s (TimeoutStopSec)
+# Files under reem_trading/ that the running bot doesn't use: changing only these doesn't restart it.
+REEM_CODE=(reem_trading ':(exclude)reem_trading/*.md' ':(exclude)reem_trading/tests'
+           ':(exclude)reem_trading/scripts' ':(exclude)reem_trading/.env.example')
 
 step() { printf '\n==> %s\n' "$*"; }
+stop() { echo "STOP: $2"; exit "$1"; }
 
 # Reem's saved pause flag ("1" = paused), read-only. Empty if it can't be read.
 reem_paused() {
@@ -43,7 +51,22 @@ find_uv() {
     done
     return 1
 }
-stop() { echo "STOP: $2"; exit "$1"; }
+
+# Stop Reem without cancelling its open orders: SIGUSR1 when its running code handles it,
+# else a plain stop, which keeps the orders only because it is paused (checked in preflight).
+stop_reem() {
+    if [ "$reem_mode" = signal ]; then
+        sudo systemctl kill --kill-who=main --signal=SIGUSR1 "$REEM_SERVICE"
+        local waited=0
+        while systemctl is-active --quiet "$REEM_SERVICE" && [ "$waited" -lt "$REEM_STOP_SECONDS" ]; do
+            sleep 2; waited=$((waited + 2))
+        done
+        # Already flagged to keep its orders: a stop after the signal changes nothing about them.
+        if systemctl is-active --quiet "$REEM_SERVICE"; then sudo systemctl stop "$REEM_SERVICE"; fi
+    else
+        sudo systemctl stop "$REEM_SERVICE"
+    fi
+}
 
 # Wrapped in a function: bash reads all of it before running, so neither a command that
 # reads stdin nor the self-update below can change what runs midway.
@@ -71,23 +94,31 @@ main() {
     fi
     untracked=$(git status --porcelain | grep '^??' || true)
     [ -z "$untracked" ] || printf 'Untracked files (left alone):\n%s\n' "$untracked"
-    reem=0
-    if systemctl is-active --quiet "$REEM_SERVICE"; then
-        [ "$(reem_paused)" = 1 ] \
-            || stop 2 "reem_trading is running and not paused. Send /pause to Reem's bot, wait for the reply, then deploy again."
-        echo "reem_trading is running and paused: it will be stopped, updated and started again, still paused."
-        reem=1
-    fi
     before=$(git rev-parse --short HEAD)
     target=$(git rev-parse --short FETCH_HEAD)
     echo "Running: $before   main: $target"
     git merge-base --is-ancestor HEAD FETCH_HEAD || stop 2 "main is not a fast-forward of the server checkout."
     if [ "$before" = "$target" ]; then
-        systemctl is-active "${SERVICES[@]}" || true
+        systemctl is-active "${SERVICES[@]}" "$REEM_SERVICE" || true
         echo "Already up to date. Nothing to deploy."
         exit 0
     fi
     git log --oneline --no-merges -20 HEAD..FETCH_HEAD
+
+    reem=0 reem_mode=
+    if systemctl is-active --quiet "$REEM_SERVICE"; then
+        if git diff --quiet HEAD FETCH_HEAD -- "${REEM_CODE[@]}"; then
+            echo "Reem's code is unchanged: reem_trading keeps running, untouched."
+        elif grep -q SIGUSR1 reem_trading/copy_bot.py; then  # the running code (checkout = HEAD)
+            reem=1 reem_mode=signal
+            echo "Reem's code changed: reem_trading will restart on it, keeping its open orders (no /pause needed)."
+        elif [ "$(reem_paused)" = 1 ]; then
+            reem=1 reem_mode=paused
+            echo "Reem's code changed and it is paused: it will restart on the new code, still paused."
+        else
+            stop 2 "Reem's code changed and its running version can't restart without cancelling its orders. Send /pause to Reem's bot this one time, then deploy again."
+        fi
+    fi
 
     step "Test the new code (live bots still running)"
     git worktree remove --force "$CHECK" 2>/dev/null || true
@@ -112,40 +143,43 @@ main() {
             (cd "$CHECK/reem_trading" && "$REPO/reem_trading/.venv/bin/python" -m unittest discover -s tests 2>&1 | tail -4) \
                 || stop 3 "Reem tests failed. Nothing was changed."
         fi
-        services=("$REEM_SERVICE" "${SERVICES[@]}")
-    else
-        services=("${SERVICES[@]}")
     fi
 
-    step "Stop ${services[*]} (each can take up to ~2 min)"
-    sudo systemctl stop "${services[@]}"
+    step "Stop ${SERVICES[*]} (soccer_monitor can take ~90 s)"
+    sudo systemctl stop "${SERVICES[@]}"
+    if [ "$reem" = 1 ]; then
+        step "Stop $REEM_SERVICE ($reem_mode: open orders stay on Polymarket)"
+        stop_reem
+    fi
 
     step "Update"
     if ! git pull --ff-only --quiet origin main; then
-        sudo systemctl start "${SERVICES[@]}"
         [ "$reem" = 0 ] || sudo systemctl start "$REEM_SERVICE"
+        sudo systemctl start "${SERVICES[@]}"
         stop 4 "git pull failed. The old code was restarted."
     fi
     if [ -d "$(dirname "$SELF")" ] && [ -f scripts/deploy_oracle.sh ]; then  # refresh the copy the deploy key runs (atomic rename)
         cp "$REPO/scripts/deploy_oracle.sh" "$SELF.new" && chmod 755 "$SELF.new" && mv "$SELF.new" "$SELF"
     fi
-    "$REPO/venv/bin/python" -m pip install -q -r requirements.txt \
-        || stop 4 "dependency install failed. Services left stopped (ORACLE_RELOAD.md section 6)."
-    sudo install -m 644 soccer_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
-    if [ "$reem" = 1 ]; then
+    reem_note=
+    if [ "$reem" = 1 ]; then  # Reem first: it doesn't use the soccer environment, so it's back right away
         sudo install -m 644 reem_trading/reem_trading.service /etc/systemd/system/
+        sudo systemctl daemon-reload
         if [ "$reem_deps_changed" = 1 ] && ! (cd reem_trading && "$uv" sync --frozen --quiet); then
-            sudo systemctl daemon-reload
-            sudo systemctl start "${SERVICES[@]}"
-            stop 4 "Reem's dependency sync failed. Soccer and SMA were started; reem_trading is left stopped."
+            reem_note="Reem's dependency sync failed; it was started anyway. Check it in Telegram and the log."
         fi
+        sudo systemctl start "$REEM_SERVICE"
     fi
+    "$REPO/venv/bin/python" -m pip install -q -r requirements.txt \
+        || stop 4 "dependency install failed. Soccer and SMA left stopped (ORACLE_RELOAD.md section 6)."
+    sudo install -m 644 soccer_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
     sudo systemctl daemon-reload
 
     step "Start and verify"
     sudo systemctl start "${SERVICES[@]}"
-    [ "$reem" = 0 ] || sudo systemctl start "$REEM_SERVICE"
     sleep 20
+    services=("${SERVICES[@]}")
+    [ "$reem" = 0 ] || services+=("$REEM_SERVICE")
     failed=0
     for service in "${services[@]}"; do
         state=$(systemctl is-active "$service" || true)
@@ -155,12 +189,16 @@ main() {
     journal=(-u soccer_monitor -u sma_crossover_bot)
     [ "$reem" = 0 ] || journal+=(-u "$REEM_SERVICE")
     sudo journalctl "${journal[@]}" --since "-3 min" --no-pager | tail -30
+    [ -z "$reem_note" ] || echo "WARNING: $reem_note"
     [ "$failed" = 0 ] || stop 5 "a service is not running. Check: sudo journalctl -u SERVICE -n 80"
     echo
     echo "DEPLOYED $before -> $(git rev-parse --short HEAD)"
     if [ "$reem" = 1 ]; then
-        echo "Reem's bot is running again and still paused (saved flag: $(reem_paused))."
-        echo "Check /status in Telegram, then send /resume confirm when ready."
+        if [ "$(reem_paused)" = 1 ]; then
+            echo "Reem's bot restarted on the new code and is paused. Check /status, then send /resume confirm when ready."
+        else
+            echo "Reem's bot restarted on the new code and is copying again; its open orders were kept."
+        fi
     fi
 }
 

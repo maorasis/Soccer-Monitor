@@ -12,4 +12,4 @@ Soccer and SMA dependencies remain shared: `pyproject.toml`, `uv.lock`, and the 
 
 Put each bot's `.env` and runtime state in its own folder. See the [soccer deployment guide](soccer_monitor/oracle_daemon_guide.md) before updating an existing server: its working directories and local-state locations have changed.
 
-For updates after a GitHub push, follow the [Oracle Cloud reload guide](ORACLE_RELOAD.md). It covers the initial manually copied deployment, routine soccer/SMA updates, and paused Reem updates.
+For updates after a GitHub push, follow the [Oracle Cloud reload guide](ORACLE_RELOAD.md). It covers the initial manually copied deployment, routine soccer/SMA updates, and Reem updates (the automatic deploy restarts Reem without a pause).

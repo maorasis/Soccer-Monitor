@@ -326,17 +326,24 @@ class Store:
         return list(self.db.execute('SELECT * FROM operations ORDER BY id'))
     def owned(self):
         return {r['follower_id'] for r in self.operations() if r['follower_id']}
-    def ingest(self, fills, describe=None):
-        owned = self.owned()
+    def ingest(self, fills, describe=None, owned=None):
+        """Record Reem's new fills of orders the bot sent, with a notice for each.
+
+        Most fills in the read window were recorded on an earlier poll; they are skipped before
+        their message is built, since building it can look the market up on Polymarket.
+        """
+        owned = self.owned() if owned is None else owned
         with self.db:
             for fill in fills:
-                if fill.order_id in owned:
-                    # The text is built before inserting, so a SELL's result uses the buy cost before this sale.
-                    text = describe(fill) if describe else f'Confirmed fill: {fill.side} {fill.shares} shares at ${fill.price} per share.'
-                    inserted = self.db.execute('INSERT OR IGNORE INTO fills (id,order_id,asset,side,shares,price) VALUES (?,?,?,?,?,?)',
-                                               (fill.id, fill.order_id, fill.asset, fill.side, str(fill.shares), str(fill.price))).rowcount
-                    if inserted:
-                        self.notice('fill:' + fill.id, text)
+                if fill.order_id not in owned:
+                    continue
+                if self.db.execute('SELECT 1 FROM fills WHERE id=?', (fill.id,)).fetchone():
+                    continue
+                # The text is built before inserting, so a SELL's result uses the buy cost before this sale.
+                text = describe(fill) if describe else f'Confirmed fill: {fill.side} {fill.shares} shares at ${fill.price} per share.'
+                self.db.execute('INSERT OR IGNORE INTO fills (id,order_id,asset,side,shares,price) VALUES (?,?,?,?,?,?)',
+                                (fill.id, fill.order_id, fill.asset, fill.side, str(fill.shares), str(fill.price)))
+                self.notice('fill:' + fill.id, text)
     def inventory(self, asset):
         return sum((D(r['shares']) * (1 if r['side'] == 'BUY' else -1)
                     for r in self.db.execute('SELECT side,shares FROM fills WHERE asset=?', (asset,))), ZERO)
@@ -654,31 +661,36 @@ class CopyBot:
                 self.store.notice(f'resolved:{operation["id"]}', messages.send_resolved(info, intent['side'], False))
                 logger.info('Operation %s was not placed', operation['id'])
     def retire(self, operations):
-        """Stop tracking mirrors that are no longer open on Polymarket (filled, expired, or cancelled by Reem)."""
+        """Stop tracking mirrors that are no longer open on Polymarket (filled, expired, or cancelled by Reem).
+
+        Returns whether any operation changed, so the caller reads the table again only then.
+        """
         active = [r for r in operations if r['active']]
         open_ids = self.broker.open_order_ids() if active else None
         if open_ids is None:
-            return
+            return False
+        changed = False
         for operation in active:
             if operation['follower_id'] in open_ids:
                 continue
             status = self.broker.order_status(operation['follower_id'])
             if status in ('LIVE', 'DELAYED'):
                 continue  # Not in the open-order list yet.
+            changed = True
             with self.store.db:
                 self.store.db.execute('UPDATE operations SET active=0, error=? WHERE id=?',
                                       ('filled' if status == 'MATCHED' else 'closed on Polymarket', operation['id']))
                 if status != 'MATCHED':  # Fills are reported separately.
                     asset = json.loads(operation['intent'])['asset_id']
                     self.store.notice(f'mirror-closed:{operation["id"]}', messages.mirror_closed(self.info(asset)))
+        return changed
     def reconcile(self, operations):
         """Wait for Reem's own fills to settle; report failed or unfilled orders once instead of stopping."""
-        closed = {r['follower_id'] for r in operations
-                  if r['follower_id'] and not r['active'] and json.loads(r['intent'])['kind'] == 'limit'}
         unreconciled = {r['follower_id'] for r in operations if r['follower_id'] and not r['reconciled']}
         done, problems = set(), []
-        pending = self.broker.unsettled(unreconciled, closed, done, problems)
-        sides = {r['follower_id']: json.loads(r['intent']) for r in operations if r['follower_id']}
+        pending = self.broker.unsettled(unreconciled, done, problems)
+        # Decoded only when there is something to report, which is rare.
+        sides = {r['follower_id']: json.loads(r['intent']) for r in operations if r['follower_id']} if problems else {}
         with self.store.db:
             for order_id in done:
                 self.store.db.execute('UPDATE operations SET reconciled=1 WHERE follower_id=?', (order_id,))
@@ -702,17 +714,18 @@ class CopyBot:
         """One copy pass. `refreshed` means the caller has just read and stored Reem's fills and orders."""
         if self.store.paused:
             return
-        own = self.store.owned()
-        if not refreshed:
-            self.store.ingest(self.broker.fills(self.store.started), self.describe)
+        # Read once; ingest only adds fills, so it doesn't change the operations.
         operations = self.store.operations()
+        own = {r['follower_id'] for r in operations if r['follower_id']}
+        if not refreshed:
+            self.store.ingest(self.broker.fills(self.store.started), self.describe, own)
         pending = [r for r in operations if r['state'] == 'pending']
         if pending:
             for operation in pending:
                 self.resolve(operation, own)
             return  # Refresh everything before trading again.
-        self.retire(operations)
-        operations = self.store.operations()
+        if self.retire(operations):
+            operations = self.store.operations()
         rejected_sources = {r['source_order'] for r in operations if r['state'] == 'rejected' and r['source_order']}
         # A mirror that already ran (filled, or closed on Polymarket) is not placed again for the same source order.
         mirrored = {(r['source_order'], r['fingerprint']) for r in operations if r['state'] == 'accepted' and r['source_order']
@@ -881,19 +894,28 @@ class PolymarketBroker:
         cash = valid_cash(self.cash_reader())
         value = positions_value(self.public, self.wallet)
         return SimpleNamespace(cash=cash - self.buy_reserved(), equity=cash + value)
-    def unsettled(self, owned, closed=frozenset(), done=None, problems=None):
+    def unsettled(self, owned, done=None, problems=None):
         """True while any of `owned` still has unsettled fills. Fully settled orders are added to `done` so they are
         not looked up again; failed settlements and unfilled market orders are reported in `problems` instead of
-        stopping. `closed` holds follower limit orders this bot already cancelled."""
+        stopping."""
         from polymarket.errors import RequestRejectedError
         done = set() if done is None else done
         problems = [] if problems is None else problems
         pending = False
+        # This cycle's open-order list (GET /data/orders). It holds the same OpenOrder fields as get_order.
+        listed = {o.id: o for o in self._orders}
         for order_id in owned:
             legs = own_legs(self._trades, self.wallet, order_id)
             if any(status == 'FAILED' for status, _ in legs):
                 problems.append(('failed', order_id))
             open_legs = any(status not in FINAL_TRADE_STATES for status, _ in legs)
+            resolved = sum((size for status, size in legs if status in FINAL_TRADE_STATES), ZERO)
+            resting = listed.get(order_id)
+            if (resting is not None and not open_legs and str(resting.status).upper() == 'LIVE'
+                    and resting.size_matched <= resolved):
+                # Still resting with nothing matched beyond its settled legs: get_order would only say the same
+                # (not settling, not finished), so a mirror resting for days costs no request per cycle.
+                continue
             try:
                 order = self.client.get_order(order_id=order_id)
             except RequestRejectedError as exc:
@@ -908,7 +930,6 @@ class PolymarketBroker:
                 if exc.status in (401, 403):
                     raise Halt(f'Polymarket refused reading follower order {order_id}; check the credentials') from exc
                 raise Retry(f'Cannot read follower order {order_id} (HTTP {exc.status})') from exc
-            resolved = sum((size for status, size in legs if status in FINAL_TRADE_STATES), ZERO)
             status = str(order.status).upper()
             # A resting (LIVE) limit order is not "settling": only matched shares that haven't settled are.
             waiting = open_legs or status == 'DELAYED' or order.size_matched > resolved
@@ -1294,9 +1315,9 @@ def main():
                         orders = source_reader.orders()
                         # The source's share balances are read from the chain only for a sell order about to be mirrored.
                         source = SimpleNamespace(positions=Balances(source_balance))
-                        broker.fills(follower_start)
+                        follower_fills = broker.fills(follower_start)
                         history.read(raw_trades, broker._trades, full)
-                        store.ingest(source_fills(broker._trades, follower_wallet), bot.describe)
+                        store.ingest(follower_fills, bot.describe)
                         pending_source = any(t.status not in FINAL_TRADE_STATES for t in raw_trades)
                         ready_for_copy = not store.paused
                         if not pending_source and ready_for_copy:

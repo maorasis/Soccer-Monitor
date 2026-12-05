@@ -100,7 +100,7 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 ```
 
 - 💰 **The ¢ after the result:** Under won = 100¢ − ask, sale at 🎯 = 🎯 − ask, loss = −ask. There's no daily P&L total.
-- 📊 **Bottom of the report:** 7-day win rate overall and per line, plus win rate by alerted price (<82¢ / 82–84¢ / 85–87¢ / 88¢+).
+- 📊 **Bottom of the report:** 7-day win rate overall, then each line and each alerted price range (<82¢ / 82–84¢ / 85–87¢ / 88¢+) on its own row.
 - ⚠️ Bids are checked every 15 s, so a very short spike can be missed.
 - 📴 Toggle it in Settings. While the report is off, alerts are still logged, but reports aren't sent later.
 

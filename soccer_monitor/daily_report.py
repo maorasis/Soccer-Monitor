@@ -321,10 +321,11 @@ def stats_lines(history: list[dict]) -> list[str]:
         STATS_SEPARATOR,  # same ━ as the league headings, set apart from the match list
         f"📊 <b>Last {STATS_DAYS} days</b>",
         f"Wins: {_rate(decided)}",
-        "Lines: " + " · ".join(f"{line} {_rate(group)}" for line, group in by_line.items()),
+        "Lines:",
+        *(f"• {line} {_rate(group)}" for line, group in by_line.items()),  # one row per line
         "",
         f"💲 <b>Wins by alert price</b> ({STATS_DAYS} days)",
-        " · ".join(f"{html.escape(label)} {_rate(group)}" for label, group in by_ask.items()),
+        *(f"• {html.escape(label)} {_rate(group)}" for label, group in by_ask.items()),
     ]
 
 

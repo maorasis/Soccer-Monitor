@@ -15,6 +15,25 @@ A push updates GitHub; the Oracle server needs a pull and a service restart to r
 The soccer and SMA services use the root **`venv/`**. Reem uses **`reem_trading/.venv/`**.
 The root `.venv/` that `uv` uses locally is different from the server's `venv/`.
 
+## ⚡ Automatic deploy (soccer + SMA)
+
+Section 3 as one command, without SSH from your computer: **Actions → Deploy to Oracle → Run workflow** (or ask Claude to redeploy).
+
+- 🧪 Tests the new code **before** stopping the bots. Fails → nothing changes.
+- 🛑 Stops before any change if the server checkout has local edits, `main` isn't a fast-forward, or `reem_trading` is running.
+- 🔁 Pull fails → the old code is restarted. Dependency install fails → services stay stopped (section 6).
+- 🔒 The workflow's key can run **only** `/home/ubuntu/bin/soccer-deploy` (a copy of [`scripts/deploy_oracle.sh`](scripts/deploy_oracle.sh), refreshed on each deploy). No shell, no port forwarding.
+- On the server, `~/bin/soccer-deploy` runs the same steps by hand.
+
+**One-time setup** (on your computer, from a checkout of this repo):
+
+```bash
+scripts/setup_deploy_access.sh        # uses the polymarket-new shortcut
+```
+
+It creates a dedicated key (`~/.ssh/soccer_monitor_deploy`), installs the deploy command and the restricted key on the server, and saves the GitHub secrets `ORACLE_SSH_KEY` and `ORACLE_KNOWN_HOSTS` (with `gh`, or prints how to add them). It deploys nothing.
+To revoke: delete the `restrict,command=` line from `~/.ssh/authorized_keys` on the server.
+
 ## 1. 💻 Connect from your computer
 
 1. Open a terminal on your computer.

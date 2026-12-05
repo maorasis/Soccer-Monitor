@@ -1,7 +1,7 @@
 # Football_Under_Monitor
 
-For maintainers, see the [developer documentation](docs/README.md), including
-helper scripts.
+The [wiki](wiki/Home.md) is the source of truth for the user guide and, at its end, the
+internals for maintainers.
 
 `live_under_monitor.py` polls Polymarket every 15 seconds during its configured daily window, which defaults to 14:00 up to 23:00 Israel local time. It looks for the lowest ask, the cheapest offer to sell, on these full-game Under markets in live matches from the enabled leagues.
 
@@ -11,7 +11,7 @@ helper scripts.
 | Under 6.5 goals | 85¢ |
 | Under 7.5 goals | 85¢ |
 
-The first poll at or below the limit triggers a Telegram alert. Tap **Rearm in 15 min** to allow one follow-up for that exact line. After the delay, the first scheduled poll that finds the market still live and at or below your current limit sends the follow-up. Use **Alert Cooldown** in the bot menu to change the delay shown on future alerts.
+The first poll at or below the limit triggers a Telegram alert. Tap **🔁 Rearm in 15 min** to allow one follow-up for that exact line; the button turns green and shows when the line can alert again. After the delay, the first scheduled poll that finds the market still live and at or below your current limit sends the follow-up. Use **Edit Cooldown** in Settings to change the delay shown on future alerts. The daily report lists a rearmed market once, marked 🔁×N.
 
 **Live Markets** fetches markets and asks when you open the view or change pages. Keep the SQLite alert history file when moving the service to a new host so scheduled rearms survive the move.
 
@@ -74,9 +74,9 @@ For `systemd` deployment on an Oracle Cloud VM, see
 [`oracle_daemon_guide.md`](oracle_daemon_guide.md) for provisioning, service installation, log
 access, and day-to-day operations.
 
-## Wiki source
+## Wiki
 
-The [wiki page](wiki/Home.md) contains the consolidated soccer monitor guide, prepared for a future update. To publish it, paste its contents into the GitHub wiki Home page, or copy `Home.md` into a checkout of `https://github.com/maorasis/Soccer-Monitor.wiki.git` and commit and push there. Existing published wiki pages must be deleted separately if you want Home to be the only page. The local content was based on wiki commit `3462cb9`.
+[`wiki/Home.md`](wiki/Home.md) is the source of truth: update it together with the code. The GitHub wiki is a published copy of it, in two pages: everything above **Internals** goes to the wiki's **Home** page, and the **Internals** section goes to its **Soccer-Monitors** page. Paste them in the wiki's editor, or commit them to a checkout of `https://github.com/maorasis/Soccer-Monitor.wiki.git`.
 
 ## Tests and helper scripts
 
@@ -87,3 +87,5 @@ uv run python -m unittest
 ```
 
 They run offline and send no messages. GitHub Actions runs them on every push and pull request.
+
+The helper script in [`scripts/`](scripts/) is described in the wiki's Internals section.

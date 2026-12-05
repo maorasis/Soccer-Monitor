@@ -50,10 +50,15 @@ Enter limits in **cents**, above 0 and up to 100: `80` = 80¢, `85.5` = 85.5¢.
 
 ## 🔁 Rearm
 
-Tap **Rearm in 15 min** on an alert to get **one** follow-up for that market:
+Tap the blue **🔁 Rearm in 15 min** button on an alert to get **one** follow-up for that market.
 
-- ⏳ The countdown starts when you tap. Tapping again doesn't reset it.
+| Before tap | After tap |
+| --- | --- |
+| 🔵 `🔁 Rearm in 15 min` | 🟢 `✅ Rearmed · alerts again from 18:15` |
+
+- ⏳ The countdown starts when you tap. Tapping the green button again only repeats the time.
 - 🔔 After it ends, the first poll where the market is live and **≤ limit** sends the follow-up, which has its own rearm button.
+- 📋 In the daily report the market stays **one line**, marked `🔁×2` ([see below](#-daily-report)).
 - 💾 Survives restarts (`live_under_alerts.sqlite3`).
 - Changing the delay (Settings → **Edit Cooldown**, 2–1,440 min) affects future alerts only.
 
@@ -69,7 +74,9 @@ Tap **Rearm in 15 min** on an alert to get **one** follow-up for that market:
 
 At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 
-**📋 Layout:** alerts grouped by league → match. One line per alert: time, line, ask, result.
+**📋 Layout:** alerts grouped by league → match. **One line per market**: time, line, ask, result.
+
+- 🔁 **Rearmed market:** still one line, with the first alert's time and ask. `🔁×N` = alerts it sent. Counts once in the stats.
 
 **🏁 Results:**
 
@@ -80,6 +87,7 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 | ⏳ | Pending: no result yet |
 | 🎯 N¢ (+M min) | Best possible sell price in the 92–95¢ window, and minutes from the alert until the bid reached it |
 | ✗ | A pending alert that hasn't reached 92¢ yet |
+| 🔁×N | Rearmed: N alerts for this market, shown as one line |
 
 *Examples:*
 
@@ -88,6 +96,7 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 20:05 U6.5 @ 85¢ → ✅ +15¢                      Under won
 21:10 U5.5 @ 80¢ → ❌ -80¢                      went Over, never reached 92¢
 22:30 U7.5 @ 84¢ → ⏳ · ✗                       still pending
+19:05 U6.5 @ 85¢ → ✅ +8¢ · 🎯 93¢ (+35 min) · 🔁×2   rearmed, alerted twice → one line
 ```
 
 - 💰 **The ¢ after the result:** Under won = 100¢ − ask, sale at 🎯 = 🎯 − ask, loss = −ask. There's no daily P&L total.
@@ -135,13 +144,24 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 
 1. Gamma → live events in enabled leagues, ≤ 4 h since kickoff, supported Under lines.
 2. CLOB → order books in batches of 100 → lowest valid ask.
-3. Ask ≤ limit → claim the token in SQLite → send.
+3. Ask ≤ limit → claim the token in SQLite → send with a blue Rearm button (`style: primary`). A tap turns it green (`style: success`).
 4. Send failed → the claim is released for a retry. Result uncertain → the claim is kept (no duplicates).
 
 **🗓 Report flow**
 
 - From 09:00, results come from CLOB by `conditionId`. Failed lookups retry until 10:00, then show as ⏳.
-- Every poll raises `peak_bid` for alerts from the last 6 h, and sets `target_at` the first time the bid is ≥ 92¢.
+- Every poll raises `peak_bid` for alerts from the last 6 h, and sets `target_at` the first time the bid is ≥ 92¢. Only tokens with such an alert are written.
+- 🔁 Each rearm follow-up is its own `alert_log` row. `alerts_for_day` merges rows per token: first row's time and ask, best `peak_bid`, earliest `target_at`. A follow-up after midnight stays with its first day. An outcome is written to every row of the token.
+
+**🔐 Control panel and errors**
+
+- Messages and button presses are accepted only from `TELEGRAM_CHAT_ID`. The panel refuses to start if it is missing or invalid.
+- `ApiHealth` records the calls the daemon already makes. **Status** never probes a service.
+- ERROR logs are sent to Telegram, at most once per hour per code location. An API that keeps failing for 30 min sends one alert. A failure to send to Telegram is never reported through Telegram.
+
+**🧰 Helper script**
+
+- [`fetch_and_plot_trades.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/scripts/fetch_and_plot_trades.py): fetches a market's price history and writes a CSV and a plot to the working directory. ⚠️ It calls external services and writes files, so check its constants first. The `1 - price` series is calculated, not fetched.
 
 **🧪 Tests and deployment**
 

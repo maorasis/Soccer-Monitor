@@ -8,9 +8,17 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import bot_ui
+from aiogram.exceptions import TelegramBadRequest
 from config_manager import RuntimeConfig
-from live_under_monitor import ApiHealth, UnderMarket, poll_once, prepare_alert_history
+from live_under_monitor import ApiHealth, UnderMarket, fetch_ui_markets, poll_once, prepare_alert_history
 from tests.test_live_under_monitor import MarketAPI, NOW
+
+
+class FrozenClock(datetime):
+    """datetime whose now() is the test's NOW."""
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
 
 
 class BotFeatureTests(unittest.TestCase):
@@ -28,7 +36,8 @@ class BotFeatureTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def callback(self, data):
-        return SimpleNamespace(data=data, message=SimpleNamespace(edit_text=AsyncMock()), answer=AsyncMock())
+        message = SimpleNamespace(edit_text=AsyncMock(), edit_reply_markup=AsyncMock())
+        return SimpleNamespace(data=data, message=message, answer=AsyncMock())
 
     def test_settings_actions_are_reachable_from_the_settings_submenu(self):
         actions = ["menu_schedule", "edit_alert_cooldown", "toggle_daily_report", "toggle_fair_value", "test_notification"]
@@ -75,12 +84,14 @@ class BotFeatureTests(unittest.TestCase):
         self.assertIn("Under 5.5: 75¢ ✏️", text)
         self.assertIn("Under 6.5: 85¢", text)
 
-    def test_snapshot_records_poll_and_live_view_uses_current_limit(self):
-        snapshot = {}
-        with sqlite3.connect(":memory:") as db:
-            prepare_alert_history(db)
-            asyncio.run(poll_once(MarketAPI(), self.config, db, AsyncMock(return_value=True), ApiHealth(), NOW, snapshot))
+    def test_live_view_fetches_current_markets_and_uses_current_limit(self):
+        # fetch_ui_markets is what the Live Markets screen calls on every open or page change.
+        with patch("live_under_monitor.datetime", FrozenClock):
+            snapshot = asyncio.run(fetch_ui_markets(MarketAPI(), self.config, ApiHealth()))
         self.assertEqual(snapshot["at"], NOW)
+        # Only the live, open, full-game lines of enabled leagues; a market without asks is kept with no price.
+        self.assertEqual(sorted(((market.line, price) for market, price in snapshot["markets"]), key=str),
+                         sorted([(5.5, .80), (6.5, .85), (7.5, .851), (5.5, None), (7.5, .86)], key=str))
         bot_ui.market_fetcher = AsyncMock(return_value=snapshot)
         self.config.set_under_threshold("Premier League", 5.5, .81)
         callback = self.callback("live_markets:0")
@@ -148,6 +159,42 @@ class BotFeatureTests(unittest.TestCase):
             asyncio.run(bot_ui.cb_rearm_alert(callback))
         self.assertEqual(rearm.call_args.args[0], button_id)
         self.assertIn("15 minutes", callback.answer.await_args.args[0])
+
+    def test_rearm_turns_the_button_green_with_the_time_it_can_alert_again(self):
+        self.config.monitor_timezone = "UTC"
+        now = datetime(2026, 5, 1, 18, 0, tzinfo=timezone.utc)
+        callback = self.callback(f"rearm_alert:{'a' * 32}")
+        with patch.object(bot_ui, "rearm_alert", return_value=15), patch.object(bot_ui, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            asyncio.run(bot_ui.cb_rearm_alert(callback))
+        markup = callback.message.edit_reply_markup.await_args.kwargs["reply_markup"]
+        button = markup.inline_keyboard[0][0]
+        self.assertEqual(button.style, "success")
+        self.assertEqual(button.text, "✅ Rearmed · alerts again from 18:15")
+        self.assertEqual(button.callback_data, f"rearm_done:{int(now.timestamp()) + 900}")
+        self.assertIn("18:15", callback.answer.await_args.args[0])
+
+        # Tapping the green button only repeats the time; it rearms nothing.
+        done = self.callback(button.callback_data)
+        with patch.object(bot_ui, "rearm_alert") as rearm:
+            asyncio.run(bot_ui.cb_rearm_done(done))
+        rearm.assert_not_called()
+        self.assertIn("Already rearmed", done.answer.await_args.args[0])
+        self.assertIn("18:15", done.answer.await_args.args[0])
+
+    def test_rearm_still_confirms_when_the_button_cannot_be_edited(self):
+        callback = self.callback(f"rearm_alert:{'b' * 32}")
+        callback.message.edit_reply_markup.side_effect = TelegramBadRequest(method=None, message="message is not modified")
+        with patch.object(bot_ui, "rearm_alert", return_value=15):
+            asyncio.run(bot_ui.cb_rearm_alert(callback))
+        self.assertIn("15 minutes", callback.answer.await_args.args[0])
+
+    def test_failed_rearm_leaves_the_button_unchanged(self):
+        callback = self.callback(f"rearm_alert:{'c' * 32}")
+        with patch.object(bot_ui, "rearm_alert", return_value=None):
+            asyncio.run(bot_ui.cb_rearm_alert(callback))
+        callback.message.edit_reply_markup.assert_not_awaited()
+        self.assertIn("already rearmed or has been replaced", callback.answer.await_args.args[0])
 
     def test_test_notification_reports_delivery_outcomes(self):
         for result, expected in [(True, "sent"), (False, "failed"), (None, "uncertain")]:

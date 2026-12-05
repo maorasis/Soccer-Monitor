@@ -33,7 +33,7 @@ Open the bot's **private chat** → `/start`. Three buttons appear:
 | 🛑 **Stopped** | An error needs the host. **Resume can't clear it.** |
 | 📡 **Connection problem** | Telegram or Polymarket has been unreachable for over 1 minute. Trading waits. |
 
-- 🕒 Israel time (`REEM_TIMEZONE` changes it). The bot checks every ~2 s.
+- 🕒 Times are Israel time (`REEM_TIMEZONE` changes it). The bot checks every ~2 s.
 - 💰 Cash and Bets refresh every minute and after each trade.
 - 📋 Open orders includes orders placed outside the bot.
 
@@ -64,7 +64,7 @@ Source bought at 80¢  →  Reem pays up to 88¢
 Lowest ask is 90¢     →  skipped permanently + notice ⏭
 ```
 
-- The cap is also enforced in the signed order. Fees are extra.
+- 🔏 The cap is also enforced in the signed order. Fees are extra.
 
 ### 🔴 Sells
 
@@ -77,9 +77,9 @@ Source sells everything       →  Reem sells everything the bot manages
 
 ### 📋 Resting sell orders
 
-- New source sell orders are mirrored **at the same limit price**.
-- Edits, cancellations and expiries are followed.
-- Reem's order may fill at a different time from the source's.
+- 📌 New source sell orders are mirrored **at the same limit price**.
+- 🔄 Edits, cancellations and expiries are followed.
+- ⏱️ Reem's order may fill at a different time from the source's.
 
 ### 🚫 Not copied
 
@@ -100,7 +100,7 @@ Source sells everything       →  Reem sells everything the bot manages
 
 - 🔄 **Catches up** on everything missed while paused, at **today's price**.
   - *The source bought during the pause → after resuming, the bot buys at the current price (approval still needed outside sports).*
-- There's no "new activity only" option.
+- ➖ There's no "new activity only" option.
 - 🚫 **Never delete the database** to skip missed activity. The bot would lose track of what it manages.
 
 ## 🔔 Notifications

@@ -24,6 +24,15 @@ BUTTONS = {'📊 status': '/status', '⏸ pause': '/pause', '▶️ resume': '/r
 RESUME_CONFIRM = {'inline_keyboard': [[{'text': '▶️ Yes, resume', 'callback_data': 'resume:confirm'}]]}
 
 
+def telegram_result(response):
+    """The result of a Telegram Bot API call, raising on an HTTP error or a rejected request."""
+    response.raise_for_status()
+    payload = response.json()
+    if not payload.get('ok'):
+        raise ValueError('Telegram request rejected')
+    return payload['result']
+
+
 class Operator:
     def __init__(self, store, http, token, user_id):
         self.store, self.http = store, http
@@ -37,8 +46,6 @@ class Operator:
         self.last_check = None
         self.failed = False  # True once a connection alert was sent, until a check succeeds.
         self.failing_since = None
-        self.started = time.time()
-        self.last_contact = None
         self.last_reminder = 0
         self.telegram_down_since = None  # First failed Telegram poll of the current outage.
         self.telegram_alerted = False  # True once TELEGRAM_LOST was queued, until a poll succeeds.
@@ -51,13 +58,12 @@ class Operator:
         self.listen_offset = 0
 
     def get_updates(self, http, offset, wait):
-        response = http.post(f'https://api.telegram.org/bot{self.token}/getUpdates', timeout=wait + 5,
-                             json={'offset': offset, 'timeout': wait, 'allowed_updates': ['message', 'callback_query']})
-        response.raise_for_status()
-        payload = response.json()
-        if not payload.get('ok'):
-            raise ValueError('Telegram request rejected')
-        return payload['result']
+        return telegram_result(http.post(
+            f'https://api.telegram.org/bot{self.token}/getUpdates', timeout=wait + 5,
+            json={'offset': offset, 'timeout': wait, 'allowed_updates': ['message', 'callback_query']}))
+
+    def saved_offset(self):
+        return int(self.store.control('telegram_offset') or 0)
 
     def start_listener(self, http):
         """Wait for Reem's button presses in a background thread, with Telegram long polling.
@@ -68,8 +74,7 @@ class Operator:
         poll() on the main thread, and the next request (which confirms them to Telegram) waits
         until then, so a crash cannot lose a Pause.
         """
-        row = self.store.db.execute("SELECT value FROM controls WHERE name='telegram_offset'").fetchone()
-        self.listen_offset = int(row[0]) if row else 0
+        self.listen_offset = self.saved_offset()
         self.handled.set()
         # The first request answers at once, here, so the first poll() already knows whether Telegram is reachable.
         self._listen_once(http, 0)
@@ -115,19 +120,13 @@ class Operator:
                 elif (query and query.get('from', {}).get('id') == self.user_id
                       and query.get('message', {}).get('chat', {}).get('id') == self.user_id):
                     answer = self.button(query, update['update_id'])
-                self.store.db.execute("INSERT OR REPLACE INTO controls VALUES ('telegram_offset',?)",
-                                      (str(update['update_id'] + 1),))
+                self.store.set_control('telegram_offset', str(update['update_id'] + 1))
             if answer:
                 self.answer(query, answer)
 
     def api(self, method, **data):
         # Never log HTTP exception text: Telegram URLs contain the bot token.
-        response = self.http.post(f'https://api.telegram.org/bot{self.token}/{method}', json=data, timeout=5)
-        response.raise_for_status()
-        payload = response.json()
-        if not payload.get('ok'):
-            raise ValueError('Telegram request rejected')
-        return payload['result']
+        return telegram_result(self.http.post(f'https://api.telegram.org/bot{self.token}/{method}', json=data, timeout=5))
 
     def queue(self, key, text, markup=None):
         with self.store.db:
@@ -147,7 +146,7 @@ class Operator:
         markup = None
         if text == '/pause':
             with self.store.db:
-                self.store.db.execute("INSERT OR REPLACE INTO controls VALUES ('paused','1')")
+                self.store.set_control('paused', '1')
             reply = messages.PAUSED
         elif text == '/resume confirm':
             reply = self.resume()
@@ -166,7 +165,7 @@ class Operator:
         if self.error:
             return messages.RESUME_BLOCKED
         with self.store.db:
-            self.store.db.execute("INSERT OR REPLACE INTO controls VALUES ('paused','0')")
+            self.store.set_control('paused', '0')
         return messages.RESUMED
 
     def answer(self, query, text):
@@ -202,8 +201,7 @@ class Operator:
         """
         try:
             if self.listener is None:
-                row = self.store.db.execute("SELECT value FROM controls WHERE name='telegram_offset'").fetchone()
-                self.handle_updates(self.get_updates(self.http, int(row[0]) if row else 0, 0))
+                self.handle_updates(self.get_updates(self.http, self.saved_offset(), 0))
             else:
                 try:
                     updates = self.inbox.get_nowait()
@@ -214,8 +212,7 @@ class Operator:
                         self.handle_updates(updates)
                     finally:
                         # Requested next from what was saved, so anything not handled is fetched again.
-                        row = self.store.db.execute("SELECT value FROM controls WHERE name='telegram_offset'").fetchone()
-                        self.listen_offset = int(row[0]) if row else 0
+                        self.listen_offset = self.saved_offset()
                         self.handled.set()
                 if not self.listen_ok:
                     raise ConnectionError('Telegram listener requests are failing')
@@ -224,7 +221,6 @@ class Operator:
             self.telegram_alerted = False
             self.telegram_down_since = None
             self.online = True
-            self.last_contact = time.time()
             return True
         except Exception as exc:
             logger.warning('Telegram control unavailable (%s); no new trading actions', type(exc).__name__)

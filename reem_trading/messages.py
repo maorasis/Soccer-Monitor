@@ -203,9 +203,8 @@ def cancel_pending(info):
     return f'⏳ <b>Cancelling your sell order…</b>\n\n{market(info)}\n💬 Polymarket has not confirmed it yet; retrying.'
 
 
-def order_rejected(info, side, reason, continuing):
-    tail = 'Copying continues.' if continuing else 'Copying is stopped until the bot is checked.'
-    return f'⚠️ <b>Polymarket refused the {side.lower()} order</b>\n\n{market(info)}\n💬 {friendly(reason)}\n{tail}'
+def order_rejected(info, side, reason):
+    return f'⚠️ <b>Polymarket refused the {side.lower()} order</b>\n\n{market(info)}\n💬 {friendly(reason)}\nCopying continues.'
 
 
 # --- Bot state ----------------------------------------------------------------

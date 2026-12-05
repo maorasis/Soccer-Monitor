@@ -30,6 +30,7 @@ from config_manager import (
     UNDER_DEFAULT_THRESHOLDS,
 )
 from market_diagnostics import MarketDiagnostics
+from market_discovery import POLL_INTERVAL_SECONDS
 
 logger = logging.getLogger("BotUI")
 
@@ -38,7 +39,6 @@ config: RuntimeConfig = None
 # Set by start_bot_polling, like config.
 health: Any = None
 allowed_chat_id: Optional[int] = None
-market_snapshot: Any = None
 test_sender: Any = None
 market_fetcher: Callable[[], Awaitable[dict]] | None = None
 rearm_alert: Callable[[str, datetime], int | None] | None = None
@@ -187,7 +187,7 @@ async def cb_menu_status(callback: CallbackQuery):
     overrides = sum(len(prices) for prices in config.under_thresholds.values())
     hours = f"{config.monitor_start}–{config.monitor_end} ({config.monitor_timezone})"
     report = "on" if config.daily_report_enabled else "off"
-    text += (f"Polling: every 15 seconds, {hours}\nDefault limits: {defaults}\nCustom limits: {overrides}\n"
+    text += (f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}\nDefault limits: {defaults}\nCustom limits: {overrides}\n"
              f"Daily report: {report}")
     if health is not None:
         # Recorded from calls the daemon already makes; opening this menu probes nothing.
@@ -253,11 +253,36 @@ async def cb_rearm_alert(callback: CallbackQuery):
         await callback.answer("Rearming is unavailable.", show_alert=True)
         return
     button_id = callback.data.split(":", 1)[1]
-    minutes = rearm_alert(button_id, datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    minutes = rearm_alert(button_id, now)
     if minutes is None:
         await callback.answer("This alert is already rearmed or has been replaced.", show_alert=True)
         return
-    await callback.answer(f"Rearmed. This line can alert again in {minutes} minutes.", show_alert=True)
+    due = int(now.timestamp()) + minutes * 60
+    # The button itself shows that the tap worked: green, with the time the line can alert again.
+    try:
+        await callback.message.edit_reply_markup(reply_markup=rearmed_kb(due))
+    except TelegramBadRequest as exc:
+        logger.warning("Could not update the rearm button: %s", exc)
+    await callback.answer(f"Rearmed. This line can alert again in {minutes} minutes ({local_time(due)}).",
+                          show_alert=True)
+
+
+def local_time(timestamp: int) -> str:
+    return datetime.fromtimestamp(timestamp, ZoneInfo(config.monitor_timezone)).strftime("%H:%M")
+
+
+def rearmed_kb(due: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=f"✅ Rearmed · alerts again from {local_time(due)}", callback_data=f"rearm_done:{due}", style="success",
+    )]])
+
+
+@router.callback_query(F.data.regexp(r"^rearm_done:\d+$"))
+async def cb_rearm_done(callback: CallbackQuery):
+    """A tap on an already rearmed button: nothing to do, just say when the line can alert again."""
+    due = int(callback.data.split(":", 1)[1])
+    await callback.answer(f"Already rearmed. This line can alert again from {local_time(due)}.")
 
 
 @router.callback_query(F.data == "edit_alert_cooldown")
@@ -602,15 +627,14 @@ async def catch_all_message(message: Message, state: FSMContext):
 
 async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
                             chat_id: Optional[str], api_health: Any = None,
-                            snapshot: Any = None, notification_sender: Any = None,
+                            notification_sender: Any = None,
                             live_market_fetcher: Callable[[], Awaitable[dict]] | None = None,
                             alert_rearmer: Callable[[str, datetime], int | None] | None = None,
                             diagnostics: MarketDiagnostics | None = None):
     """Initialize shared UI dependencies and poll only when a valid chat ID is set."""
-    global config, allowed_chat_id, health, market_snapshot, test_sender, market_fetcher, rearm_alert, market_diagnostics
+    global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics
     config = runtime_config
     health = api_health
-    market_snapshot = snapshot
     test_sender = notification_sender
     market_fetcher = live_market_fetcher
     rearm_alert = alert_rearmer

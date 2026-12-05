@@ -298,7 +298,7 @@ class OperatorTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
-    def run_runtime(self, resume=False, cycles=None, summary=None, version=None, interrupted=True):
+    def run_runtime(self, resume=False, cycles=None, summary=None, version=None, interrupted=True, follower_fills=None):
         import itertools, os, tempfile
         from pathlib import Path
         from types import SimpleNamespace as NS
@@ -336,6 +336,7 @@ class RuntimeTests(unittest.TestCase):
             broker=test_bot.Broker()
             broker._orders=[]
             broker._trades=[]
+            broker.confirmed=follower_fills or []
             self.summaries=[]
             def summarize():
                 self.summaries.append(1)
@@ -410,5 +411,20 @@ class RuntimeTests(unittest.TestCase):
         text,_=self.run_runtime(cycles=[None,KeyboardInterrupt()])
         self.assertIn('went offline',text)
         self.assertIn('Copy bot is online',text)  # first run: no earlier version to compare with
+
+    def test_each_poll_ingests_the_follower_fills_that_poll_read(self):
+        import copy_bot
+        from unittest.mock import patch
+        ingested=[]
+        real=copy_bot.Store.ingest
+        def ingest(store,fills,describe=None,owned=None):
+            ingested.append(list(fills))
+            if len(ingested)>5:
+                raise KeyboardInterrupt()  # polls that never reach cycle(): fail below instead of looping forever
+            return real(store,fills,describe,owned)
+        reem_fill=test_bot.fill('reem-fill',order='follower-1')
+        with patch.object(copy_bot.Store,'ingest',ingest):
+            self.run_runtime(cycles=[None,KeyboardInterrupt()],follower_fills=[reem_fill])
+        self.assertEqual(ingested,[[reem_fill],[reem_fill]])  # broker.fills()'s own result, once per poll
 
 if __name__=="__main__": unittest.main()

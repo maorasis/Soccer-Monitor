@@ -56,9 +56,9 @@ class Broker:
     def cancel(self, order_id):
         self.cancelled.append(order_id)
         return True
-    def unsettled(self, order_ids, closed=frozenset(), done=None, problems=None):
+    def unsettled(self, order_ids, done=None, problems=None):
         return False
-    def open_reservations(self, owned):
+    def open_reservations(self):
         return self.reserved
     open_ids = None
     found = ()
@@ -440,7 +440,7 @@ class CopyTests(unittest.TestCase):
         self.bot.cycle([fill(), sale], [], self.source)
         self.assertTrue(self.db.seen('sell'))
         killed = self.db.operations()[-1]['follower_id']
-        self.broker.unsettled = lambda ids, closed, done, problems: problems.append(('unfilled', killed)) or done.update(ids) or False
+        self.broker.unsettled = lambda ids, done, problems: problems.append(('unfilled', killed)) or done.update(ids) or False
         self.bot.cycle([fill(), sale], [], self.source)
         self.assertFalse(self.db.seen('sell'))
         self.assertEqual(self.db.operations()[-1]['state'], 'rejected')
@@ -574,7 +574,7 @@ class CopyTests(unittest.TestCase):
         self.assertIsNotNone(self.db.db.execute("SELECT 1 FROM notices WHERE id LIKE 'cancel-pending:%'").fetchone())
     def test_settlement_problems_are_reported_once_without_stopping(self):
         self.buy()
-        self.broker.unsettled = lambda ids, closed, done, problems: problems.extend([('failed', 'follower-1'), ('unfilled', 'follower-1')]) or False
+        self.broker.unsettled = lambda ids, done, problems: problems.extend([('failed', 'follower-1'), ('unfilled', 'follower-1')]) or False
         self.bot.cycle([fill(), fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
         self.bot.cycle([fill(), fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
         texts = [r[0] for r in self.db.db.execute("SELECT text FROM notices WHERE id LIKE 'failed:%' OR id LIKE 'unfilled:%'")]
@@ -583,7 +583,7 @@ class CopyTests(unittest.TestCase):
     def test_reconciled_orders_are_not_looked_up_again(self):
         self.buy()
         seen = []
-        def unsettled(ids, closed, done, problems):
+        def unsettled(ids, done, problems):
             seen.append(set(ids))
             done.update(ids)
             return False

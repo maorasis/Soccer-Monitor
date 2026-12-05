@@ -1,7 +1,7 @@
 # Working preferences
 
 - **One branch at a time.** Do all work on a single branch and push all changes together. Don't split work across parallel branches.
-- **Short commit messages.** Every commit has a short subject line plus a very brief description of what was done (one to three lines).
+- **Clear commit messages.** Every commit has a short subject line and a description that covers each change briefly and clearly. There is no fixed line limit: a commit that changes the project end to end describes every substantial change.
 
 # Project notes
 

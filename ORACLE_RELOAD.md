@@ -20,7 +20,8 @@ The root `.venv/` that `uv` uses locally is different from the server's `venv/`.
 Section 3 as one command, without SSH from your computer: **Actions → Deploy to Oracle → Run workflow** (or ask Claude to redeploy).
 
 - 🧪 Tests the new code **before** stopping the bots. Fails → nothing changes.
-- 🛑 Stops before any change if the server checkout has local edits, `main` isn't a fast-forward, or `reem_trading` is running.
+- 🛑 Stops before any change if tracked files on the server have local edits, `main` isn't a fast-forward, or `reem_trading` is running. Untracked files (like a manual backup) are listed and left alone.
+- 🔄 Each run first switches to `main`'s version of the deploy script, so fixes to it need no reinstall.
 - 🔁 Pull fails → the old code is restarted. Dependency install fails → services stay stopped (section 6).
 - 🔒 The workflow's key can run **only** `/home/ubuntu/bin/soccer-deploy` (a copy of [`scripts/deploy_oracle.sh`](scripts/deploy_oracle.sh), refreshed on each deploy). No shell, no port forwarding.
 - On the server, `~/bin/soccer-deploy` runs the same steps by hand.

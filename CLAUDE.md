@@ -12,12 +12,12 @@
 
 # Redeploy to Oracle (only when the user asks)
 
-Cloud sessions can't SSH (port 22 is blocked), so deploys go through the **Deploy to Oracle** GitHub workflow (`.github/workflows/deploy-oracle.yml`). It runs `scripts/deploy_oracle.sh` on the server: preflight checks, tests on the new code, then pull, dependencies, and a restart of `soccer_monitor` and `sma_crossover_bot`. If `reem_trading` is running it must already be paused; it is then restarted with the new code, still paused.
+Cloud sessions can't SSH (port 22 is blocked), so deploys go through the **Deploy to Oracle** GitHub workflow (`.github/workflows/deploy-oracle.yml`). It runs `scripts/deploy_oracle.sh` on the server: preflight checks, tests on the new code, then pull, dependencies, and a restart of `soccer_monitor` and `sma_crossover_bot`. `reem_trading` is restarted only if its own code changed, without a `/pause`: it gets SIGUSR1, exits keeping its open orders, and starts on the new code.
 
 1. Make sure the changes are merged into `main`.
 2. Trigger it: `gh api -X POST repos/maorasis/Soccer-Monitor/actions/workflows/deploy-oracle.yml/dispatches -f ref=main`
 3. Find the run: `gh api "repos/maorasis/Soccer-Monitor/actions/workflows/deploy-oracle.yml/runs?per_page=1" --jq '.workflow_runs[0] | {id, status, conclusion, html_url}'`
 4. When it finishes, read the log: `gh api repos/maorasis/Soccer-Monitor/actions/runs/<id>/jobs --jq '.jobs[0].id'`, then `gh api repos/maorasis/Soccer-Monitor/actions/jobs/<job_id>/logs`. Report the result and the exit code.
-   - Exit codes: 0 deployed or up to date; 2 stopped before any change (edits to tracked files on the server, not a fast-forward, or Reem running unpaused); 3 tests failed (nothing changed); 4 update failed; 5 a service did not start.
+   - Exit codes: 0 deployed or up to date; 2 stopped before any change (edits to tracked files on the server, not a fast-forward, or Reem's code changed while an older Reem without the SIGUSR1 handler runs unpaused); 3 tests failed (nothing changed); 4 update failed; 5 a service did not start.
 - Access: secrets `ORACLE_SSH_KEY` and `ORACLE_KNOWN_HOSTS`, set once by `scripts/setup_deploy_access.sh`. The key can run only the deploy command on the server.
-- Reem's bot shares the checkout. Before deploying while it runs, the user sends `/pause` in Telegram; an unpaused Reem stops the deploy (exit 2). After a deploy, remind the user to check `/status` and send `/resume confirm`.
+- Reem's bot shares the checkout. No `/pause` is needed (`reem_trading/copy_bot.py` handles SIGUSR1). Only if the running Reem predates that handler: a paused Reem restarts still paused (remind the user to check `/status` and send `/resume confirm`); an unpaused one stops the deploy (exit 2) until the user sends `/pause` once. When Reem restarts, tell the user to expect its 🔄 Upgraded message.

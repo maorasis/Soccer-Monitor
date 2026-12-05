@@ -15,13 +15,14 @@ A push updates GitHub; the Oracle server needs a pull and a service restart to r
 The soccer and SMA services use the root **`venv/`**. Reem uses **`reem_trading/.venv/`**.
 The root `.venv/` that `uv` uses locally is different from the server's `venv/`.
 
-## ⚡ Automatic deploy (soccer + SMA)
+## ⚡ Automatic deploy (soccer + SMA + Reem)
 
 Section 3 as one command, without SSH from your computer: **Actions → Deploy to Oracle → Run workflow** (or ask Claude to redeploy).
 
 - 🧪 Tests the new code **before** stopping the bots. Fails → nothing changes.
 - 🛑 Stops before any change if tracked files on the server have local edits or `main` isn't a fast-forward. Untracked files (like a manual backup) are listed and left alone.
-- 🤖 **Reem:** if `reem_trading` is running, send `/pause` first. Not paused → nothing changes. Paused → it's stopped with the other bots, updated, and started again **still paused**. Then check `/status` and send `/resume confirm`.
+- 🤖 **Reem needs no `/pause`.** Its code unchanged → it isn't touched. Changed → it gets `SIGUSR1` ("restart for an upgrade"): finishes its check, exits **keeping its open orders**, and is started on the new code right after the pull, still copying. If it doesn't exit within 150 s it's stopped normally (the orders are still kept).
+  - Exception, once: a running Reem older than this feature can't keep its orders on exit. Then a paused Reem is restarted **still paused** (send `/resume confirm` after), and an unpaused one stops the deploy (exit 2) until you send `/pause`.
 - 🔄 Each run first switches to `main`'s version of the deploy script, so fixes to it need no reinstall.
 - 🔁 Pull fails → the old code is restarted. Dependency install fails → services stay stopped (section 6).
 - 🔒 The workflow's key can run **only** `/home/ubuntu/bin/soccer-deploy` (a copy of [`scripts/deploy_oracle.sh`](scripts/deploy_oracle.sh), refreshed on each deploy). No shell, no port forwarding.

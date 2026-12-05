@@ -1224,12 +1224,19 @@ def main():
     if not all(is_address(a) for a in (source_wallet, follower_wallet, signer)) or source_wallet.lower() == follower_wallet.lower():
         raise Halt('Configure valid, different source and Reem wallet addresses, and the source signer address')
     validate_source_wallet(signer, source_wallet)
-    stopped = False
+    stopped = keep_orders = False
     def stop(*_):
         nonlocal stopped
         stopped = True
+    def restart_for_upgrade(*_):
+        """SIGUSR1, sent by the deploy before restarting on new code: stop like systemctl stop, but
+        leave Reem's open orders on Polymarket for the new code to keep managing, as a paused stop does."""
+        nonlocal stopped, keep_orders
+        stopped = keep_orders = True
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if hasattr(signal, 'SIGUSR1'):  # not on Windows
+        signal.signal(signal.SIGUSR1, restart_for_upgrade)
     os.umask(0o077)
     with ExitStack() as stack:
         http = stack.enter_context(httpx.Client(timeout=15))
@@ -1361,8 +1368,11 @@ def main():
                 while not stopped and time.monotonic() < deadline:
                     time.sleep(min(.25, max(0, deadline - time.monotonic())))
         finally:
-            # A paused account must not submit even cleanup cancellations.
-            if not store.paused and ui.online and ui.error is None:
+            # A paused account must not submit even cleanup cancellations. A restart for an upgrade
+            # keeps the orders too: the new code picks them up from the saved operations.
+            if keep_orders:
+                logger.info('Restarting for an upgrade: open orders stay on Polymarket for the new code')
+            elif not store.paused and ui.online and ui.error is None:
                 for operation in store.operations():
                     if operation['active']:
                         try:

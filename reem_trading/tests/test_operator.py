@@ -298,7 +298,8 @@ class OperatorTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
-    def run_runtime(self, resume=False, cycles=None, summary=None, version=None, interrupted=True, follower_fills=None):
+    def run_runtime(self, resume=False, cycles=None, summary=None, version=None, interrupted=True, follower_fills=None,
+                    open_mirror=False):
         import itertools, os, tempfile
         from pathlib import Path
         from types import SimpleNamespace as NS
@@ -318,13 +319,16 @@ class RuntimeTests(unittest.TestCase):
                     raise KeyboardInterrupt()
                 return [],[]
             reader=NS(trades=trades,orders=lambda:[])
-            if resume or version:
+            if resume or version or open_mirror:
                 state=copy_bot.Store(Path(folder)/'copy_state.sqlite3','0x'+'1'*40,'0x'+'2'*40)
                 with state.db:
                     if resume:
                         state.db.execute("INSERT INTO controls VALUES ('paused','1')")
                     if version:
                         state.db.execute("INSERT INTO controls VALUES ('code_version',?)",(version,))
+                    if open_mirror:  # a mirrored sell order resting on Polymarket
+                        state.db.execute("INSERT INTO operations (intent, state, follower_id, active) VALUES (?, 'live', 'mirror-1', 1)",
+                                         ('{"asset_id": "a"}',))
                 state.close()
             polls=[]
             def poll(ui):
@@ -344,6 +348,7 @@ class RuntimeTests(unittest.TestCase):
                     raise summary
                 return NS(cash=1,equity=2)
             broker.summary=summarize
+            self.broker=broker
             self.snapshot=MagicMock(return_value=NS(positions={}))
             env={'SOURCE_WALLET_ADDRESS':'0x'+'1'*40,'REEM_WALLET_ADDRESS':'0x'+'2'*40,
                  'SOURCE_SIGNER_ADDRESS':'0x'+'1'*40,'SOURCE_API_KEY':'k','SOURCE_API_SECRET':'s',
@@ -407,6 +412,42 @@ class RuntimeTests(unittest.TestCase):
         text,_=self.run_runtime(cycles=planned_stop(),version=current,interrupted=False)
         self.assertIn('Copy bot is online',text)  # same code: a plain restart
         self.assertNotIn('was upgraded',text)
+    def stop_with(self, signum):
+        """Cycles that deliver this signal on the second cycle, as systemd would."""
+        import signal
+        calls=[]
+        def cycle(*_,**__):
+            calls.append(1)
+            if len(calls)==2:
+                signal.getsignal(signum)(signum,None)
+        return cycle
+    def test_planned_stop_cancels_open_mirrors_but_upgrade_restart_keeps_them(self):
+        import signal
+        self.run_runtime(cycles=self.stop_with(signal.SIGTERM),interrupted=False,open_mirror=True)
+        self.assertEqual(self.broker.cancelled,['mirror-1'])  # systemctl stop: unchanged behaviour
+        with self.assertLogs('ReemTrading',level='INFO') as logs:
+            text,count=self.run_runtime(cycles=self.stop_with(signal.SIGUSR1),version='older-code',interrupted=False,open_mirror=True)
+        self.assertEqual(self.broker.cancelled,[])  # the deploy's SIGUSR1: the order stays on Polymarket
+        self.assertEqual(count,2)  # finishes the cycle it was in, then stops
+        self.assertTrue(any('Restarting for an upgrade' in line for line in logs.output))
+        self.assertNotIn('went offline',text)  # planned: the next start announces the upgrade instead
+        self.assertNotIn('cancelled',text.lower())
+    def test_upgrade_restart_keeps_the_mirror_active_for_the_new_code(self):
+        import signal, sqlite3, tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import copy_bot
+        saved=[]
+        real_close=copy_bot.Store.close
+        def close(store):  # read the saved operations as the process exits, before the folder is removed
+            saved[:]=[tuple(row) for row in store.db.execute('SELECT follower_id, active FROM operations')]  # the last close: the exit
+            real_close(store)
+        with patch.object(copy_bot.Store,'close',close):
+            self.run_runtime(cycles=self.stop_with(signal.SIGUSR1),interrupted=False,open_mirror=True)
+        self.assertEqual(saved,[('mirror-1',1)])
+    def test_unexpected_exit_still_cancels_open_mirrors(self):
+        self.run_runtime(cycles=[None,KeyboardInterrupt()],open_mirror=True)
+        self.assertEqual(self.broker.cancelled,['mirror-1'])
     def test_unexpected_exit_still_reports_going_offline(self):
         text,_=self.run_runtime(cycles=[None,KeyboardInterrupt()])
         self.assertIn('went offline',text)

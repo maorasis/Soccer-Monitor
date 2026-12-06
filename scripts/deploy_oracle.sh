@@ -223,7 +223,7 @@ main() {
             echo "Reem's bot restarted on the new code and is copying again; its open orders were kept."
         fi
     fi
-    "$REPO/scripts/notify_telegram.sh" "✅ Deployed $before → $after · soccer + SMA restarted · $reem_text" || true
+    "$REPO/scripts/notify_telegram.sh" "✅ Deployed · soccer restarted · $reem_text" || true
 }
 
 main "$@" </dev/null

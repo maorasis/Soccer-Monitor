@@ -7,4 +7,4 @@ Description=Telegram notice that %i stopped
 [Service]
 Type=oneshot
 User=ubuntu
-ExecStart=/home/ubuntu/soccer_monitor/scripts/notify_telegram.sh "🛑 %i stopped and is not restarting (5 crashes in 15 min). Log: sudo journalctl -u %i -n 80"
+ExecStart=/home/ubuntu/soccer_monitor/scripts/notify_telegram.sh "🛑 %i stopped and is not restarting (5 crashes in 15 min)"

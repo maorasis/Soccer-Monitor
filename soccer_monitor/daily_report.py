@@ -22,8 +22,8 @@ caught it. Only a lost Under whose bid never reached the window counts as ❌, a
 shows no ✗ either, since ❌ already says so: ✗ appears only on pending alerts.
 
 Next to 🎯 the report shows how many minutes after the alert a poll first saw the bid
-reach the window. A rearmed market stays one line (its first alert), marked 🔁×N for
-the N alerts it sent, and counts once in the stats. The bottom of the report gives the win rates of the last 7 days
+reach the window. A rearmed market stays one line (its first alert), with no mark, and
+counts once in the stats. The bottom of the report gives the win rates of the last 7 days
 (overall and by line) and by alert price; pending alerts are left out of them.
 """
 
@@ -60,7 +60,7 @@ STATS_DAYS = 7
 # Full-width rule between the match list and the stats; short enough not to wrap on a phone.
 STATS_SEPARATOR = "━" * 16
 # Alert price groups for the win rate by price: (upper bound in cents, exclusive; label).
-ASK_BUCKETS = ((82, "<82¢"), (85, "82–84¢"), (88, "85–87¢"), (float("inf"), "88¢+"))
+ASK_BUCKETS = ((84, "<84¢"), (88, "84–87¢"), (float("inf"), "88¢+"))
 
 
 def prepare_report_tables(db: sqlite3.Connection) -> None:
@@ -145,19 +145,18 @@ def alerts_for_day(db: sqlite3.Connection, day: date, zone: ZoneInfo, days: int 
 
     A market counts once: rearm follow-ups (later rows of the same token) fold into its
     first alert, which keeps its time and ask, takes the best peak bid and earliest
-    target_at of all of them, and lists in `alerts` how many were sent. A follow-up sent
+    target_at of all of them. A follow-up sent
     on a later day than the first alert is not listed on that day.
     """
     start, _ = day_bounds(day - timedelta(days=days - 1), zone)
     _, end = day_bounds(day, zone)
     keys = ("id", "token_id", "condition_id", "sent_at", "title", "league", "line", "ask", "outcome",
-            "peak_bid", "target_at", "alerts")
+            "peak_bid", "target_at")
     rows = db.execute("""
         SELECT a.id, a.token_id, a.condition_id, a.sent_at, a.title, a.league, a.line, a.ask,
                COALESCE(a.outcome, (SELECT MAX(o.outcome) FROM alert_log o WHERE o.token_id = a.token_id)),
                (SELECT MAX(p.peak_bid) FROM alert_log p WHERE p.token_id = a.token_id),
-               (SELECT MIN(t.target_at) FROM alert_log t WHERE t.token_id = a.token_id),
-               (SELECT COUNT(*) FROM alert_log c WHERE c.token_id = a.token_id)
+               (SELECT MIN(t.target_at) FROM alert_log t WHERE t.token_id = a.token_id)
         FROM alert_log a
         WHERE a.sent_at >= ? AND a.sent_at < ?
           AND NOT EXISTS (SELECT 1 FROM alert_log e WHERE e.token_id = a.token_id
@@ -290,9 +289,7 @@ def _alert_line(alert: dict, zone: ZoneInfo) -> str:
         # How long after the alert the bid first reached the window.
         minutes = max(0, round((alert["target_at"] - alert["sent_at"]) / 60))
         exit_text += f" (+{minutes} min)"
-    # Rearmed markets stay one line; the mark says how many alerts it sent.
-    rearmed = f" · 🔁×{alert['alerts']}" if alert.get("alerts", 1) > 1 else ""
-    return f"{sent} U{alert['line']:g} @ {_price(alert['ask'])} → {result}{exit_text}{rearmed}"
+    return f"{sent} U{alert['line']:g} @ {_price(alert['ask'])} → {result}{exit_text}"
 
 
 def _rate(alerts: list[dict]) -> str:

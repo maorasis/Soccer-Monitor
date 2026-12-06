@@ -336,3 +336,31 @@ class LiveUnderMonitorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Under85Tests(unittest.TestCase):
+    def test_under_8_5_alerts_at_92_cents_or_lower_in_every_league(self):
+        class API(MarketAPI):
+            prices = {"nine": "0.92", "nine-high": "0.921", "nine-liga": "0.90"}
+
+            def __init__(self):
+                super().__init__()
+                self.events = [event(8.5, "nine"), event(8.5, "nine-high"),
+                               event(8.5, "nine-liga", tags=[{"label": "La Liga"}])]
+
+            def post(self, url, *, json):
+                self.requested = [item["token_id"] for item in json]
+                return Response([{"asset_id": token, "asks": [{"price": self.prices[token], "size": "10"}], "bids": []}
+                                 for token in self.requested])
+
+        with TemporaryDirectory() as tmp, closing(sqlite3.connect(":memory:")) as db:
+            config = RuntimeConfig(Path(tmp) / "config.json")
+            self.assertEqual({config.get_under_threshold(league, 8.5) for league in SUPPORTED_LEAGUES}, {0.92})
+            prepare_alert_history(db)
+            api, sender = API(), AsyncMock(return_value=True)
+            asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW))
+            self.assertEqual(sorted(api.requested), ["nine", "nine-high", "nine-liga"])  # 8.5 is tracked
+            texts = [call.args[0] for call in sender.await_args_list]
+            self.assertEqual(len(texts), 2)  # 92¢ and 90¢ alert; 92.1¢ doesn't
+            self.assertTrue(all("Under 8.5" in text for text in texts))
+            self.assertEqual(sorted(token for (token,) in db.execute("SELECT token_id FROM alert_log")), ["nine", "nine-liga"])

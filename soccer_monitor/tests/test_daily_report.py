@@ -231,7 +231,7 @@ class DailyReportTests(unittest.TestCase):
             "Wins: 67% (2/3)\n"
             "• U5.5 100% (1/1)\n• U6.5 50% (1/2)\n\n"
             "💲 <b>Wins by alert price</b> (7 days)\n"
-            "• &lt;82¢ 100% (1/1)\n• 85–87¢ 50% (1/2)"), text)  # escaped for Telegram HTML
+            "• &lt;84¢ 100% (1/1)\n• 84–87¢ 50% (1/2)"), text)  # escaped for Telegram HTML
         self.assertNotIn("c-old", api.requested)
 
 
@@ -245,7 +245,8 @@ class DailyReportTests(unittest.TestCase):
         text = sender.await_args.args[0]
         self.assertIn("Alerts: 3 on 2 matches", text)
         # First alert's time and ask; the bid reached the window after the follow-up.
-        self.assertIn("19:05 U6.5 @ 85¢ → ✅ +8¢ · 🎯 93¢ (+35 min) · 🔁×2\n", text)
+        self.assertIn("19:05 U6.5 @ 85¢ → ✅ +8¢ · 🎯 93¢ (+35 min)\n", text)  # no rearm mark
+        self.assertNotIn("🔁", text)
         self.assertNotIn("19:25", text)
         self.assertIn("✅ Wins: 2 · ❌ 0 · ⏳ 1 pending", text)
         # The outcome is stored on every row of the market, so the follow-up stops being tracked too.
@@ -259,7 +260,7 @@ class DailyReportTests(unittest.TestCase):
         sender = AsyncMock(return_value=True)
         asyncio.run(send_due_report(api, self.config, self.db, sender, AT_REPORT))
         text = sender.await_args.args[0]
-        self.assertIn("19:00 U5.5 @ 80¢ → ✅ +20¢ · 🔁×3\n", text)
+        self.assertIn("19:00 U5.5 @ 80¢ → ✅ +20¢\n", text)
         self.assertIn("Wins: 50% (1/2)", text)
         self.assertIn("Wins: 50% (1/2)\n• U5.5 100% (1/1)\n• U6.5 0% (0/1)\n", text)
 
@@ -269,7 +270,7 @@ class DailyReportTests(unittest.TestCase):
         record_alert(self.db, "late", market(5.5, "c-late"), 0.81, NOW + timedelta(hours=5, minutes=10))  # 00:10
         first_day, next_day = AT_REPORT.date() - timedelta(days=1), AT_REPORT.date()
         [alert] = alerts_for_day(self.db, first_day, zone)
-        self.assertEqual((alert["ask"], alert["alerts"]), (0.80, 2))
+        self.assertEqual(alert["ask"], 0.80)
         self.assertEqual(alerts_for_day(self.db, next_day, zone), [])
         self.assertIsNone(report_due(self.config, self.db, AT_REPORT + timedelta(days=1)))  # nothing new that day
 
@@ -279,7 +280,7 @@ class DailyReportTests(unittest.TestCase):
         record_alert(self.db, "b", market(5.5, "c-b", "Lazio vs. Roma"), 0.80, NOW)
         record_alert(self.db, "a", market(5.5, "c-a"), 0.82, NOW)  # same instant: the lower id is first
         alerts = alerts_for_day(self.db, NOW.date(), zone)
-        self.assertEqual([(a["token_id"], a["ask"], a["alerts"]) for a in alerts], [("a", 0.80, 2), ("b", 0.80, 1)])
+        self.assertEqual([(a["token_id"], a["ask"]) for a in alerts], [("a", 0.80), ("b", 0.80)])
 
 
 class AlertLogTests(unittest.TestCase):
@@ -300,7 +301,7 @@ class AlertLogTests(unittest.TestCase):
             alerts = alerts_for_day(db, NOW.date(), daily_report.ZoneInfo(config.monitor_timezone))
             self.assertEqual(len(alerts), first)
             five = next(a for a in alerts if a["token_id"] == "five")
-            self.assertEqual((five["sent_at"], five["alerts"]), (NOW.timestamp(), 2))
+            self.assertEqual(five["sent_at"], NOW.timestamp())
 
     def test_poll_logs_delivered_and_uncertain_alerts_only(self):
         with TemporaryDirectory() as tmp, closing(sqlite3.connect(Path(tmp) / "alerts.sqlite3")) as db:

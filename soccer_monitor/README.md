@@ -10,8 +10,9 @@ internals for maintainers.
 | Under 5.5 goals | 80¢ |
 | Under 6.5 goals | 85¢ |
 | Under 7.5 goals | 85¢ |
+| Under 8.5 goals | 92¢ |
 
-The first poll at or below the limit triggers a Telegram alert. Tap **🔁 Rearm in 15 min** to allow one follow-up for that exact line; the button turns green and shows when the line can alert again. After the delay, the first scheduled poll that finds the market still live and at or below your current limit sends the follow-up. Use **Edit Cooldown** in Settings to change the delay shown on future alerts. The daily report lists a rearmed market once, marked 🔁×N.
+The first poll at or below the limit triggers a Telegram alert. Tap **🔁 Rearm in 15 min** to allow one follow-up for that exact line; the button turns green and shows when the line can alert again. After the delay, the first scheduled poll that finds the market still live and at or below your current limit sends the follow-up. Use **Edit Cooldown** in Settings to change the delay shown on future alerts. The daily report lists a rearmed market once, with no mark.
 
 **Live Markets** fetches markets and asks when you open the view or change pages. Keep the SQLite alert history file when moving the service to a new host so scheduled rearms survive the move.
 
@@ -21,7 +22,7 @@ On days when at least one alert was sent, the bot sends a summary the next morni
 
 Each alert also shows the highest bid seen after it while the match was live. If that bid reached the 92–95¢ sell window, it is shown as **🎯 N¢**, the best price inside that window you could have sold at (a bid above 95¢ counts as 95¢). Otherwise it is marked **✗**. The summary counts how many alerts reached the window. An alert is a win (✅) when its Under won **or** its bid reached the 92–95¢ window: a match that went Over after reaching 🎯 shows ✅ with the profit of selling at that price. A won Under never shows ✗, since its price must have passed the window on the way to 100¢. Only a lost Under that never reached the window counts as ❌, shown without ✗ (❌ already says it). So ✗ appears only on pending alerts. The report has no P&L line.
 
-Next to 🎯 the report shows how long after the alert the bid first reached the window, for example **🎯 94¢ (+18 min)**. At the bottom, **📊 Last 7 days** gives the win rate of the last 7 days overall and then one row per line, and **💲 Wins by alert price** gives one row per alerted ask range (<82¢, 82–84¢, 85–87¢, 88¢+). Pending alerts are left out of these rates.
+Next to 🎯 the report shows how long after the alert the bid first reached the window, for example **🎯 94¢ (+18 min)**. At the bottom, **📊 Last 7 days** gives the win rate of the last 7 days overall and then one row per line, and **💲 Wins by alert price** gives one row per alerted ask range (<84¢, 84–87¢, 88¢+). Pending alerts are left out of these rates.
 
 Use **Daily Report** in the bot menu to switch the report off or back on. Alerts are still recorded while it is off. A report missed while it was off is not sent later, except that switching it back on the same day still sends the previous day's report.
 

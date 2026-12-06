@@ -15,7 +15,10 @@
 #     last and started first, so it is down only for the pull. Running code older than
 #     that signal still needs /pause (read-only check of its saved pause flag);
 #   - runs the soccer (and Reem) tests on the new code before any bot is stopped;
-#   - never resets, cleans or stashes, never reads .env, and only reads Reem's pause flag.
+#   - installs the failure notices (scripts/systemd): a bot that systemd stops restarting
+#     sends a Telegram message, and a successful deploy sends a short one too, through the
+#     soccer bot (scripts/notify_telegram.sh, the only reader of soccer_monitor/.env);
+#   - never resets, cleans or stashes, and only reads Reem's pause flag.
 # Starts by switching to main's version of this script if it differs from the server copy.
 # Exit codes: 0 deployed (or already up to date), 2 stopped before any change,
 # 3 tests failed (nothing changed), 4 update failed, 5 a service did not start.
@@ -66,6 +69,18 @@ stop_reem() {
     else
         sudo systemctl stop "$REEM_SERVICE"
     fi
+}
+
+# The failure notice for every installed bot (scripts/systemd). daemon-reload applies it
+# to running bots without restarting them.
+install_failure_notices() {
+    sudo install -m 644 scripts/systemd/bot-failure-notify@.service /etc/systemd/system/
+    local service
+    for service in "${SERVICES[@]}" "$REEM_SERVICE"; do
+        [ -f "/etc/systemd/system/$service.service" ] || continue
+        sudo install -D -m 644 scripts/systemd/notify-on-failure.conf "/etc/systemd/system/$service.service.d/notify-on-failure.conf"
+    done
+    sudo systemctl daemon-reload
 }
 
 # Wrapped in a function: bash reads all of it before running, so neither a command that
@@ -161,6 +176,7 @@ main() {
     if [ -d "$(dirname "$SELF")" ] && [ -f scripts/deploy_oracle.sh ]; then  # refresh the copy the deploy key runs (atomic rename)
         cp "$REPO/scripts/deploy_oracle.sh" "$SELF.new" && chmod 755 "$SELF.new" && mv "$SELF.new" "$SELF"
     fi
+    install_failure_notices
     reem_note=
     if [ "$reem" = 1 ]; then  # Reem first: it doesn't use the soccer environment, so it's back right away
         sudo install -m 644 reem_trading/reem_trading.service /etc/systemd/system/
@@ -168,6 +184,7 @@ main() {
         if [ "$reem_deps_changed" = 1 ] && ! (cd reem_trading && "$uv" sync --frozen --quiet); then
             reem_note="Reem's dependency sync failed; it was started anyway. Check it in Telegram and the log."
         fi
+        sudo systemctl reset-failed "$REEM_SERVICE" 2>/dev/null || true
         sudo systemctl start "$REEM_SERVICE"
     fi
     "$REPO/venv/bin/python" -m pip install -q -r requirements.txt \
@@ -176,6 +193,8 @@ main() {
     sudo systemctl daemon-reload
 
     step "Start and verify"
+    # A bot that crashed 5 times in 15 minutes is "failed" and refuses a start until reset.
+    sudo systemctl reset-failed "${SERVICES[@]}" 2>/dev/null || true
     sudo systemctl start "${SERVICES[@]}"
     sleep 20
     services=("${SERVICES[@]}")
@@ -191,15 +210,20 @@ main() {
     sudo journalctl "${journal[@]}" --since "-3 min" --no-pager | tail -30
     [ -z "$reem_note" ] || echo "WARNING: $reem_note"
     [ "$failed" = 0 ] || stop 5 "a service is not running. Check: sudo journalctl -u SERVICE -n 80"
+    after=$(git rev-parse --short HEAD)
     echo
-    echo "DEPLOYED $before -> $(git rev-parse --short HEAD)"
+    echo "DEPLOYED $before -> $after"
+    reem_text="Reem untouched"
     if [ "$reem" = 1 ]; then
         if [ "$(reem_paused)" = 1 ]; then
+            reem_text="Reem restarted, still paused"
             echo "Reem's bot restarted on the new code and is paused. Check /status, then send /resume confirm when ready."
         else
+            reem_text="Reem restarted, orders kept"
             echo "Reem's bot restarted on the new code and is copying again; its open orders were kept."
         fi
     fi
+    "$REPO/scripts/notify_telegram.sh" "✅ Deployed $before → $after · soccer + SMA restarted · $reem_text" || true
 }
 
 main "$@" </dev/null

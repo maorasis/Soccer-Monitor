@@ -167,6 +167,7 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 
 - From `soccer_monitor/`, run `uv run python -m unittest`. Tests run offline. CI runs them on every push and PR.
 - 🚀 Deploy: **Actions → Deploy to Oracle** tests the new code, then pulls and restarts on the server ([how it works](https://github.com/maorasis/Soccer-Monitor/blob/main/ORACLE_RELOAD.md#-automatic-deploy-soccer--sma--reem)).
+- 📣 Host notices from this bot: `✅ Deployed …` after a successful deploy, and `🛑 <bot> stopped …` when a bot (soccer, SMA or Reem) crashed 5 times in 15 min and systemd stopped restarting it.
 - Service: [`soccer_monitor.service`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/soccer_monitor.service). Dependencies are pinned in [`uv.lock`](https://github.com/maorasis/Soccer-Monitor/blob/main/uv.lock).
 
 📚 [Soccer README](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/README.md) · [Deployment guide](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/oracle_daemon_guide.md) · [🤖 Reem bot wiki](https://github.com/maorasis/Soccer-Monitor/blob/main/reem_trading/Wiki.md)

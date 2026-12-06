@@ -26,6 +26,10 @@ Section 3 as one command, without SSH from your computer: **Actions → Deploy t
 - 🔄 Each run first switches to `main`'s version of the deploy script, so fixes to it need no reinstall.
 - 🔁 Pull fails → the old code is restarted. Dependency install fails → services stay stopped (section 6).
 - 🔒 The workflow's key can run **only** `/home/ubuntu/bin/soccer-deploy` (a copy of [`scripts/deploy_oracle.sh`](scripts/deploy_oracle.sh), refreshed on each deploy). No shell, no port forwarding.
+- 📣 **Telegram notices** through the soccer bot ([`scripts/notify_telegram.sh`](scripts/notify_telegram.sh), the only reader of `soccer_monitor/.env`):
+  - `✅ Deployed <old> → <new> · …` after a successful deploy (and whether Reem was restarted).
+  - `🛑 <bot> stopped and is not restarting …` when soccer, SMA or Reem crashes 5 times within 15 minutes and systemd gives up. A planned stop or a deploy sends nothing. Each deploy installs this ([`scripts/systemd/`](scripts/systemd/)): a drop-in per bot and a notice unit, applied without restarting the bots.
+  - Soccer and SMA used to restart forever after a crash; now, like Reem, they stop after 5 crashes in 15 minutes so the failure is reported. The next deploy starts them again, or on the server: `sudo systemctl reset-failed SERVICE && sudo systemctl start SERVICE`.
 - On the server, `~/bin/soccer-deploy` runs the same steps by hand.
 
 **One-time setup** (on your computer, from a checkout of this repo):

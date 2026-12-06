@@ -21,12 +21,20 @@ class LeagueMatchingTests(unittest.TestCase):
             self.assertIn(league, SUPPORTED_LEAGUES)
             self.assertIn(league, DEFAULT_ACTIVE_LEAGUES)
 
+    def test_belgian_and_swiss_leagues_are_supported_and_enabled_by_default(self):
+        for league in ("Belgian Pro League", "Swiss Super League"):
+            self.assertIn(league, SUPPORTED_LEAGUES)
+            self.assertIn(league, DEFAULT_ACTIVE_LEAGUES)
+
     def test_tag_labels_match_exactly_and_case_insensitively(self):
         expected = {
             "Primeira Liga": "Primeira Liga", "Liga Portugal": "Primeira Liga", "POR": "Primeira Liga",
             "Eredivisie": "Eredivisie", "ere": "Eredivisie",
             "Israel Premier League": "Israeli Premier League", "Israeli Premier League": "Israeli Premier League",
             "isr": "",
+            # Real Gamma labels of the Belgian and Swiss leagues; their slugs aren't labels.
+            "Belgium Pro League": "Belgian Pro League", "Switzerland Super League": "Swiss Super League",
+            "bel1": "", "sui": "", "Belgium": "", "Switzerland": "", "Super League": "", "Pro League": "",
             # Real Gamma labels of the cups, taken from live events and /tags/slug.
             "DFB-Pokal": "DFB Pokal", "Copa Del Rey": "Copa del Rey", "Coppa Italia": "Coppa Italia",
             "FA Cup": "FA Cup", "Carabao Cup": "Carabao Cup", "EFL Cup": "Carabao Cup",
@@ -52,6 +60,15 @@ class LeagueMatchingTests(unittest.TestCase):
 
         self.config.toggle_league("Eredivisie")
         self.assertNotIn("psv", asyncio.run(fetch_live_markets(api, self.config, NOW)))
+
+    def test_live_markets_in_the_belgian_and_swiss_leagues_are_found(self):
+        api = MarketAPI()
+        api.events = [
+            event(5.5, "brugge", tags=[{"label": "Soccer"}, {"label": "Belgium Pro League"}]),
+            event(6.5, "basel", tags=[{"label": "Soccer"}, {"label": "Switzerland Super League"}]),
+        ]
+        markets = asyncio.run(fetch_live_markets(api, self.config, NOW))
+        self.assertEqual((markets["brugge"].league, markets["basel"].league), ("Belgian Pro League", "Swiss Super League"))
 
     def test_sub_events_without_a_live_flag_count_while_their_match_runs(self):
         # Gamma leaves "live" unset on Israel Premier League and DFB-Pokal "-more-markets" events.

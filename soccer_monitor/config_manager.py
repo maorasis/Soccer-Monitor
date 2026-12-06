@@ -30,6 +30,11 @@ SUPPORTED_LEAGUES = {
     "Eredivisie": {"polymarket_tags": ["eredivisie", "dutch eredivisie", "ere"], "flag": "🇳🇱"},
     # Gamma's label is "Israel Premier League", not the league's own name.
     "Israeli Premier League": {"polymarket_tags": ["israel premier league"], "flag": "🇮🇱"},
+    # Names from Polymarket's league pages; "bel1" and "sui" are its league codes in event URLs
+    # (polymarket.com/sports/bel1/..., /sports/sui/...). Not yet checked against live Gamma tags:
+    # if a match doesn't alert, Report Missing Alert offers the real tag.
+    "Belgian Pro League": {"polymarket_tags": ["belgium pro league", "belgian pro league", "jupiler pro league", "bel1"], "flag": "🇧🇪"},
+    "Swiss Super League": {"polymarket_tags": ["swiss super league", "switzerland super league", "sui"], "flag": "🇨🇭"},
     # International Tournaments
     "World Cup": {"polymarket_tags": ["fifa world cup", "world cup"], "flag": "🌍"},
     "Euro Championship": {"polymarket_tags": ["euro", "european championship", "uefa euro"], "flag": "🇪🇺"},
@@ -55,6 +60,8 @@ DEFAULT_ACTIVE_LEAGUES = [
     "Primeira Liga",
     "Eredivisie",
     "Israeli Premier League",
+    "Belgian Pro League",
+    "Swiss Super League",
     "World Cup",
     "UEFA Nations League",
 ]

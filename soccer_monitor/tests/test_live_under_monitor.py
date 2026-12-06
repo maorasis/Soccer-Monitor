@@ -303,6 +303,45 @@ class LiveUnderMonitorTests(unittest.TestCase):
             finally:
                 bot_ui.config = previous
 
+    def test_every_line_button_reaches_its_edit_handler(self):
+        """Through the router's own filters (a direct handler call would skip them), Under 8.5 included."""
+        def handler(callback):
+            return next(h for h in bot_ui.router.callback_query.handlers if h.callback is callback)
+
+        async def accepts(handler_object, data):
+            passed, _ = await handler_object.check(SimpleNamespace(data=data))
+            return passed
+
+        all_leagues, one_league = handler(bot_ui.cb_under_all_edit), handler(bot_ui.cb_under_edit)
+        all_buttons = [row[0].callback_data for row in bot_ui.get_under_all_lines_kb().inline_keyboard[:-1]]
+        with TemporaryDirectory() as tmp, patch.object(bot_ui, "config", RuntimeConfig(Path(tmp) / "config.json")):
+            league_buttons = [row[0].callback_data for row in bot_ui.get_under_lines_kb("Serie A").inline_keyboard[:-1]]
+        self.assertEqual(len(all_buttons), len(bot_ui.UNDER_DEFAULT_THRESHOLDS))
+        self.assertIn("under_all_edit:8.5", all_buttons)
+        self.assertIn("under_edit:8.5:Serie A", league_buttons)
+        for data in all_buttons:
+            self.assertTrue(asyncio.run(accepts(all_leagues, data)), data)
+        for data in league_buttons:
+            self.assertTrue(asyncio.run(accepts(one_league, data)), data)
+        self.assertFalse(asyncio.run(accepts(all_leagues, "under_all_edit:3.5")))  # unsupported line
+
+    def test_telegram_bulk_threshold_flow_for_under_8_5(self):
+        with TemporaryDirectory() as tmp:
+            config = RuntimeConfig(Path(tmp) / "config.json")
+            previous = bot_ui.config
+            bot_ui.config = config
+            try:
+                state = AsyncMock()
+                callback = SimpleNamespace(data="under_all_edit:8.5", message=SimpleNamespace(edit_text=AsyncMock()), answer=AsyncMock())
+                asyncio.run(bot_ui.cb_under_all_edit(callback, state))
+                state.update_data.assert_awaited_once_with(target_league=None, target_under_line=8.5)
+                state.get_data.return_value = {"target_league": None, "target_under_line": 8.5}
+                asyncio.run(bot_ui.process_under_threshold(SimpleNamespace(text="89", answer=AsyncMock()), state))
+                self.assertEqual({config.get_under_threshold(league, 8.5) for league in SUPPORTED_LEAGUES}, {0.89})
+                self.assertEqual(config.get_under_threshold("Serie A", 7.5), 0.85)  # other lines untouched
+            finally:
+                bot_ui.config = previous
+
     def test_only_confirmed_telegram_rejections_retry(self):
         with TemporaryDirectory() as tmp, closing(sqlite3.connect(":memory:")) as db:
             config = RuntimeConfig(Path(tmp) / "config.json")

@@ -32,9 +32,9 @@ class LeagueMatchingTests(unittest.TestCase):
             "Eredivisie": "Eredivisie", "ere": "Eredivisie",
             "Israel Premier League": "Israeli Premier League", "Israeli Premier League": "Israeli Premier League",
             "isr": "",
-            "Belgium Pro League": "Belgian Pro League", "Jupiler Pro League": "Belgian Pro League", "bel1": "Belgian Pro League",
-            "Swiss Super League": "Swiss Super League", "Switzerland Super League": "Swiss Super League", "SUI": "Swiss Super League",
-            "Belgium": "", "Switzerland": "", "Super League": "", "Pro League": "",
+            # Real Gamma labels of the Belgian and Swiss leagues; their slugs aren't labels.
+            "Belgium Pro League": "Belgian Pro League", "Switzerland Super League": "Swiss Super League",
+            "bel1": "", "sui": "", "Belgium": "", "Switzerland": "", "Super League": "", "Pro League": "",
             # Real Gamma labels of the cups, taken from live events and /tags/slug.
             "DFB-Pokal": "DFB Pokal", "Copa Del Rey": "Copa del Rey", "Coppa Italia": "Coppa Italia",
             "FA Cup": "FA Cup", "Carabao Cup": "Carabao Cup", "EFL Cup": "Carabao Cup",
@@ -65,7 +65,7 @@ class LeagueMatchingTests(unittest.TestCase):
         api = MarketAPI()
         api.events = [
             event(5.5, "brugge", tags=[{"label": "Soccer"}, {"label": "Belgium Pro League"}]),
-            event(6.5, "basel", tags=[{"label": "Soccer"}, {"label": "Swiss Super League"}]),
+            event(6.5, "basel", tags=[{"label": "Soccer"}, {"label": "Switzerland Super League"}]),
         ]
         markets = asyncio.run(fetch_live_markets(api, self.config, NOW))
         self.assertEqual((markets["brugge"].league, markets["basel"].league), ("Belgian Pro League", "Swiss Super League"))

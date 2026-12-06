@@ -1,0 +1,10 @@
+# Telegram notice when a bot stops for good: systemd gave up restarting it.
+# Started by OnFailure= in notify-on-failure.conf; %i is the bot's service name.
+# Installed and kept up to date by scripts/deploy_oracle.sh.
+[Unit]
+Description=Telegram notice that %i stopped
+
+[Service]
+Type=oneshot
+User=ubuntu
+ExecStart=/home/ubuntu/soccer_monitor/scripts/notify_telegram.sh "🛑 %i stopped and is not restarting (5 crashes in 15 min)"

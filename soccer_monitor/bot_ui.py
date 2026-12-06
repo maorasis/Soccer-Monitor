@@ -6,6 +6,7 @@ conversation state, and authorization is enforced on both messages and callback 
 
 import asyncio
 import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -118,6 +119,10 @@ def get_thresholds_menu_kb():
     buttons.append([InlineKeyboardButton(text="🌍 All leagues", callback_data="under_all")])
     buttons.append([InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+# The lines the edit buttons accept, built from the same list the buttons are made from
+# (str(line), as in their callback_data), so a new line needs no change here.
+UNDER_LINE_PATTERN = "|".join(re.escape(str(line)) for line in UNDER_DEFAULT_THRESHOLDS)
 
 def get_under_lines_kb(league: str):
     buttons = [
@@ -407,7 +412,7 @@ async def cb_under_all(callback: CallbackQuery):
     await callback.message.edit_text("All supported leagues, including disabled leagues.\nChoose a full-game Under line.", reply_markup=get_under_all_lines_kb())
     await callback.answer()
 
-@router.callback_query(F.data.regexp(r"^under_all_edit:(5\.5|6\.5|7\.5)$"))
+@router.callback_query(F.data.regexp(rf"^under_all_edit:({UNDER_LINE_PATTERN})$"))
 async def cb_under_all_edit(callback: CallbackQuery, state: FSMContext):
     line_text = callback.data.split(":", 1)[1]
     await state.update_data(target_league=None, target_under_line=float(line_text))
@@ -426,7 +431,7 @@ async def cb_under_league(callback: CallbackQuery):
     await callback.message.edit_text(f"{league}\nChoose a full-game Under line.", reply_markup=get_under_lines_kb(league))
     await callback.answer()
 
-@router.callback_query(F.data.regexp(r"^under_edit:(5\.5|6\.5|7\.5):"))
+@router.callback_query(F.data.regexp(rf"^under_edit:({UNDER_LINE_PATTERN}):"))
 async def cb_under_edit(callback: CallbackQuery, state: FSMContext):
     _, line_text, league = callback.data.split(":", 2)
     if league not in SUPPORTED_LEAGUES:

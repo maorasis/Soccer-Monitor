@@ -26,6 +26,16 @@ Every **15 seconds** during monitoring hours, the bot checks the **lowest ask** 
   - *`📈 Fair Value: 84.2¢ vs ask: 79¢ 🟢⬆️`*: the ask is below the estimate (🟢⬆️). ❌ = above it, ➖ = equal.
   - Shows "unavailable" when there isn't enough market data to calculate it.
 
+## 🏆 Leagues
+
+| | Leagues |
+| --- | --- |
+| ✅ **On by default** | Premier League · La Liga · Serie A · Bundesliga · Ligue 1 · Primeira Liga · Eredivisie · Israeli Premier League · Belgian Pro League · Swiss Super League · World Cup · UEFA Nations League |
+| ➖ **Off by default** | Euro Championship · Champions League · Europa League · Conference League · FA Cup · Carabao Cup · Copa del Rey · DFB Pokal · Coppa Italia |
+
+- Toggle any league in **Manage Leagues**.
+- ⚠️ An existing install keeps its saved list, so a newly added league (like Belgium or Switzerland) must be turned on there once.
+
 ## 🚀 Control panel
 
 - Send `/start` or `/menu` → tap buttons. **Back** / **Main menu** return.
@@ -136,13 +146,13 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 **💾 State**
 
 - `config_state.json`: leagues, limits, cooldown, schedule, report switch. Saved atomically. Not reloaded if edited by hand.
-- `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log`, sent reports. **Keep it when moving servers.**
+- `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log`, sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.**
 - `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`. 🔐 Never commit it.
 - ⚠️ No locking: **never run two daemons** with the same config or bot token.
 
 **🔄 Alert flow**
 
-1. Gamma → live events in enabled leagues, ≤ 4 h since kickoff, supported Under lines.
+1. Gamma → live events in enabled leagues, ≤ 4 h since kickoff, supported Under lines. An event's league comes from its tag labels, matched case-insensitively against `league_tags`.
 2. CLOB → order books in batches of 100 → lowest valid ask.
 3. Ask ≤ limit → claim the token in SQLite → send with a blue Rearm button (`style: primary`). A tap turns it green (`style: success`).
 4. Send failed → the claim is released for a retry. Result uncertain → the claim is kept (no duplicates).

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import unittest
 from datetime import datetime, timezone
@@ -204,28 +205,55 @@ class BotFeatureTests(unittest.TestCase):
             self.assertIn(expected, callback.answer.await_args.args[0])
             self.assertIn("Test notification", bot_ui.test_sender.await_args.args[0])
 
-    def test_schedule_persistence_overnight_and_timezone(self):
-        self.assertTrue(self.config.set_monitor_schedule("22:30", "02:15", "Europe/London"))
+    def test_schedule_persistence_overnight_in_israel_time(self):
+        # Israel is UTC+2 in January: 22:30-02:15 local is 20:30-00:15 UTC.
+        self.assertTrue(self.config.set_monitor_schedule("22:30", "02:15"))
         config = RuntimeConfig(self.path)
-        self.assertTrue(config.monitoring_active(datetime(2026, 1, 1, 23, tzinfo=timezone.utc)))
-        self.assertTrue(config.monitoring_active(datetime(2026, 1, 2, 2, 14, tzinfo=timezone.utc)))
-        self.assertFalse(config.monitoring_active(datetime(2026, 1, 2, 2, 15, tzinfo=timezone.utc)))
-        self.assertEqual(config.next_monitor_start(datetime(2026, 1, 2, 2, 15, tzinfo=timezone.utc)).hour, 22)
+        self.assertEqual(config.monitor_timezone, "Asia/Jerusalem")
+        self.assertTrue(config.monitoring_active(datetime(2026, 1, 1, 21, tzinfo=timezone.utc)))
+        self.assertTrue(config.monitoring_active(datetime(2026, 1, 2, 0, 14, tzinfo=timezone.utc)))
+        self.assertFalse(config.monitoring_active(datetime(2026, 1, 2, 0, 15, tzinfo=timezone.utc)))
+        self.assertEqual(config.next_monitor_start(datetime(2026, 1, 2, 0, 15, tzinfo=timezone.utc)).hour, 22)
         with patch.object(config, "save", return_value=False):
-            self.assertFalse(config.set_monitor_schedule("10:00", "11:00", "UTC"))
+            self.assertFalse(config.set_monitor_schedule("10:00", "11:00"))
         self.assertEqual(config.monitor_start, "22:30")
         with self.assertRaises(ValueError):
-            config.set_monitor_schedule("12:00", "12:00", "UTC")
+            config.set_monitor_schedule("12:00", "12:00")
+
+    def test_saved_timezone_is_ignored_and_not_written(self):
+        with open(self.path, "w") as f:
+            json.dump({"monitor_schedule": {"start": "10:00", "end": "11:00", "timezone": "UTC"}}, f)
+        config = RuntimeConfig(self.path)
+        self.assertEqual((config.monitor_start, config.monitor_end, config.monitor_timezone), ("10:00", "11:00", "Asia/Jerusalem"))
+        config.save()
+        with open(self.path) as f:
+            self.assertNotIn("timezone", json.load(f)["monitor_schedule"])
 
     def test_schedule_telegram_validation_and_success(self):
-        message = SimpleNamespace(text="25:00 10:00 UTC", answer=AsyncMock())
+        message = SimpleNamespace(text="25:00-10:00", answer=AsyncMock())
         state = AsyncMock()
-        asyncio.run(bot_ui.process_schedule(message, state))
+        for bad in ("25:00-10:00", "09:30 18:15 UTC", "09:30", "09:30-09:30", "09:30-18:15-20:00"):
+            message.text = bad
+            asyncio.run(bot_ui.process_schedule(message, state))
         state.clear.assert_not_awaited()
-        message.text = "09:30 18:15 UTC"
+        self.assertEqual(RuntimeConfig(self.path).monitor_end, "23:00")
+        message.text = "13:00-23:30"
         asyncio.run(bot_ui.process_schedule(message, state))
         state.clear.assert_awaited_once()
+        saved = RuntimeConfig(self.path)
+        self.assertEqual((saved.monitor_start, saved.monitor_end), ("13:00", "23:30"))
+        # Spaces and an en dash around the separator are accepted too.
+        message.text = "09:30 – 18:15"
+        asyncio.run(bot_ui.process_schedule(message, state))
         self.assertEqual(RuntimeConfig(self.path).monitor_end, "18:15")
+        # A missing leading zero is filled in, so "9:00" is stored as "09:00".
+        message.text = "9:00-8:05"
+        asyncio.run(bot_ui.process_schedule(message, state))
+        saved = RuntimeConfig(self.path)
+        self.assertEqual((saved.monitor_start, saved.monitor_end), ("09:00", "08:05"))
+        message.text = "9:0-10:00"
+        asyncio.run(bot_ui.process_schedule(message, state))
+        self.assertEqual(RuntimeConfig(self.path).monitor_end, "08:05")
 
 
 if __name__ == "__main__":

@@ -76,10 +76,10 @@ Tap the blue **🔁 Rearm in 15 min** button on an alert to get **one** follow-u
 ## 🕒 Monitoring hours
 
 - Default: **14:00–23:00 Asia/Jerusalem**.
-- To change: Settings → Monitoring Schedule → **Change schedule** → send `start end timezone`.
-  - *`14:00 23:00 Asia/Jerusalem`*
-  - *`22:00 02:00 Europe/London` (overnight works) 🌙*
-- 24-hour times, IANA timezone, start ≠ end. Applies from the next poll.
+- To change: Settings → Monitoring Schedule → **Change schedule** → send `start-end`.
+  - *`13:00-23:30`*
+  - *`22:00-02:00` (overnight works) 🌙*
+- 24-hour times (`9:00` works as `09:00`), start ≠ end. Always **Asia/Jerusalem** time; there is no timezone to enter. Applies from the next poll.
 
 ## 🗓 Daily report
 

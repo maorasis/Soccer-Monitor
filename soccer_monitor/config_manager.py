@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 from typing import Dict, List
 from datetime import timedelta, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("ConfigManager")
 
@@ -70,6 +70,8 @@ DEFAULT_LEAGUE_TAGS = {
     for label in (name, *data["polymarket_tags"])
 }
 UNDER_DEFAULT_THRESHOLDS = {5.5: 0.80, 6.5: 0.85, 7.5: 0.85, 8.5: 0.92}
+# Monitoring hours are always Israel time; the schedule input takes no timezone.
+MONITOR_TIMEZONE = "Asia/Jerusalem"
 DEFAULT_ALERT_COOLDOWN_MINUTES = 15
 MIN_ALERT_COOLDOWN_MINUTES = 2
 MAX_ALERT_COOLDOWN_MINUTES = 1440
@@ -92,7 +94,7 @@ class RuntimeConfig:
         self.under_thresholds: Dict[str, Dict[str, float]] = {}
         self.monitor_start = "14:00"
         self.monitor_end = "23:00"
-        self.monitor_timezone = "Asia/Jerusalem"
+        self.monitor_timezone = MONITOR_TIMEZONE  # fixed: never loaded, saved or edited
         self.alert_cooldown_minutes = DEFAULT_ALERT_COOLDOWN_MINUTES
         self.daily_report_enabled = True
         self.fair_value_enabled = True
@@ -121,11 +123,10 @@ class RuntimeConfig:
                     self.fair_value_enabled = fair_value
                 schedule = data.get("monitor_schedule", {})
                 try:
-                    self._validate_schedule(schedule.get("start", "14:00"), schedule.get("end", "23:00"), schedule.get("timezone", "Asia/Jerusalem"))
+                    self._validate_schedule(schedule.get("start", "14:00"), schedule.get("end", "23:00"))
                     self.monitor_start = schedule.get("start", "14:00")
                     self.monitor_end = schedule.get("end", "23:00")
-                    self.monitor_timezone = schedule.get("timezone", "Asia/Jerusalem")
-                except (ValueError, TypeError, ZoneInfoNotFoundError):
+                except (ValueError, TypeError, AttributeError):
                     logger.warning("Invalid monitoring schedule; using defaults")
                 logger.info(f"Loaded config from {self.filepath}")
             except Exception as e:
@@ -137,7 +138,7 @@ class RuntimeConfig:
         """Replace the config file atomically; return False on any write failure."""
         data = {
             "active_leagues": self.active_leagues,
-            "monitor_schedule": {"start": self.monitor_start, "end": self.monitor_end, "timezone": self.monitor_timezone},
+            "monitor_schedule": {"start": self.monitor_start, "end": self.monitor_end},
             "alert_cooldown_minutes": self.alert_cooldown_minutes,
             "daily_report_enabled": self.daily_report_enabled,
             "fair_value_enabled": self.fair_value_enabled,
@@ -201,7 +202,7 @@ class RuntimeConfig:
         return False
 
     @staticmethod
-    def _validate_schedule(start, end, timezone_name):
+    def _validate_schedule(start, end):
         for value in (start, end):
             if not isinstance(value, str) or len(value) != 5 or value[2] != ":" or not (value[:2] + value[3:]).isdigit():
                 raise ValueError("Use HH:MM")
@@ -210,16 +211,19 @@ class RuntimeConfig:
                 raise ValueError("Invalid time")
         if start == end:
             raise ValueError("Start and end must differ")
-        ZoneInfo(timezone_name)
 
-    def set_monitor_schedule(self, start, end, timezone_name):
-        """Validate and persist a daily schedule; roll back memory if saving fails."""
-        self._validate_schedule(start, end, timezone_name)
-        previous = (self.monitor_start, self.monitor_end, self.monitor_timezone)
-        self.monitor_start, self.monitor_end, self.monitor_timezone = start, end, timezone_name
+    def set_monitor_schedule(self, start, end):
+        """Validate and persist a daily schedule (local time in MONITOR_TIMEZONE); roll back memory if saving fails.
+
+        A single-digit hour such as "9:00" is stored as "09:00", since times compare as text.
+        """
+        start, end = (f"0{v}" if isinstance(v, str) and len(v) == 4 and v[1] == ":" else v for v in (start, end))
+        self._validate_schedule(start, end)
+        previous = (self.monitor_start, self.monitor_end)
+        self.monitor_start, self.monitor_end = start, end
         if self.save():
             return True
-        self.monitor_start, self.monitor_end, self.monitor_timezone = previous
+        self.monitor_start, self.monitor_end = previous
         return False
 
     def monitoring_active(self, now):

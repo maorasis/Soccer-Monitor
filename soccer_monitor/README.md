@@ -42,7 +42,7 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in the soccer monitor’s `socce
 
 The main menu also offers **View Thresholds**, including defaults and custom values, and **Live Markets**, showing only active games in enabled leagues whose freshly fetched asks are at or below their current limits. Markets above the limit or without an ask are hidden. The timestamp indicates when prices were fetched; opening the view does not send market alerts. **Send Test Notification** checks the configured alert delivery channel without creating a market alert.
 
-Use **Monitoring Schedule** to set daily start and end times and an IANA timezone (for example `14:00 23:00 Asia/Jerusalem`). Overnight schedules are supported. Changes are saved and take effect on the next poll; the schedule screen shows the next start when monitoring is inactive.
+Use **Monitoring Schedule** to set the daily start and end times as `HH:MM-HH:MM` (for example `13:00-23:30`), always in Asia/Jerusalem time. Overnight schedules are supported. Changes are saved and take effect on the next poll; the schedule screen shows the next start when monitoring is inactive.
 
 To set one Under line for every supported league at once, choose **All leagues** in the threshold menu, select the line, and enter the limit in cents. This replaces existing limits for that line, including in disabled leagues; other lines are unchanged.
 

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional, Any, Callable, Awaitable
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
@@ -344,8 +344,8 @@ async def cb_schedule(callback: CallbackQuery):
 async def cb_edit_schedule(callback: CallbackQuery, state: FSMContext):
     await state.set_state(BotStates.waiting_for_schedule)
     await callback.message.edit_text(
-        "Send start, end and timezone on one line.\nExample: 14:00 23:00 Asia/Jerusalem\n"
-        "Use 24-hour times and an IANA timezone such as Europe/London. Overnight windows are supported. Type /cancel to stop.",
+        "Send the start and end time as HH:MM-HH:MM (9:00 works too).\nExample: 13:00-23:30\n"
+        f"Times are 24-hour, {config.monitor_timezone} time. Overnight windows are supported. Type /cancel to stop.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")],
         ]),
@@ -354,14 +354,14 @@ async def cb_edit_schedule(callback: CallbackQuery, state: FSMContext):
 
 @router.message(BotStates.waiting_for_schedule)
 async def process_schedule(message: Message, state: FSMContext):
-    """Validate and save a complete start/end/timezone input or retain edit state."""
-    parts = (message.text or "").strip().split()
+    """Validate and save a start-end input like 13:00-23:30 or retain edit state."""
+    parts = re.split(r"\s*[-–—]\s*", (message.text or "").strip())
     try:
-        if len(parts) != 3:
+        if len(parts) != 2:
             raise ValueError
         saved = config.set_monitor_schedule(*parts)
-    except (ValueError, TypeError, ZoneInfoNotFoundError):
-        await message.answer("Please use different valid 24-hour times and a valid timezone, for example: 14:00 23:00 Asia/Jerusalem. Or /cancel.")
+    except (ValueError, TypeError):
+        await message.answer("Please send two different valid 24-hour times as HH:MM-HH:MM, for example: 13:00-23:30. Or /cancel.")
         return
     if not saved:
         await message.answer("Could not save the schedule. Try again, or /cancel.")

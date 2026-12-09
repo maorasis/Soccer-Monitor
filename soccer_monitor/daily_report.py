@@ -87,6 +87,10 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     if "target_at" not in columns:
         # When a poll first saw the bid reach the sell window after the alert.
         db.execute("ALTER TABLE alert_log ADD COLUMN target_at REAL")
+    if "elapsed" not in columns:
+        # Match time Polymarket showed when the alert was sent, exactly as received.
+        # NULL when it was not shown, and for alerts sent before this column existed.
+        db.execute("ALTER TABLE alert_log ADD COLUMN elapsed TEXT")
     db.execute("CREATE TABLE IF NOT EXISTS daily_reports (day TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
 
 
@@ -94,9 +98,10 @@ def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at
     """Log one delivered (or possibly delivered) alert for the daily report."""
     with db:
         db.execute("""
-            INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (token, market.condition_id, sent_at.timestamp(), market.title, market.league, market.line, ask))
+            INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask, elapsed)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (token, market.condition_id, sent_at.timestamp(), market.title, market.league, market.line, ask,
+              market.elapsed or None))
 
 
 def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: datetime,

@@ -183,7 +183,14 @@ class DailyReportTests(unittest.TestCase):
         self.assertEqual(dict(self.db.execute("SELECT token_id, peak_bid FROM alert_log")),
                          {"a": 0.94, "old": None, "done": None, "later": None})
 
-    def test_existing_alert_log_gains_the_peak_column(self):
+    def test_alert_stores_the_match_time_shown_at_alert_time(self):
+        timed = UnderMarket("Premier League", 5.5, "Arsenal vs. Chelsea", "slug", "1-1", "c-timed", elapsed="67:12")
+        record_alert(self.db, "timed", timed, 0.84, NOW)
+        record_alert(self.db, "untimed", market(6.5, "c-untimed"), 0.84, NOW)  # no match time shown
+        self.assertEqual(dict(self.db.execute("SELECT token_id, elapsed FROM alert_log")),
+                         {"timed": "67:12", "untimed": None})
+
+    def test_existing_alert_log_gains_the_peak_and_match_time_columns(self):
         db = sqlite3.connect(":memory:")
         db.execute("""CREATE TABLE alert_log (id INTEGER PRIMARY KEY, token_id TEXT NOT NULL,
             condition_id TEXT NOT NULL, sent_at REAL NOT NULL, title TEXT NOT NULL, league TEXT NOT NULL,
@@ -191,7 +198,8 @@ class DailyReportTests(unittest.TestCase):
         db.execute("INSERT INTO alert_log VALUES (1, 't', 'c', 0, 'x', 'y', 5.5, 0.8, NULL)")
         prepare_alert_history(db)
         prepare_alert_history(db)  # idempotent
-        self.assertEqual(db.execute("SELECT token_id, peak_bid FROM alert_log").fetchall(), [("t", None)])
+        self.assertEqual(db.execute("SELECT token_id, peak_bid, elapsed FROM alert_log").fetchall(),
+                         [("t", None, None)])
         db.close()
 
     def test_long_days_are_truncated(self):

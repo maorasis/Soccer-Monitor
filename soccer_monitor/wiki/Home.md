@@ -136,7 +136,7 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 **💾 State**
 
 - `config_state.json`: leagues, limits, cooldown, schedule, report switch. Saved atomically. Not reloaded if edited by hand.
-- `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log`, sent reports. **Keep it when moving servers.**
+- `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, and the peak bid after it), sent reports. **Keep it when moving servers.** The score is deliberately not stored: Polymarket updates it too slowly to be trusted.
 - `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`. 🔐 Never commit it.
 - ⚠️ No locking: **never run two daemons** with the same config or bot token.
 

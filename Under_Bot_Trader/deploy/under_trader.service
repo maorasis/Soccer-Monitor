@@ -1,0 +1,17 @@
+[Unit]
+Description=Under Bot Trader (auto-trades the soccer bot's Under alerts)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/soccer_monitor/Under_Bot_Trader
+ExecStart=__UV__ run --frozen python trader.py
+Restart=always
+RestartSec=5
+# SIGTERM leaves the resting sell orders on Polymarket; the next start picks them up.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

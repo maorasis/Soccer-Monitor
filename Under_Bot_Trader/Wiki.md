@@ -114,19 +114,25 @@ Send `/menu` (or `/start`) to the bot. Only the configured chat can use it. One 
 
 | Button | What it does |
 | --- | --- |
-| 📊 **Status** | Trading or paused, bet size, trading hours, markets enabled, open positions |
 | 📂 **Positions** | Every open position with its live bid and unrealized result, and a **Sell** button for each. See [Positions and Sell Now](#-positions-and-sell-now) |
 | 💰 **Balance** | USDC available, money in open positions, and closed-trade results for today, 7 days and all time |
 | 📈 **Stats** | Closed trades for **7 days / 30 days / all time**: win rate, net, average, best and worst, per line and per exit type |
-| 📅 **Daily Report** | Send the report for **Yesterday** or **Today (so far)** now. See [below](#-daily-report) |
 | 🔍 **Why No Trade?** | The last 15 alerts and what the bot decided about each, in plain language. See [below](#-why-no-trade) |
 | ⏸ **Pause Trading** / ▶️ **Resume Trading** | One tap toggles it |
 | 💵 **Bet Size** | Shows the current size. Send a new amount in dollars: **$5 to $10,000**, at most 2 decimals. `/cancel` aborts. **Default $100** |
+| ⚙️ **Settings** | Opens the Settings menu (below) |
+| ❌ **Close** | Deletes the menu message |
+
+**⚙️ Settings menu** (every screen under it has a *Back to Settings* button, and *Back to Main Menu* leaves it):
+
+| Button | What it does |
+| --- | --- |
+| 📊 **Status** | Trading or paused, bet size, trading hours, markets enabled, open positions |
+| 📅 **Daily Report** | Send the report for **Yesterday** or **Today (so far)** now. See [below](#-daily-report) |
 | 🏆 **Markets** | Tap a league to trade it (✅) or not (❌). The list and the defaults are **copied from the soccer bot** |
 | 🕒 **Trading Hours** | A daily window, **Asia/Jerusalem** time, entered as `HH:MM-HH:MM` (`9:00` works, overnight works, same as the soccer bot's schedule). **Any hour** removes the limit. Default: any hour |
 | 🔌 **Health** | Whether each connection worked, and when. See [below](#-health) |
 | 🔔 **Send Test Notification** | Sends a test message to the admin chat and tells you whether it arrived |
-| ❌ **Close** | Deletes the menu message |
 
 - ⏸ **Pause only stops new buys.** Open positions keep being managed: take-profit orders, stop loss, settlement hold. Pausing never leaves a position unprotected. An alert that arrives while paused is recorded but does not use up its match's one shot.
 - 💵 A new bet size applies to the **next** buys. It also sets the minimum USDC balance.
@@ -292,6 +298,8 @@ Chain reads, failure classification and cancel handling are copied from [`reem_t
 - The soccer bot's database is opened **read only**. This bot never writes to it.
 
 **🔄 Position states:** `ENTERING` → `OPEN` → `TP_FILLED` / `SL_FILLED` / `HOLD_SETTLEMENT` → `SETTLED_WIN` / `SETTLED_LOSS`. A position is saved as `ENTERING` **before** the order is sent, so a crash between the two is recovered from the chain balance.
+
+**🕒 Fills the response missed:** Polymarket can answer "nothing filled" (or accept the order as delayed) and match it a moment later, as happens on sports markets. So when the response shows no fill, the bot checks the wallet four times, 2 s apart, and a found balance is recorded as the entry: Bought message, Positions, and the 95¢ take-profit. An accepted order that is still empty stays `ENTERING` and reconcile keeps watching the wallet; an entry the bot closed as "not filled" is re-checked against the wallet every 10 minutes for 24 hours and recovered if shares show up. An entry that really bought nothing no longer uses up the match's one position, so a later line of the same match can still trade. Buy responses are logged (status, amounts, rejection code).
 
 **📉 Request economy**
 

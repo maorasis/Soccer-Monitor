@@ -59,10 +59,24 @@ class MenuTests(unittest.TestCase):
     def test_menu_command_shows_every_entry(self):
         self.menu.handle(message('/menu'))
         labels = self.buttons(self.notifier.last('sendMessage'))
-        for wanted in ('📊 Status', '📂 Positions', '💰 Balance', '📈 Stats', '📅 Daily Report', '🔍 Why No Trade?',
-                       '⏸ Pause Trading', '💵 Bet Size · $100', '🏆 Markets · 12/21', '🕒 Trading Hours', '🔌 Health',
-                       '🔔 Send Test Notification', '❌ Close'):
+        for wanted in ('📂 Positions', '💰 Balance', '📈 Stats', '🔍 Why No Trade?',
+                       '⏸ Pause Trading', '💵 Bet Size · $100', '⚙️ Settings', '❌ Close'):
             self.assertIn(wanted, labels)
+        for moved in ('📊 Status', '📅 Daily Report', '🏆 Markets · 12/21', '🕒 Trading Hours', '🔌 Health', '🔔 Send Test Notification'):
+            self.assertNotIn(moved, labels)
+
+    def test_settings_menu_holds_the_moved_entries_and_their_screens_go_back_to_it(self):
+        self.menu.handle(press('menu_settings'))
+        shown = self.notifier.last('editMessageText')
+        self.assertIn('Settings', shown['text'])
+        labels = self.buttons(shown)
+        for wanted in ('📊 Status', '📅 Daily Report', '🏆 Markets · 12/21', '🕒 Trading Hours', '🔌 Health',
+                       '🔔 Send Test Notification', '⬅️ Back to Main Menu'):
+            self.assertIn(wanted, labels)
+        for data in ('menu_status', 'menu_report', 'menu_markets', 'menu_hours', 'menu_health'):
+            self.menu.handle(press(data))
+            back = self.notifier.last('editMessageText')['reply_markup']['inline_keyboard'][-1][0]
+            self.assertEqual(back['callback_data'], 'menu_settings', data)
 
     def test_a_button_pressed_twice_at_once_runs_once(self):
         self.menu.debounce = 5

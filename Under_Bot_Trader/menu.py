@@ -27,6 +27,8 @@ logger = logging.getLogger('UnderBot.menu')
 LONG_POLL_SECONDS = 10
 LISTEN_RETRY_SECONDS = 2
 TITLE = '🛠 <b>Under Trader Control Panel</b>'
+SETTINGS_TITLE = '⚙️ <b>Settings</b>'
+SETTINGS_BACK = ('menu_settings', '⬅️ Back to Settings')
 STATS_PERIODS = {'7': ('Last 7 days', 7), '30': ('Last 30 days', 30), 'all': ('All time', None)}
 
 
@@ -64,15 +66,21 @@ class Menu:
     def main_keyboard(self):
         paused = self.settings.paused
         return {'inline_keyboard': [
-            [button('📊 Status', 'menu_status'), button('📂 Positions', 'menu_positions')],
-            [button('💰 Balance', 'menu_balance'), button('📈 Stats', 'menu_stats')],
-            [button('📅 Daily Report', 'menu_report'), button('🔍 Why No Trade?', 'menu_why')],
+            [button('📂 Positions', 'menu_positions'), button('💰 Balance', 'menu_balance')],
+            [button('📈 Stats', 'menu_stats'), button('🔍 Why No Trade?', 'menu_why')],
             [button('▶️ Resume Trading' if paused else '⏸ Pause Trading', 'toggle_pause')],
             [button(f'💵 Bet Size · ${self.settings.stake:f}', 'menu_stake')],
+            [button('⚙️ Settings', 'menu_settings')],
+            [button('❌ Close', 'menu_close')],
+        ]}
+
+    def settings_keyboard(self):
+        return {'inline_keyboard': [
+            [button('📊 Status', 'menu_status'), button('📅 Daily Report', 'menu_report')],
             [button(f'🏆 Markets · {len(self.settings.leagues)}/{len(SUPPORTED_LEAGUES)}', 'menu_markets')],
             [button('🕒 Trading Hours', 'menu_hours'), button('🔌 Health', 'menu_health')],
             [button('🔔 Send Test Notification', 'test_notification')],
-            [button('❌ Close', 'menu_close')],
+            back_row(),
         ]}
 
     def hours_line(self):
@@ -95,11 +103,11 @@ class Menu:
         enabled = set(self.settings.leagues)
         rows = [[button(f'{"✅" if name in enabled else "❌"}   {name} {flag}'.rstrip(), f'toggle_league:{name}')]
                 for name, flag in SUPPORTED_LEAGUES.items()]
-        return {'inline_keyboard': rows + [back_row()]}
+        return {'inline_keyboard': rows + [back_row(*SETTINGS_BACK)]}
 
     def report_keyboard(self):
         return {'inline_keyboard': [[button('Yesterday', 'report:yesterday'), button('Today (so far)', 'report:today')],
-                                    back_row()]}
+                                    back_row(*SETTINGS_BACK)]}
 
     def positions_screen(self):
         """(text, keyboard) with live bids: one batched book request, made only because the screen was opened."""
@@ -121,7 +129,7 @@ class Menu:
 
     def hours_screen(self):
         keyboard = {'inline_keyboard': [[button('✏️ Change hours', 'edit_hours')],
-                                        [button('♾ Any hour (no limit)', 'hours_clear')], back_row()]}
+                                        [button('♾ Any hour (no limit)', 'hours_clear')], back_row(*SETTINGS_BACK)]}
         return views.hours_text(self.settings.hours, self.clock()), keyboard
 
     def health_screen(self):
@@ -129,7 +137,7 @@ class Menu:
         failures = self.trader.failures if self.trader else 0
         open_count = len(self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ENTERING'))
         text = views.health_text(self.health, self.hours_line(), newest, self.now(), open_count, failures)
-        return text, {'inline_keyboard': [[button('🔄 Refresh', 'menu_health')], back_row()]}
+        return text, {'inline_keyboard': [[button('🔄 Refresh', 'menu_health')], back_row(*SETTINGS_BACK)]}
 
     def balance_screen(self):
         cash = self.trader.cash_or_none() if self.trader else None
@@ -210,7 +218,7 @@ class Menu:
             self.settings.set_hours(start, end)
             self.awaiting = None
             self.send('✅ Trading hours saved. They apply from the next alert.\n\n' + self.hours_screen()[0],
-                      self.main_keyboard())
+                      self.settings_keyboard())
         else:
             self.send('Send /menu to open the control panel.')
 
@@ -219,8 +227,11 @@ class Menu:
         if data == 'menu_main':
             self.awaiting = None
             self.show(query, TITLE, self.main_keyboard())
+        elif data == 'menu_settings':
+            self.awaiting = None
+            self.show(query, SETTINGS_TITLE, self.settings_keyboard())
         elif data == 'menu_status':
-            self.show(query, self.status_text(), {'inline_keyboard': [back_row('menu_main', '⬅️ Back')]})
+            self.show(query, self.status_text(), {'inline_keyboard': [back_row(*SETTINGS_BACK)]})
         elif data == 'menu_positions':
             self.show(query, *self.positions_screen())
         elif data.startswith('sellnow:'):
@@ -238,6 +249,7 @@ class Menu:
         elif data == 'menu_why':
             self.show(query, *self.why_screen())
         elif data == 'menu_report':
+            self.awaiting = None
             self.show(query, '📅 <b>Daily Report</b>\nWhich day?', self.report_keyboard())
         elif data.startswith('report:'):
             day = self.clock().astimezone(report.ZONE).date()

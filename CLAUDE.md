@@ -5,7 +5,7 @@
 
 # Project notes
 
-- Three bots: `soccer_monitor/` (live Under alerts), `reem_trading/` (copy trading, its own `pyproject.toml` and `.venv`), `sma_bot/`.
+- Four bots: `soccer_monitor/` (live Under alerts), `reem_trading/` (copy trading, its own `pyproject.toml` and `.venv`), `sma_bot/`, `Under_Bot_Trader/` (auto-trades the Under alerts, own `pyproject.toml` and `.venv`; tests: from `Under_Bot_Trader/` run `uv run python -m unittest discover -s tests`; docs: `Under_Bot_Trader/Wiki.md`).
 - Tests: from `soccer_monitor/` run `uv run python -m unittest`; from `reem_trading/` run `uv run python -m unittest discover -s tests`. CI runs both.
 - The wikis are the source of truth for docs: `soccer_monitor/wiki/Home.md` and `reem_trading/Wiki.md`. Update them together with the code.
 - The Oracle server runs the live bots. Never change its checkout (`/home/ubuntu/soccer_monitor`) or restart services without being asked.

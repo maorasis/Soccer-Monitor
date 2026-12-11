@@ -40,3 +40,18 @@ jobs:
       - name: Run tests
         working-directory: reem_trading
         run: uv run --frozen python -m unittest discover -s tests -v
+
+  under:
+    name: Under trader
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        working-directory: Under_Bot_Trader
+        run: uv sync --frozen
+      - name: Run tests
+        working-directory: Under_Bot_Trader
+        run: uv run --frozen python -m unittest discover -s tests -v

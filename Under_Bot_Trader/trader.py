@@ -1,0 +1,612 @@
+"""Under dip-trading bot: reads soccer_monitor's alerts, decides with rules.py, trades through broker.py.
+
+Flow per alert: record it in the match history -> gate (line, price, blacklist, one-shot, exposure) -> read the
+Under book and validate it -> FAK buy -> resting post-only sell at 95c. Open positions are then watched every
+cycle for the take-profit fill, the protected stop-loss window, the 60-minute settlement hold and resolution.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import html
+import logging
+import os
+import signal
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import httpx
+
+import hours
+import rules
+from broker import Broker, OrderRejected, OutcomeUnknown, auth_failure, describe_failure, redact, transient
+from menu import Menu
+from notify import ErrorAlertHandler, Notifier
+from rules import Alert, D, MatchView
+from health import DEP_ALERTS, DEP_LOOP, Health
+from leagues import SUPPORTED_LEAGUES
+from report import ZONE, build_report, cents, clean_title, dollars
+from settings import Settings
+from store import Store
+
+logger = logging.getLogger('UnderBot')
+FOLDER = Path(__file__).resolve().parent
+ALERT_POLL_SECONDS = 1.0
+POSITION_CYCLE_SECONDS = 2.0
+ORDER_CHECK_SECONDS = 10.0  # how often a resting take-profit is asked about; the book is read every cycle
+RECONCILE_SECONDS = 60
+LOW_CASH_ALERT_SECONDS = 6 * 3600
+# Estimated taker fee rate for sports markets (fee = shares * rate * p * (1 - p)); only used for the PnL estimate.
+DEFAULT_FEE_RATE = D('0.03')
+REPORT_HOUR_UTC = 1
+MIN_ORDER_SHARES = D(5)  # Polymarket's minimum order size; fewer shares cannot be sold and wait for settlement
+ENTERING_GIVE_UP_SECONDS = 300  # an unconfirmed entry is closed only after this long with no shares on the chain
+OUTCOME_CHECK_SECONDS = 180  # how often one position's resolution is looked up
+REPORT_RETRY_SECONDS = 300
+OUTAGE_ALERT_SECONDS = 60
+OUTAGE_REMINDER_SECONDS = 300
+
+
+def fee(shares, price, rate):
+    return shares * rate * price * (1 - price)
+
+
+EXIT_LABELS = {
+    'TP_95': '🎯 Take profit', 'TP_945': '🎯 Take profit', 'SL_WINDOW': '🛡️ Stop loss',
+    'SETTLEMENT_WIN': '🏁 Settled: won', 'SETTLEMENT_LOSS': '🏁 Settled: lost', 'MANUAL': '🚪 Manual sell',
+}
+
+
+def bought_message(alert, position, shares, usdc, entry_fee, entry):
+    league = f'{alert.league} {SUPPORTED_LEAGUES.get(alert.league, "")}'.strip()
+    lines = [f'🟢 <b>Bought</b>' + (f' · {html.escape(league)}' if league else ''),
+             f'⚽ {html.escape(clean_title(alert.title))}', f'📊 Under {alert.line:g}',
+             f'💰 Alert {cents(alert.price)} → filled {cents(entry)} ({(entry - alert.price) * 100:+.1f}¢)',
+             f'🧾 {shares:.2f} shares · ${usdc:.2f} (fee ≈ ${entry_fee:.2f})',
+             f'🎯 Sell order at {cents(position["tp_target_price"])}' if position['tp_target_price'] else
+             '🎯 Sell order not placed yet: retrying']
+    if position['latency_ms'] is not None:
+        lines.append(f'⏱ {position["latency_ms"] / 1000:.1f} s from the alert')
+    return '\n'.join(lines)
+
+
+def sold_message(position, exit_type, price, received, pnl, now):
+    held = int((now - (position['entry_ts'] or now)) // 60)
+    icon = '✅' if pnl > 0 else '🔻'
+    league = position['league'] or ''
+    return '\n'.join([
+        f'{icon} <b>Sold</b> · {EXIT_LABELS.get(exit_type, exit_type)}' + (f' · {html.escape(league)}' if league else ''),
+        f'⚽ {html.escape(clean_title(position["title"]) or position["match_id"])} · Under {position["line"]:g}',
+        f'📈 Bought {cents(position["entry_price"])} → sold {cents(price)}',
+        f'🧾 ${D(position["usdc_invested"]):.2f} in → ${received:.2f} out',
+        f'💵 Net {dollars(pnl)} · held {held} min'])
+
+
+class Trader:
+    def __init__(self, store, broker, notifier, alerts_db, fee_rate=DEFAULT_FEE_RATE, sleep=time.sleep, clock=time.time,
+                 health=None):
+        self.store, self.broker, self.notify = store, broker, notifier
+        self.health = health or Health(clock)
+        self.settings = Settings(store)
+        self.alerts_db, self.fee_rate, self.sleep, self.clock = alerts_db, fee_rate, sleep, clock
+        self.failures = 0
+        self.next_reconcile = 0.0
+        self.next_positions = 0.0
+        self.order_checked = {}
+        self.outcome_checked = {}
+        self.gone_seen = set()
+        self.failing_since = None
+        self.outage_notified = False
+        self.report_retry_at = 0.0
+        self.last_reminder = 0.0
+
+    # ---- alerts -------------------------------------------------------------------------------------------
+    def start_cursor(self):
+        """First start: skip the alert history that already exists; only alerts from now on are considered."""
+        if self.store.get('cursor') is None:
+            newest = self.alerts_db.execute('SELECT COALESCE(MAX(id), 0) FROM alert_log').fetchone()[0]
+            self.store.put('cursor', newest)
+
+    def new_alerts(self):
+        cursor = int(self.store.get('cursor', 0))
+        rows = self.alerts_db.execute('''SELECT id, token_id, condition_id, sent_at, title, league, line, ask, elapsed
+                                         FROM alert_log WHERE id > ? ORDER BY sent_at, line, id''', (cursor,)).fetchall()
+        return [Alert(row_id=row[0], token_id=str(row[1]), condition_id=row[2] or '', ts=row[3], title=row[4],
+                      league=row[5], line=float(row[6]), price=rules.price_of(row[7]), elapsed=row[8] or '',
+                      match_id=rules.match_id_from_title(row[4]), is_repeat=False)
+                for row in rows]
+
+    def newest_alert_ts(self):
+        """When the soccer bot last logged an alert (for the Health screen), or None."""
+        return self.alerts_db.execute('SELECT MAX(sent_at) FROM alert_log').fetchone()[0]
+
+    def handle_alerts(self):
+        try:
+            alerts = self.new_alerts()
+        except Exception as exc:
+            self.health.fail(DEP_ALERTS, type(exc).__name__)
+            raise
+        self.health.ok(DEP_ALERTS)
+        for alert in alerts:
+            try:
+                self.handle_alert(alert)
+            except Exception as exc:
+                # One bad alert must not block the ones behind it, and must not vanish silently.
+                if self.credentials_refused(exc):
+                    pass
+                elif transient(exc):
+                    logger.warning('Alert %s not handled (%s)', alert.row_id, type(exc).__name__)
+                else:
+                    logger.error('Alert %s (%s U%g) failed: %s', alert.row_id, alert.match_id, alert.line,
+                                 describe_failure(exc), exc_info=True)
+            finally:
+                self.store.put('cursor', max(alert.row_id, int(self.store.get('cursor', 0))))
+
+    def credentials_refused(self, exc):
+        """On HTTP 401/403 stop opening new positions (open ones are still watched) and say so. True when it was one."""
+        if not auth_failure(exc):
+            return False
+        if not self.settings.paused:
+            self.settings.set_paused(True)
+            self.notify.send('🛑 Polymarket refused the credentials (HTTP 401/403). New trades are paused; open '
+                             'positions are still watched. Fix the API credentials, then press Resume in /menu.')
+        return True
+
+    def handle_alert(self, alert):
+        # Evaluated here, not when the batch was read: two alerts on one token in a batch must not both look new.
+        alert = dataclasses.replace(alert, is_repeat=self.store.token_seen(alert.token_id))
+        prior_reason, opened = self.store.match(alert.match_id)
+        previous = self.store.previous_alert_ts(alert.match_id, alert.ts)
+        trigger = rules.blacklist_trigger(alert, previous)
+        self.store.add_alert(alert)  # Rule 0: always, before any filter.
+        if trigger:
+            self.store.blacklist(alert.match_id, trigger)
+        view, open_count = MatchView(prior_reason, opened, previous), self.store.open_count()
+        # The balance is an on-chain read: only an alert that passes every other rule pays for it.
+        stake, leagues, paused = self.settings.stake, self.settings.leagues, self.settings.paused
+        open_now = hours.is_open(self.settings.hours, datetime.fromtimestamp(self.clock(), timezone.utc))
+        decision = rules.gate(alert, view, trigger, open_count, stake, self.clock(), stake, leagues, paused, open_now)
+        if decision == 'PASS':
+            free = self.cash_or_none()
+            decision = rules.gate(alert, view, trigger, open_count, free if free is not None else D(0), self.clock(),
+                                  stake, leagues, paused, open_now)
+        if decision != 'PASS':
+            self.store.log_alert(alert, decision)
+            logger.info('%s %s U%g @ %s -> %s', alert.match_id, alert.league, alert.line, alert.price, decision)
+            return
+        self.enter(alert)
+
+    def cash_or_none(self):
+        try:
+            return self.broker.cash()
+        except Exception as exc:
+            logger.warning('Balance not read (%s); treating cash as unavailable', type(exc).__name__)
+            return None
+
+    # ---- entry --------------------------------------------------------------------------------------------
+    def read_book(self, alert):
+        """Validated Under book, retrying a suspended (goal / VAR) book every 3 seconds, up to 10 reads."""
+        check = None
+        for attempt in range(rules.SUSPENDED_RETRIES):
+            try:
+                book = self.broker.books([alert.token_id]).get(alert.token_id)
+            except Exception as exc:
+                if not transient(exc):
+                    raise
+                logger.warning('Book read failed for %s (%s); retrying', alert.match_id, type(exc).__name__)
+                book = None
+                if attempt == rules.SUSPENDED_RETRIES - 1:
+                    raise
+            if book is not None:
+                check = rules.check_book(book, alert)
+                if check.decision != 'SUSPENDED':
+                    return book, check
+            if attempt < rules.SUSPENDED_RETRIES - 1:
+                self.sleep(rules.SUSPENDED_RETRY_SECONDS)
+        return None, check
+
+    def enter(self, alert):
+        received = self.clock()
+        try:
+            stake = self.settings.stake
+            book, check = self.read_book(alert)
+        except Exception as exc:
+            if not transient(exc):
+                raise
+            self.store.log_alert(alert, 'SKIP_BOOK_UNAVAILABLE')
+            logger.warning('Book not read for %s (%s)', alert.match_id, type(exc).__name__)
+            return
+        if book is None:
+            self.store.log_alert(alert, 'SKIP_MARKET_SUSPENDED', check and check.best_ask, check and check.spread)
+            return
+        if check.decision != 'OK':
+            self.store.log_alert(alert, check.decision, check.best_ask, check.spread)
+            logger.info('%s U%g skipped: %s (ask %s, spread %s)', alert.match_id, alert.line, check.decision,
+                        check.best_ask, check.spread)
+            return
+        position_id = 'pos_' + uuid.uuid4().hex[:10]
+        # The claim precedes the order: a crash between them is reconciled from the chain balance (ENTERING).
+        self.store.create_position(position_id, alert)
+        try:
+            fill = self.broker.buy_fak(alert.token_id, stake, check.best_ask, book.tick)
+        except OrderRejected as exc:
+            self.store.update_position(position_id, status='CLOSED')
+            self.store.log_alert(alert, 'SKIP_ORDER_REJECTED', check.best_ask, check.spread)
+            logger.warning('Entry rejected for %s: %s', alert.match_id, exc.reason)
+            self.notify.send(f'⚠️ Entry rejected: {html.escape(alert.title)} U{alert.line:g}\n{html.escape(exc.reason)}')
+            return
+        except OutcomeUnknown:
+            self.store.log_alert(alert, 'EXECUTED_UNCONFIRMED', check.best_ask, check.spread)
+            logger.warning('Entry outcome unknown for %s; reconciling from the chain', alert.match_id)
+            self.next_reconcile = 0.0
+            return
+        if fill.shares <= 0:
+            self.store.update_position(position_id, status='CLOSED')
+            self.store.log_alert(alert, 'SKIP_NOT_FILLED', check.best_ask, check.spread)
+            return
+        self.store.log_alert(alert, 'EXECUTED', check.best_ask, check.spread)
+        self.open_position(position_id, alert, fill.shares, fill.usdc, received=received, tick=book.tick)
+
+    def open_position(self, position_id, alert, shares, usdc, received=None, price=None, tick=None):
+        entry = price if price is not None else usdc / shares
+        entry_fee = fee(shares, entry, self.fee_rate)
+        now = self.clock()
+        self.store.update_position(
+            position_id, status='OPEN', entry_price=entry, shares=shares, usdc_invested=usdc, entry_fee_usdc=entry_fee,
+            entry_ts=now, latency_ms=None if received is None else int((now - alert.ts) * 1000),
+            slippage_cents=(entry - alert.price) * 100)
+        position = self.store.position(position_id)
+        self.place_take_profit(position, tick)
+        position = self.store.position(position_id)
+        self.notify.send(bought_message(alert, position, shares, usdc, entry_fee, entry))
+
+    def place_take_profit(self, position, tick=None):
+        entry, shares = D(position['entry_price']), D(position['shares'])
+        if shares < MIN_ORDER_SHARES:
+            self.park_dust(position)
+            return
+        target = rules.tp_price_for(entry)
+        if tick is None:  # Only a re-placement needs the book; a fresh entry passes the tick it just read.
+            book = self.broker.books([position['token_id']]).get(position['token_id'])
+            tick = book.tick if book else D('0.01')
+        try:
+            order_id, placed = self.broker.sell_post_only(position['token_id'], shares, target, tick)
+        except OrderRejected as exc:
+            if exc.code != 'post_only_would_cross':
+                logger.error('Take-profit for %s not placed: %s', position['position_id'], exc.reason)
+                self.notify.send(f'🛑 Take-profit not placed for {html.escape(position["title"] or "")}: {html.escape(exc.reason)}',
+                                 key=('tp', position['position_id']), every=300)
+                return
+            # The market is already at or above the target: take the profit now with a plain FAK sell at 95c.
+            fill = self.broker.sell_fak(position['token_id'], shares, rules.TP_PRICE, tick)
+            if fill.shares > 0:
+                self.sold(position, fill, 'TP_95', taker=True)
+            return
+        self.store.update_position(position['position_id'], tp_order_id=order_id, tp_target_price=placed)
+
+    def park_dust(self, position):
+        """Fewer shares than Polymarket's minimum order cannot be sold: hold them to settlement, no retries."""
+        self.store.update_position(position['position_id'], status='HOLD_SETTLEMENT', tp_order_id=None)
+        self.notify.send(f'🧩 Only {D(position["shares"]):.2f} shares of {html.escape(position["title"] or "")} '
+                         f'U{position["line"]:g} are left, below the {MIN_ORDER_SHARES} minimum order. '
+                         'They are held to settlement.')
+
+    def bank(self, position, shares, proceeds, exit_fee):
+        """Record a partial sale: fewer shares are left and the money is added to the position's realized total."""
+        realized = D(position['realized_usdc']) + proceeds - exit_fee
+        self.store.update_position(position['position_id'], shares=D(position['shares']) - shares, realized_usdc=realized)
+        return self.store.position(position['position_id'])
+
+    def sold(self, position, fill, exit_type, taker):
+        """A sell filled `fill.shares`: close the position when none are left, else bank it and carry on."""
+        price = fill.usdc / fill.shares
+        exit_fee = fee(fill.shares, price, self.fee_rate) if taker else D(0)
+        if fill.shares + D('0.01') >= D(position['shares']):
+            self.finish(position, exit_type, price, fill.usdc, exit_fee)
+        else:
+            left = self.bank(position, fill.shares, fill.usdc, exit_fee)
+            self.store.update_position(position['position_id'], tp_order_id=None)
+            if D(left['shares']) < MIN_ORDER_SHARES:
+                self.park_dust(self.store.position(position['position_id']))
+
+    def finish(self, position, exit_type, price, proceeds, exit_fee, status=None):
+        pnl = (D(position['realized_usdc']) + proceeds - exit_fee - D(position['entry_fee_usdc'])
+               - D(position['usdc_invested']))
+        final = status or {'TP_95': 'TP_FILLED', 'TP_945': 'TP_FILLED', 'SL_WINDOW': 'SL_FILLED',
+                           'MANUAL': 'MANUAL_SOLD'}.get(exit_type, 'CLOSED')
+        self.store.close_position(position['position_id'], final, exit_type, price, pnl, self.clock())
+        self.notify.send(sold_message(position, exit_type, price, proceeds + D(position['realized_usdc']), pnl,
+                                      self.clock()))
+
+    def cycle_positions(self):
+        positions = self.store.positions('OPEN')
+        if not positions:
+            return
+        books = self.broker.books([p['token_id'] for p in positions])
+        for position in positions:
+            try:
+                self.watch(position, books.get(position['token_id']))
+            except Exception as exc:
+                if not transient(exc):
+                    raise
+                logger.warning('Position %s not checked (%s)', position['position_id'], type(exc).__name__)
+
+    def watch(self, position, book):
+        if position['tp_order_id'] is None:
+            self.place_take_profit(position, book.tick if book else None)
+            return
+        shares = D(position['shares'])
+        now = self.clock()
+        if now - self.order_checked.get(position['position_id'], -1e12) >= ORDER_CHECK_SECONDS:
+            self.order_checked[position['position_id']] = now
+            status, matched = self.broker.order(position['tp_order_id'])
+            if matched is not None and matched >= shares:
+                self.take_profit_filled(position)
+                return
+            if status == 'GONE' or status.startswith('CANCEL'):
+                # The exchange forgot a finished order after a while: the chain balance tells filled from lost.
+                if self.broker.shares_held(position['token_id']) < shares * D('0.99'):
+                    # A lagging RPC could report a low balance: act only when two checks in a row agree.
+                    if position['position_id'] not in self.gone_seen:
+                        self.gone_seen.add(position['position_id'])
+                        self.order_checked[position['position_id']] = -1e12
+                        return
+                    self.gone_seen.discard(position['position_id'])
+                    self.take_profit_filled(position)
+                else:
+                    self.gone_seen.discard(position['position_id'])
+                    self.store.update_position(position['position_id'], tp_order_id=None)
+                    self.place_take_profit(self.store.position(position['position_id']), book.tick if book else None)
+                return
+        if book is None:
+            return
+        entry = D(position['entry_price'])
+        if rules.stop_loss_due(book, entry):
+            self.stop_loss(position, book)
+        elif rules.settlement_hold_due(book, self.clock() - position['entry_ts']):
+            if self.broker.cancel(position['tp_order_id']):
+                self.store.update_position(position['position_id'], status='HOLD_SETTLEMENT')
+                self.notify.send(f'⏳ Holding to settlement: {html.escape(position["title"] or "")} U{position["line"]:g} '
+                                 f'(bid {book.best_bid * 100:.1f}¢)')
+
+    def take_profit_filled(self, position):
+        price, shares = D(position['tp_target_price']), D(position['shares'])
+        self.finish(position, 'TP_945' if price == rules.TP_PRICE_HIGH_ENTRY else 'TP_95', price, shares * price, D(0))
+
+    def stop_loss(self, position, book):
+        self.exit_at_market(position, book, 'SL_WINDOW', rules.stop_loss_sell_price(book, D(position['entry_price'])))
+
+    def exit_at_market(self, position, book, exit_type, floor):
+        """Cancel the take-profit, then sell what is left with a FAK sell no lower than `floor`.
+
+        Returns False when the cancel was not confirmed (nothing sold, nothing changed), else True. The take-profit is
+        never left alive next to a sell: it could fill at the same moment.
+        """
+        if position['tp_order_id'] and not self.broker.cancel(position['tp_order_id']):
+            return False
+        matched = D(0)
+        if position['tp_order_id']:
+            _, matched = self.broker.order(position['tp_order_id'])
+            matched = matched or D(0)
+        if matched > 0:  # The take-profit filled partly before it was cancelled.
+            position = self.bank(position, matched, matched * D(position['tp_target_price']), D(0))
+        remaining = D(position['shares'])
+        if remaining <= 0:
+            self.finish(position, 'TP_95', D(position['tp_target_price']), D(0), D(0))
+            return True
+        if remaining < MIN_ORDER_SHARES:
+            self.park_dust(position)
+            return True
+        fill = self.broker.sell_fak(position['token_id'], remaining, floor, book.tick)
+        if position['status'] == 'OPEN':
+            self.store.update_position(position['position_id'], tp_order_id=None)  # Re-armed next cycle if still open.
+        if fill.shares <= 0:
+            logger.warning('%s sell for %s found no buyer', exit_type, position['position_id'])
+            return True
+        self.sold(position, fill, exit_type, taker=True)
+        return True
+
+    def sell_now(self, position_id):
+        """The menu's Sell Now: sell a position at market. Returns (done, text) for the user."""
+        position = self.store.position(position_id)
+        if position is None or position['status'] not in ('OPEN', 'HOLD_SETTLEMENT'):
+            return False, 'This position is no longer open.'
+        try:
+            book = self.broker.books([position['token_id']]).get(position['token_id'])
+            if book is None or book.best_bid is None:
+                return False, 'Nobody is bidding right now. Try again in a moment.'
+            if not self.exit_at_market(position, book, 'MANUAL', rules.manual_sell_floor(book)):
+                return False, 'Could not confirm cancelling the sell order, so nothing was sold. Try again.'
+        except Exception as exc:
+            if not transient(exc) and not isinstance(exc, OrderRejected):
+                raise
+            logger.warning('Manual sell of %s failed (%s)', position_id, type(exc).__name__)
+            return False, f'The sale failed ({type(exc).__name__}). Check the position and try again.'
+        after = self.store.position(position_id)
+        if after['status'] == 'MANUAL_SOLD':
+            return True, 'Sold. The details are in the Sold message.'
+        if D(after['shares']) < D(position['shares']):
+            return True, f'Sold {D(position["shares"]) - D(after["shares"]):.2f} shares; the rest stays open.'
+        return False, 'No buyer took the order at an acceptable price, so the position stays open.'
+
+    # ---- reconciliation (every 60 s) -------------------------------------------------------------------------
+    def reconcile(self):
+        for position in self.store.positions('ENTERING'):
+            held = self.broker.shares_held(position['token_id'])
+            if held > 0:
+                alert_price = D(position['alert_price'])
+                fake = Alert(0, position['token_id'], position['condition_id'] or '', position['created'],
+                             position['title'] or '', '', position['line'], alert_price, '', position['match_id'], False)
+                logger.warning('Recovered position %s from the chain balance (%s shares)', position['position_id'], held)
+                self.open_position(position['position_id'], fake, held, held * alert_price, price=alert_price)
+            elif self.clock() - position['created'] > ENTERING_GIVE_UP_SECONDS:
+                self.store.update_position(position['position_id'], status='CLOSED')
+                self.notify.send(f'⚠️ An entry on {html.escape(position["title"] or position["match_id"])} U{position["line"]:g} '
+                                 f'was never confirmed and no shares were found after {ENTERING_GIVE_UP_SECONDS // 60} minutes. '
+                                 'Closed in the bot; check the Polymarket wallet to be sure.')
+        for position in self.store.positions('OPEN', 'HOLD_SETTLEMENT'):
+            # A missing or vanished take-profit is handled each cycle by watch(); only resolution is checked here.
+            if not position['condition_id']:
+                continue
+            if self.clock() - self.outcome_checked.get(position['position_id'], -1e12) < OUTCOME_CHECK_SECONDS:
+                continue
+            self.outcome_checked[position['position_id']] = self.clock()
+            try:
+                outcome = self.broker.outcome(position['condition_id'], position['token_id'])
+                if outcome is not None:
+                    self.settle(self.store.position(position['position_id']), outcome)
+            except Exception as exc:  # one position's failure must not skip the others
+                if not transient(exc):
+                    raise
+                logger.warning('Resolution of %s not read (%s)', position['position_id'], type(exc).__name__)
+        cash = self.cash_or_none()
+        if cash is not None and cash < self.settings.stake:
+            self.notify.send(f'⚠️ USDC balance low: ${cash:.2f} (a trade needs ${self.settings.stake})',
+                             key='low-cash', every=LOW_CASH_ALERT_SECONDS)
+
+    def settle(self, position, outcome):
+        if position['status'] not in ('OPEN', 'HOLD_SETTLEMENT'):
+            return
+        shares = D(position['shares'])
+        if position['tp_order_id'] and position['status'] == 'OPEN' and not self.broker.cancel(position['tp_order_id']):
+            logger.warning('Take-profit order of %s could not be cancelled at settlement', position['position_id'])
+            self.notify.send(f'⚠️ The sell order of {html.escape(position["title"] or "")} U{position["line"]:g} could not '
+                             'be confirmed cancelled after the market resolved. Check it on Polymarket.',
+                             key=('cancel', position['position_id']), every=3600)
+        won = outcome == 'WON'
+        self.finish(position, 'SETTLEMENT_WIN' if won else 'SETTLEMENT_LOSS', D(1) if won else D(0),
+                    shares if won else D(0), D(0), status='SETTLED_WIN' if won else 'SETTLED_LOSS')
+        if won:
+            self.notify.send('💰 Winning shares are settled on Polymarket; redeem them there (automatic redeem is not built yet).',
+                             key='redeem', every=3600)
+
+    # ---- daily report ---------------------------------------------------------------------------------------
+    def daily_report(self, now=None):
+        """Once a day after 01:00 UTC: yesterday (Israel date) plus the last 7 days. No positions, no report."""
+        now = datetime.now(timezone.utc) if now is None else now
+        if now.hour < REPORT_HOUR_UTC:
+            return False
+        day = now.astimezone(ZONE).date() - timedelta(days=1)
+        if self.store.report_sent(day.isoformat()) or self.clock() < self.report_retry_at:
+            return False
+        self.report_retry_at = self.clock() + REPORT_RETRY_SECONDS
+        text = build_report(self.store, day)
+        if text and not self.notify.send(text):
+            return False  # not delivered (or not configured): the report is tried again on the next cycle
+        self.store.mark_report(day.isoformat())
+        return text is not None
+
+    # ---- main loop ------------------------------------------------------------------------------------------
+    def cycle_failed(self, exc):
+        """Called by the main loop when a cycle raised: classify, log without secrets, announce a lasting outage."""
+        self.failures += 1
+        self.health.fail(DEP_LOOP, type(exc).__name__)
+        now = self.clock()
+        if self.credentials_refused(exc):
+            return
+        if transient(exc):
+            logger.warning('Temporary problem (%s)', describe_failure(exc))
+        else:
+            logger.error('Cycle failed: %s', describe_failure(exc), exc_info=True)
+        if self.failing_since is None:
+            self.failing_since = now
+        if now - self.failing_since >= OUTAGE_ALERT_SECONDS and (
+                not self.outage_notified or now - self.last_reminder >= OUTAGE_REMINDER_SECONDS):
+            self.outage_notified, self.last_reminder = True, now
+            self.notify.send(f'🛑 The trader has been failing for {int(now - self.failing_since)} s: '
+                             f'{html.escape(describe_failure(exc))}')
+
+    def cycle_ok(self):
+        if self.outage_notified:
+            self.notify.send('✅ The trader is working again.')
+        self.failures, self.failing_since, self.outage_notified = 0, None, False
+
+    def run_once(self):
+        self.handle_alerts()
+        if self.clock() >= self.next_positions:
+            self.next_positions = self.clock() + POSITION_CYCLE_SECONDS
+            self.cycle_positions()
+        if self.clock() >= self.next_reconcile:
+            self.next_reconcile = self.clock() + RECONCILE_SECONDS
+            self.reconcile()
+        self.daily_report()
+        self.health.ok(DEP_LOOP)
+
+
+def open_alerts_db(path):
+    db = sqlite3.connect(f'file:{Path(path).as_posix()}?mode=ro', uri=True)
+    db.execute('PRAGMA query_only=ON')
+    return db
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='Read-only: verify configuration, alert DB and balance, then exit')
+    args = parser.parse_args()
+    from dotenv import load_dotenv
+    load_dotenv(FOLDER / '.env')
+
+    def required(name):
+        value = os.getenv(name, '').strip()
+        if not value:
+            raise SystemExit(f'Missing {name}; configure Under_Bot_Trader/.env first')
+        return value
+    wallet = required('UNDER_WALLET_ADDRESS')
+    rpc = os.getenv('POLYGON_RPC_URL', 'https://polygon.drpc.org')
+    alerts_path = Path(os.getenv('ALERTS_DB', FOLDER.parent / 'soccer_monitor' / 'live_under_alerts.sqlite3'))
+    if not alerts_path.exists():
+        raise SystemExit(f'Alert database not found: {alerts_path}')
+    fee_rate = D(os.getenv('FEE_RATE', str(DEFAULT_FEE_RATE)))
+    stopped = False
+
+    def stop(*_):
+        nonlocal stopped
+        stopped = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    with httpx.Client(timeout=15) as http:
+        notifier = Notifier(http, os.getenv('UNDER_TELEGRAM_BOT_TOKEN', '').strip(), os.getenv('UNDER_TELEGRAM_CHAT_ID', '').strip())
+        if args.check:
+            from broker import collateral_balance
+            logger.info('Wallet %s holds $%s; alert DB %s', wallet, collateral_balance(http, wallet, rpc), alerts_path)
+            return
+        from polymarket import SecureClient
+        client = SecureClient.create(private_key=required('UNDER_PRIVATE_KEY'), wallet=wallet)
+        store = Store(FOLDER / 'under_state.sqlite3')
+        alerts_db = open_alerts_db(alerts_path)
+        health = Health()
+        trader = Trader(store, Broker(client, http, wallet, rpc, health), notifier, alerts_db, fee_rate, health=health)
+        trader.start_cursor()
+        logging.getLogger().addHandler(ErrorAlertHandler(notifier))
+        menu = Menu(notifier, trader.settings, store, os.getenv('UNDER_TELEGRAM_CHAT_ID', '').strip(), trader=trader, health=health)
+        if menu.enabled:
+            menu.start_listener(httpx.Client())
+        else:
+            logger.warning('Telegram menu disabled: set UNDER_TELEGRAM_BOT_TOKEN and a numeric UNDER_TELEGRAM_CHAT_ID')
+        notifier.send('🤖 Under trader online')
+        try:
+            while not stopped:
+                try:
+                    trader.run_once()
+                    trader.cycle_ok()
+                except Exception as exc:
+                    trader.cycle_failed(exc)
+                if menu.enabled:
+                    menu.poll(wait=ALERT_POLL_SECONDS)  # answers a button press at once, else waits one second
+                else:
+                    time.sleep(ALERT_POLL_SECONDS)
+        finally:
+            # Resting take-profit orders stay on Polymarket; the next start picks them up from the database.
+            menu.stop()
+            notifier.send('🔄 Under trader stopped; open orders were left in place')
+            store.close()
+
+
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    main()

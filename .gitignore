@@ -12,3 +12,4 @@ env/
 sma_state.json
 config_state.json
 live_under_alerts.sqlite3*
+under_state.sqlite3*

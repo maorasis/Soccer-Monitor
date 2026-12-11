@@ -6,7 +6,10 @@
 set -euo pipefail
 DIR=/home/ubuntu/soccer_monitor/Under_Bot_Trader
 [ -d "$DIR" ] || { echo "Missing $DIR: deploy main first."; exit 2; }
-UV=$(command -v uv || ls "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" /usr/local/bin/uv 2>/dev/null | head -1)
+UV=$(command -v uv || true)
+for candidate in "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" /usr/local/bin/uv; do
+    [ -n "$UV" ] || { [ -x "$candidate" ] && UV=$candidate; } || true
+done
 [ -n "$UV" ] || { echo "uv not found"; exit 2; }
 cd "$DIR"
 "$UV" sync --frozen

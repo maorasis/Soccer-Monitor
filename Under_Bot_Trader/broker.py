@@ -247,9 +247,12 @@ class Broker:
             return Fill('', D(0), D(0))
         response = self._post(signed)
         if not response.ok:
+            logger.warning('Buy not accepted: code=%s message=%s', response.code, getattr(response, 'message', ''))
             if str(response.code) in ('fak_not_filled', 'unmatched'):
                 return Fill('', D(0), D(0))
             raise OrderRejected(f'{response.code}: {getattr(response, "message", "")}', str(response.code))
+        logger.info('Buy accepted: status=%s taking=%s making=%s', getattr(response, 'status', '?'),
+                    response.taking_amount, response.making_amount)
         return Fill(str(response.order_id), D(response.taking_amount), D(response.making_amount))
 
     def sell_post_only(self, token, shares, price, tick):

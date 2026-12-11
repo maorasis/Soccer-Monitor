@@ -44,7 +44,11 @@ LOW_CASH_ALERT_SECONDS = 6 * 3600
 DEFAULT_FEE_RATE = D('0.03')
 REPORT_HOUR_UTC = 1
 MIN_ORDER_SHARES = D(5)  # Polymarket's minimum order size; fewer shares cannot be sold and wait for settlement
-ENTERING_GIVE_UP_SECONDS = 300  # an unconfirmed entry is closed only after this long with no shares on the chain
+LATE_FILL_CHECKS = 4  # wallet checks, LATE_FILL_SECONDS apart, after an order that reported no fill
+LATE_FILL_SECONDS = 2
+ORPHAN_WINDOW_SECONDS = 86400  # an entry closed as "not filled" is re-checked against the wallet for this long
+ORPHAN_CHECK_SECONDS = 600
+ENTERING_GIVE_UP_SECONDS = 300 # an unconfirmed entry is closed only after this long with no shares on the chain
 OUTCOME_CHECK_SECONDS = 180  # how often one position's resolution is looked up
 REPORT_RETRY_SECONDS = 300
 OUTAGE_ALERT_SECONDS = 60
@@ -98,6 +102,7 @@ class Trader:
         self.next_positions = 0.0
         self.order_checked = {}
         self.outcome_checked = {}
+        self.orphan_checked = {}
         self.gone_seen = set()
         self.failing_since = None
         self.outage_notified = False
@@ -235,6 +240,7 @@ class Trader:
             fill = self.broker.buy_fak(alert.token_id, stake, check.best_ask, book.tick)
         except OrderRejected as exc:
             self.store.update_position(position_id, status='CLOSED')
+            self.store.release_match(alert.match_id)
             self.store.log_alert(alert, 'SKIP_ORDER_REJECTED', check.best_ask, check.spread)
             logger.warning('Entry rejected for %s: %s', alert.match_id, exc.reason)
             self.notify.send(f'⚠️ Entry rejected: {html.escape(alert.title)} U{alert.line:g}\n{html.escape(exc.reason)}')
@@ -245,11 +251,40 @@ class Trader:
             self.next_reconcile = 0.0
             return
         if fill.shares <= 0:
+            # The response can say "nothing filled" while the match lands a moment later (sports markets delay
+            # matching), so the wallet decides, not the response.
+            late = self.late_shares(alert.token_id)
+            if late > 0:
+                logger.warning('Order reported no fill for %s but %s shares arrived; recording the entry', alert.match_id, late)
+                self.store.log_alert(alert, 'EXECUTED', check.best_ask, check.spread)
+                self.open_position(position_id, alert, late, late * check.best_ask, received=received,
+                                   price=check.best_ask, tick=book.tick)
+                return
+            if fill.order_id:  # accepted but not matched yet: reconcile keeps watching the wallet
+                self.store.log_alert(alert, 'EXECUTED_UNCONFIRMED', check.best_ask, check.spread)
+                self.next_reconcile = 0.0
+                return
             self.store.update_position(position_id, status='CLOSED')
+            self.store.release_match(alert.match_id)
             self.store.log_alert(alert, 'SKIP_NOT_FILLED', check.best_ask, check.spread)
             return
         self.store.log_alert(alert, 'EXECUTED', check.best_ask, check.spread)
         self.open_position(position_id, alert, fill.shares, fill.usdc, received=received, tick=book.tick)
+
+    def late_shares(self, token):
+        """Shares of the token in the wallet, checked for ~6 s after an order that reported no fill."""
+        for attempt in range(LATE_FILL_CHECKS):
+            try:
+                held = self.broker.shares_held(token)
+            except Exception as exc:
+                if not transient(exc):
+                    raise
+                held = D(0)
+            if held >= D('0.01'):
+                return held
+            if attempt < LATE_FILL_CHECKS - 1:
+                self.sleep(LATE_FILL_SECONDS)
+        return D(0)
 
     def open_position(self, position_id, alert, shares, usdc, received=None, price=None, tick=None):
         entry = price if price is not None else usdc / shares
@@ -434,20 +469,41 @@ class Trader:
         return False, 'No buyer took the order at an acceptable price, so the position stays open.'
 
     # ---- reconciliation (every 60 s) -------------------------------------------------------------------------
+    def recover(self, position, held):
+        """Shares are in the wallet for an entry the bot did not record: open it now (take-profit and Bought message)."""
+        alert_price = D(position['alert_price'])
+        fake = Alert(0, position['token_id'], position['condition_id'] or '', position['created'],
+                     position['title'] or '', '', position['line'], alert_price, '', position['match_id'], False)
+        logger.warning('Recovered position %s from the chain balance (%s shares)', position['position_id'], held)
+        self.open_position(position['position_id'], fake, held, held * alert_price, price=alert_price)
+
     def reconcile(self):
         for position in self.store.positions('ENTERING'):
             held = self.broker.shares_held(position['token_id'])
             if held > 0:
-                alert_price = D(position['alert_price'])
-                fake = Alert(0, position['token_id'], position['condition_id'] or '', position['created'],
-                             position['title'] or '', '', position['line'], alert_price, '', position['match_id'], False)
-                logger.warning('Recovered position %s from the chain balance (%s shares)', position['position_id'], held)
-                self.open_position(position['position_id'], fake, held, held * alert_price, price=alert_price)
+                self.recover(position, held)
             elif self.clock() - position['created'] > ENTERING_GIVE_UP_SECONDS:
                 self.store.update_position(position['position_id'], status='CLOSED')
+                self.store.release_match(position['match_id'])
                 self.notify.send(f'⚠️ An entry on {html.escape(position["title"] or position["match_id"])} U{position["line"]:g} '
                                  f'was never confirmed and no shares were found after {ENTERING_GIVE_UP_SECONDS // 60} minutes. '
                                  'Closed in the bot; check the Polymarket wallet to be sure.')
+        # An entry closed as "not filled" may still have bought: look in the wallet for a while.
+        for position in self.store.positions('CLOSED'):
+            if position['entry_price'] is not None or self.clock() - position['created'] > ORPHAN_WINDOW_SECONDS:
+                continue
+            if self.clock() - self.orphan_checked.get(position['position_id'], -1e12) < ORPHAN_CHECK_SECONDS:
+                continue
+            self.orphan_checked[position['position_id']] = self.clock()
+            try:
+                held = self.broker.shares_held(position['token_id'])
+            except Exception as exc:
+                if not transient(exc):
+                    raise
+                continue
+            if held >= D('0.01'):
+                self.store.ensure_counted(position['match_id'])
+                self.recover(position, held)
         for position in self.store.positions('OPEN', 'HOLD_SETTLEMENT'):
             # A missing or vanished take-profit is handled each cycle by watch(); only resolution is checked here.
             if not position['condition_id']:

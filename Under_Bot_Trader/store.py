@@ -79,6 +79,16 @@ class Store:
             self.db.execute('INSERT OR IGNORE INTO matches (match_id) VALUES (?)', (match_id,))
             self.db.execute('UPDATE matches SET positions_opened=positions_opened+1 WHERE match_id=?', (match_id,))
 
+    def release_match(self, match_id):
+        """An entry that bought nothing does not use up the match's one position."""
+        with self.db:
+            self.db.execute('UPDATE matches SET positions_opened=MAX(positions_opened-1, 0) WHERE match_id=?', (match_id,))
+
+    def ensure_counted(self, match_id):
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO matches (match_id) VALUES (?)', (match_id,))
+            self.db.execute('UPDATE matches SET positions_opened=MAX(positions_opened, 1) WHERE match_id=?', (match_id,))
+
     # alert history (rule 0: every parsed alert is recorded, traded or not)
     def token_seen(self, token_id):
         return self.db.execute('SELECT 1 FROM match_alerts WHERE token_id=?', (token_id,)).fetchone() is not None

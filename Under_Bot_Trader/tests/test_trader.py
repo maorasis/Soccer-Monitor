@@ -565,6 +565,43 @@ class TraderTests(unittest.TestCase):
         self.assertEqual(self.store.positions('ENTERING'), [])
         self.assertIn('never confirmed', self.notes.sent[-1])
 
+    def test_a_fill_the_response_missed_is_found_in_the_wallet_and_gets_its_take_profit(self):
+        self.broker.buy_fak = lambda *args: Fill('buy1', D(0), D(0))  # accepted, "delayed", nothing reported
+        self.broker.held = D('71.17')
+        self.alert(5.5, 0.84)
+        position = self.store.positions('OPEN')[0]
+        self.assertEqual(D(position['shares']), D('71.17'))
+        self.assertEqual(position['tp_order_id'], 'tp1')
+        self.assertTrue(any('Bought' in n or '🟢' in n for n in self.notes.sent))
+        self.assertEqual(self.decisions(), ['EXECUTED'])
+
+    def test_a_truly_unfilled_entry_does_not_use_up_the_match(self):
+        self.broker.buy_fak = lambda *args: Fill('', D(0), D(0))
+        self.alert(5.5, 0.84, at=NOW - 1000)
+        self.broker.buy_fak = FakeBroker.buy_fak.__get__(self.broker)
+        self.alert(6.5, 0.88, at=NOW)
+        self.assertEqual(self.decisions(), ['SKIP_NOT_FILLED', 'EXECUTED'])
+
+    def test_an_accepted_order_with_no_shares_yet_stays_entering_and_is_recovered_later(self):
+        self.broker.buy_fak = lambda *args: Fill('buy1', D(0), D(0))
+        self.alert(5.5, 0.84)
+        self.assertEqual(len(self.store.positions('ENTERING')), 1)
+        self.broker.held = D('50')
+        self.trader.reconcile()
+        self.assertEqual(len(self.store.positions('OPEN')), 1)
+        self.assertEqual(self.broker.calls[-1][0], 'tp')
+
+    def test_an_entry_closed_as_not_filled_is_recovered_when_shares_show_up_in_the_wallet(self):
+        self.broker.buy_fak = lambda *args: Fill('', D(0), D(0))
+        self.alert(5.5, 0.84)
+        self.assertEqual(self.store.positions('OPEN'), [])
+        self.broker.held = D('71.17')
+        self.trader.reconcile()
+        position = self.store.positions('OPEN')[0]
+        self.assertEqual(D(position['shares']), D('71.17'))
+        self.assertEqual(position['tp_order_id'], 'tp1')
+        self.assertEqual(self.store.match(position['match_id'])[1], 1)
+
     def test_a_failed_resolution_lookup_does_not_skip_the_other_positions(self):
         self.alert(5.5, 0.84)
         self.second_match()

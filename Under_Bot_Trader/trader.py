@@ -537,6 +537,11 @@ class Trader:
         self.health.ok(DEP_LOOP)
 
 
+def env_or(name, default):
+    """A setting from the environment; an empty value (a blank line in .env) counts as not set."""
+    return os.getenv(name, '').strip() or default
+
+
 def open_alerts_db(path):
     db = sqlite3.connect(f'file:{Path(path).as_posix()}?mode=ro', uri=True)
     db.execute('PRAGMA query_only=ON')
@@ -556,11 +561,11 @@ def main():
             raise SystemExit(f'Missing {name}; configure Under_Bot_Trader/.env first')
         return value
     wallet = required('UNDER_WALLET_ADDRESS')
-    rpc = os.getenv('POLYGON_RPC_URL', 'https://polygon.drpc.org')
-    alerts_path = Path(os.getenv('ALERTS_DB', FOLDER.parent / 'soccer_monitor' / 'live_under_alerts.sqlite3'))
+    rpc = env_or('POLYGON_RPC_URL', 'https://polygon.drpc.org')
+    alerts_path = Path(env_or('ALERTS_DB', FOLDER.parent / 'soccer_monitor' / 'live_under_alerts.sqlite3'))
     if not alerts_path.exists():
         raise SystemExit(f'Alert database not found: {alerts_path}')
-    fee_rate = D(os.getenv('FEE_RATE', str(DEFAULT_FEE_RATE)))
+    fee_rate = D(env_or('FEE_RATE', str(DEFAULT_FEE_RATE)))
     stopped = False
 
     def stop(*_):

@@ -9,7 +9,7 @@ import httpx
 
 from broker import auth_failure, describe_failure, redact
 from notify import ErrorAlertHandler, Notifier
-from trader import open_alerts_db
+from trader import env_or, open_alerts_db
 
 
 class Recorder:
@@ -86,6 +86,17 @@ class AlertsDatabaseTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute('INSERT INTO alert_log VALUES (1)')
             db.close()
+
+
+class EnvTests(unittest.TestCase):
+    def test_a_blank_setting_uses_the_default(self):
+        import os
+        os.environ['UNDER_TEST_BLANK'] = ''
+        self.assertEqual(env_or('UNDER_TEST_BLANK', 'fallback'), 'fallback')
+        os.environ['UNDER_TEST_BLANK'] = ' x '
+        self.assertEqual(env_or('UNDER_TEST_BLANK', 'fallback'), 'x')
+        del os.environ['UNDER_TEST_BLANK']
+        self.assertEqual(env_or('UNDER_TEST_BLANK', 'fallback'), 'fallback')
 
 
 if __name__ == '__main__':

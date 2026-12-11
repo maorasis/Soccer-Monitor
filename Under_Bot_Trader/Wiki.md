@@ -118,15 +118,21 @@ Send `/menu` (or `/start`) to the bot. Only the configured chat can use it. One 
 | 📂 **Positions** | Every open position with its live bid and unrealized result, and a **Sell** button for each. See [Positions and Sell Now](#-positions-and-sell-now) |
 | 💰 **Balance** | USDC available, money in open positions, and closed-trade results for today, 7 days and all time |
 | 📈 **Stats** | Closed trades for **7 days / 30 days / all time**: win rate, net, average, best and worst, per line and per exit type |
-| 📅 **Daily Report** | Send the report for **Yesterday** or **Today (so far)** now. See [below](#-daily-report) |
 | 🔍 **Why No Trade?** | The last 15 alerts and what the bot decided about each, in plain language. See [below](#-why-no-trade) |
 | ⏸ **Pause Trading** / ▶️ **Resume Trading** | One tap toggles it |
 | 💵 **Bet Size** | Shows the current size. Send a new amount in dollars: **$5 to $10,000**, at most 2 decimals. `/cancel` aborts. **Default $100** |
+| ⚙️ **Settings** | Opens the Settings menu (below) |
+| ❌ **Close** | Deletes the menu message |
+
+**⚙️ Settings menu** (every screen under it has a *Back to Settings* button, and *Back to Main Menu* leaves it):
+
+| Button | What it does |
+| --- | --- |
+| 📅 **Daily Report** | Send the report for **Yesterday** or **Today (so far)** now. See [below](#-daily-report) |
 | 🏆 **Markets** | Tap a league to trade it (✅) or not (❌). The list and the defaults are **copied from the soccer bot** |
 | 🕒 **Trading Hours** | A daily window, **Asia/Jerusalem** time, entered as `HH:MM-HH:MM` (`9:00` works, overnight works, same as the soccer bot's schedule). **Any hour** removes the limit. Default: any hour |
 | 🔌 **Health** | Whether each connection worked, and when. See [below](#-health) |
 | 🔔 **Send Test Notification** | Sends a test message to the admin chat and tells you whether it arrived |
-| ❌ **Close** | Deletes the menu message |
 
 - ⏸ **Pause only stops new buys.** Open positions keep being managed: take-profit orders, stop loss, settlement hold. Pausing never leaves a position unprotected. An alert that arrives while paused is recorded but does not use up its match's one shot.
 - 💵 A new bet size applies to the **next** buys. It also sets the minimum USDC balance.

@@ -18,6 +18,11 @@
 #   - installs the failure notices (scripts/systemd): a bot that systemd stops restarting
 #     sends a Telegram message, and a successful deploy sends a short one too, through the
 #     soccer bot (scripts/notify_telegram.sh, the only reader of soccer_monitor/.env);
+#   - under_trader (Under_Bot_Trader) is handled only if its service is installed and running
+#     (deploy/install_on_server.sh) and only when its own code changed: its tests run on the
+#     new code, it is stopped (its resting sell orders stay on Polymarket and it picks up its
+#     positions from its database), then started on the new code after the pull. A stopped
+#     or not installed under_trader is never started by a deploy;
 #   - never resets, cleans or stashes, and only reads Reem's pause flag.
 # Starts by switching to main's version of this script if it differs from the server copy.
 # Exit codes: 0 deployed (or already up to date), 2 stopped before any change,
@@ -29,6 +34,10 @@ CHECK=${DEPLOY_CHECK:-/home/ubuntu/deploy-check}
 SELF=${DEPLOY_SELF:-/home/ubuntu/bin/soccer-deploy}
 SERVICES=(soccer_monitor sma_crossover_bot)
 REEM_SERVICE=reem_trading
+UNDER_SERVICE=under_trader
+# Files under Under_Bot_Trader/ that the running bot uses: changing only docs, tests or deploy files doesn't restart it.
+UNDER_CODE=(Under_Bot_Trader ':(exclude)Under_Bot_Trader/*.md' ':(exclude)Under_Bot_Trader/tests'
+            ':(exclude)Under_Bot_Trader/deploy' ':(exclude)Under_Bot_Trader/.env.example' ':(exclude)Under_Bot_Trader/setup_telegram.py')
 REEM_STOP_SECONDS=150   # the service allows 120 s (TimeoutStopSec)
 # Files under reem_trading/ that the running bot doesn't use: changing only these doesn't restart it.
 REEM_CODE=(reem_trading ':(exclude)reem_trading/*.md' ':(exclude)reem_trading/tests'
@@ -76,7 +85,7 @@ stop_reem() {
 install_failure_notices() {
     sudo install -m 644 scripts/systemd/bot-failure-notify@.service /etc/systemd/system/
     local service
-    for service in "${SERVICES[@]}" "$REEM_SERVICE"; do
+    for service in "${SERVICES[@]}" "$REEM_SERVICE" "$UNDER_SERVICE"; do
         [ -f "/etc/systemd/system/$service.service" ] || continue
         sudo install -D -m 644 scripts/systemd/notify-on-failure.conf "/etc/systemd/system/$service.service.d/notify-on-failure.conf"
     done
@@ -114,7 +123,7 @@ main() {
     echo "Running: $before   main: $target"
     git merge-base --is-ancestor HEAD FETCH_HEAD || stop 2 "main is not a fast-forward of the server checkout."
     if [ "$before" = "$target" ]; then
-        systemctl is-active "${SERVICES[@]}" "$REEM_SERVICE" || true
+        systemctl is-active "${SERVICES[@]}" "$REEM_SERVICE" "$UNDER_SERVICE" || true
         echo "Already up to date. Nothing to deploy."
         exit 0
     fi
@@ -132,6 +141,16 @@ main() {
             echo "Reem's code changed and it is paused: it will restart on the new code, still paused."
         else
             stop 2 "Reem's code changed and its running version can't restart without cancelling its orders. Send /pause to Reem's bot this one time, then deploy again."
+        fi
+    fi
+
+    under=0
+    if systemctl is-active --quiet "$UNDER_SERVICE"; then
+        if git diff --quiet HEAD FETCH_HEAD -- "${UNDER_CODE[@]}"; then
+            echo "Under trader's code is unchanged: under_trader keeps running, untouched."
+        else
+            under=1
+            echo "Under trader's code changed: under_trader will restart on it (open sell orders stay on Polymarket)."
         fi
     fi
 
@@ -160,6 +179,19 @@ main() {
         fi
     fi
 
+    under_deps_changed=0
+    if [ "$under" = 1 ]; then
+        git diff --quiet HEAD FETCH_HEAD -- Under_Bot_Trader/pyproject.toml Under_Bot_Trader/uv.lock || under_deps_changed=1
+        if [ "$under_deps_changed" = 1 ]; then
+            uv=${uv:-$(find_uv)} || stop 2 "Under trader's dependencies changed but uv was not found. Nothing was changed."
+            echo "Under trader's dependencies changed: they will be synced with $uv."
+        else
+            echo "Under trader tests (its dependencies are unchanged):"
+            (cd "$CHECK/Under_Bot_Trader" && "$REPO/Under_Bot_Trader/.venv/bin/python" -m unittest discover -s tests 2>&1 | tail -4) \
+                || stop 3 "Under trader tests failed. Nothing was changed."
+        fi
+    fi
+
     step "Stop ${SERVICES[*]} (soccer_monitor can take ~90 s)"
     sudo systemctl stop "${SERVICES[@]}"
     if [ "$reem" = 1 ]; then
@@ -167,8 +199,14 @@ main() {
         stop_reem
     fi
 
+    if [ "$under" = 1 ]; then
+        step "Stop $UNDER_SERVICE (open sell orders stay on Polymarket)"
+        sudo systemctl stop "$UNDER_SERVICE"
+    fi
+
     step "Update"
     if ! git pull --ff-only --quiet origin main; then
+        [ "$under" = 0 ] || sudo systemctl start "$UNDER_SERVICE"
         [ "$reem" = 0 ] || sudo systemctl start "$REEM_SERVICE"
         sudo systemctl start "${SERVICES[@]}"
         stop 4 "git pull failed. The old code was restarted."
@@ -187,6 +225,14 @@ main() {
         sudo systemctl reset-failed "$REEM_SERVICE" 2>/dev/null || true
         sudo systemctl start "$REEM_SERVICE"
     fi
+    under_note=
+    if [ "$under" = 1 ]; then
+        if [ "$under_deps_changed" = 1 ] && ! (cd Under_Bot_Trader && "$uv" sync --frozen --quiet); then
+            under_note="Under trader's dependency sync failed; it was started anyway. Check it in Telegram and the log."
+        fi
+        sudo systemctl reset-failed "$UNDER_SERVICE" 2>/dev/null || true
+        sudo systemctl start "$UNDER_SERVICE"
+    fi
     "$REPO/venv/bin/python" -m pip install -q -r requirements.txt \
         || stop 4 "dependency install failed. Soccer and SMA left stopped (ORACLE_RELOAD.md section 6)."
     sudo install -m 644 soccer_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
@@ -199,6 +245,7 @@ main() {
     sleep 20
     services=("${SERVICES[@]}")
     [ "$reem" = 0 ] || services+=("$REEM_SERVICE")
+    [ "$under" = 0 ] || services+=("$UNDER_SERVICE")
     failed=0
     for service in "${services[@]}"; do
         state=$(systemctl is-active "$service" || true)
@@ -207,8 +254,10 @@ main() {
     done
     journal=(-u soccer_monitor -u sma_crossover_bot)
     [ "$reem" = 0 ] || journal+=(-u "$REEM_SERVICE")
+    [ "$under" = 0 ] || journal+=(-u "$UNDER_SERVICE")
     sudo journalctl "${journal[@]}" --since "-3 min" --no-pager | tail -30
     [ -z "$reem_note" ] || echo "WARNING: $reem_note"
+    [ -z "$under_note" ] || echo "WARNING: $under_note"
     [ "$failed" = 0 ] || stop 5 "a service is not running. Check: sudo journalctl -u SERVICE -n 80"
     after=$(git rev-parse --short HEAD)
     echo
@@ -223,6 +272,7 @@ main() {
             echo "Reem's bot restarted on the new code and is copying again; its open orders were kept."
         fi
     fi
+    [ "$under" = 0 ] || reem_text="$reem_text · Under trader restarted"
     "$REPO/scripts/notify_telegram.sh" "✅ Deployed · soccer restarted · $reem_text" || true
 }
 

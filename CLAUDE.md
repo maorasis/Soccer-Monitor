@@ -12,7 +12,7 @@
 
 # Redeploy to Oracle (only when the user asks)
 
-Cloud sessions can't SSH (port 22 is blocked), so deploys go through the **Deploy to Oracle** GitHub workflow (`.github/workflows/deploy-oracle.yml`). It runs `scripts/deploy_oracle.sh` on the server: preflight checks, tests on the new code, then pull, dependencies, and a restart of `soccer_monitor` and `sma_crossover_bot`. `reem_trading` is restarted only if its own code changed, without a `/pause`: it gets SIGUSR1, exits keeping its open orders, and starts on the new code.
+Cloud sessions can't SSH (port 22 is blocked), so deploys go through the **Deploy to Oracle** GitHub workflow (`.github/workflows/deploy-oracle.yml`). It runs `scripts/deploy_oracle.sh` on the server: preflight checks, tests on the new code, then pull, dependencies, and a restart of `soccer_monitor` and `sma_crossover_bot`. `reem_trading` is restarted only if its own code changed, without a `/pause`: it gets SIGUSR1, exits keeping its open orders, and starts on the new code. `under_trader` (Under_Bot_Trader) is handled the same way only if its service is installed and running and its own code changed: its tests run on the new code, it is stopped (resting sell orders stay on Polymarket) and started on the new code; a stopped or not installed one is never started by a deploy.
 
 1. Make sure the changes are merged into `main`.
 2. Trigger it: `gh api -X POST repos/maorasis/Soccer-Monitor/actions/workflows/deploy-oracle.yml/dispatches -f ref=main`

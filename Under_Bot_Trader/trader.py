@@ -581,6 +581,10 @@ def main():
         health = Health()
         trader = Trader(store, Broker(client, http, wallet, rpc, health), notifier, alerts_db, fee_rate, health=health)
         trader.start_cursor()
+        if store.get('paused') is None:
+            # The very first start begins paused: nothing is bought until you press Resume in /menu.
+            trader.settings.set_paused(True)
+            logger.warning('First start: trading is paused. Press Resume in /menu to begin')
         logging.getLogger().addHandler(ErrorAlertHandler(notifier))
         menu = Menu(notifier, trader.settings, store, os.getenv('UNDER_TELEGRAM_CHAT_ID', '').strip(), trader=trader, health=health)
         if menu.enabled:

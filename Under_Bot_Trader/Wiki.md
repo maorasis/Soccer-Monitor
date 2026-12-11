@@ -245,6 +245,9 @@ uv run python trader.py           # LIVE
 - Copy `.env.example` to `.env` first. 🔐 Never commit it.
 - Stopping the bot (**SIGTERM / Ctrl+C**) leaves the resting sell orders on Polymarket. The next start continues from the database.
 - ⚠️ **Never run two copies** against the same wallet.
+- 🖥️ **On the server:** after the code is deployed from `main`, run `bash /home/ubuntu/soccer_monitor/Under_Bot_Trader/deploy/install_on_server.sh` once. It installs the `under_trader` systemd service (restarts on failure, Telegram notice if it stops for good) but does not start it. Fill `.env`, then `sudo systemctl start under_trader`. The **Deploy to Oracle** workflow restarts it only when its own code changed and its service is running (tests first, then stop and start; resting sell orders stay on Polymarket). A stopped or not installed service is never started by a deploy.
+- ⏸️ **The first start is paused.** Nothing is bought until you press **Resume** in `/menu`.
+- 📲 `uv run python setup_telegram.py` finds your Telegram chat id and writes it to `.env` (you only paste the bot token).
 
 ## 🧰 Troubleshooting
 

@@ -66,9 +66,8 @@ class Menu:
     def main_keyboard(self):
         paused = self.settings.paused
         return {'inline_keyboard': [
-            [button('📊 Status', 'menu_status'), button('📂 Positions', 'menu_positions')],
-            [button('💰 Balance', 'menu_balance'), button('📈 Stats', 'menu_stats')],
-            [button('🔍 Why No Trade?', 'menu_why')],
+            [button('📂 Positions', 'menu_positions'), button('💰 Balance', 'menu_balance')],
+            [button('📈 Stats', 'menu_stats'), button('🔍 Why No Trade?', 'menu_why')],
             [button('▶️ Resume Trading' if paused else '⏸ Pause Trading', 'toggle_pause')],
             [button(f'💵 Bet Size · ${self.settings.stake:f}', 'menu_stake')],
             [button('⚙️ Settings', 'menu_settings')],
@@ -77,7 +76,7 @@ class Menu:
 
     def settings_keyboard(self):
         return {'inline_keyboard': [
-            [button('📅 Daily Report', 'menu_report')],
+            [button('📊 Status', 'menu_status'), button('📅 Daily Report', 'menu_report')],
             [button(f'🏆 Markets · {len(self.settings.leagues)}/{len(SUPPORTED_LEAGUES)}', 'menu_markets')],
             [button('🕒 Trading Hours', 'menu_hours'), button('🔌 Health', 'menu_health')],
             [button('🔔 Send Test Notification', 'test_notification')],
@@ -232,7 +231,7 @@ class Menu:
             self.awaiting = None
             self.show(query, SETTINGS_TITLE, self.settings_keyboard())
         elif data == 'menu_status':
-            self.show(query, self.status_text(), {'inline_keyboard': [back_row('menu_main', '⬅️ Back')]})
+            self.show(query, self.status_text(), {'inline_keyboard': [back_row(*SETTINGS_BACK)]})
         elif data == 'menu_positions':
             self.show(query, *self.positions_screen())
         elif data.startswith('sellnow:'):

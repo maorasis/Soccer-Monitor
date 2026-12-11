@@ -114,7 +114,6 @@ Send `/menu` (or `/start`) to the bot. Only the configured chat can use it. One 
 
 | Button | What it does |
 | --- | --- |
-| 📊 **Status** | Trading or paused, bet size, trading hours, markets enabled, open positions |
 | 📂 **Positions** | Every open position with its live bid and unrealized result, and a **Sell** button for each. See [Positions and Sell Now](#-positions-and-sell-now) |
 | 💰 **Balance** | USDC available, money in open positions, and closed-trade results for today, 7 days and all time |
 | 📈 **Stats** | Closed trades for **7 days / 30 days / all time**: win rate, net, average, best and worst, per line and per exit type |
@@ -128,6 +127,7 @@ Send `/menu` (or `/start`) to the bot. Only the configured chat can use it. One 
 
 | Button | What it does |
 | --- | --- |
+| 📊 **Status** | Trading or paused, bet size, trading hours, markets enabled, open positions |
 | 📅 **Daily Report** | Send the report for **Yesterday** or **Today (so far)** now. See [below](#-daily-report) |
 | 🏆 **Markets** | Tap a league to trade it (✅) or not (❌). The list and the defaults are **copied from the soccer bot** |
 | 🕒 **Trading Hours** | A daily window, **Asia/Jerusalem** time, entered as `HH:MM-HH:MM` (`9:00` works, overnight works, same as the soccer bot's schedule). **Any hour** removes the limit. Default: any hour |

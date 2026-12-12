@@ -1,0 +1,58 @@
+name: Reem DB query
+
+# Manual only. Reads Reem's copy-bot database on the Oracle server (read-only) and prints, in the
+# run log, the notices / approvals / operations that match a search term, e.g. "Newcastle".
+# It changes nothing on the server and touches no service.
+on:
+  workflow_dispatch:
+    inputs:
+      term:
+        description: 'Text to look for (team or market name). Letters, digits, spaces and . - _ only; empty = latest rows only'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-reem-db-query
+  cancel-in-progress: false
+
+env:
+  ORACLE_HOST: 151.145.94.231
+
+jobs:
+  query:
+    name: Read Reem's database
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Set up SSH
+        env:
+          ORACLE_DB_SSH_KEY: ${{ secrets.ORACLE_DB_SSH_KEY }}
+          ORACLE_KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$ORACLE_DB_SSH_KEY" ] || [ -z "$ORACLE_KNOWN_HOSTS" ]; then
+            echo "::error::Missing secrets ORACLE_DB_SSH_KEY / ORACLE_KNOWN_HOSTS (run scripts/setup_db_query_access.sh once)."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$ORACLE_DB_SSH_KEY" > ~/.ssh/db_key
+          chmod 600 ~/.ssh/db_key
+          printf '%s\n' "$ORACLE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      # The key can run only /home/ubuntu/bin/reem-db-query (scripts/reem_db_query.sh): read-only.
+      # The term goes through an env var, never into the shell text, and the server checks it again.
+      - name: Query
+        env:
+          TERM_INPUT: ${{ inputs.term }}
+        run: |
+          if [[ ! "$TERM_INPUT" =~ ^[A-Za-z0-9\ ._-]{0,60}$ ]]; then
+            echo "::error::Term may only contain letters, digits, spaces and . - _ (max 60)."; exit 2
+          fi
+          ssh -i ~/.ssh/db_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              "ubuntu@$ORACLE_HOST" "$TERM_INPUT"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/db_key

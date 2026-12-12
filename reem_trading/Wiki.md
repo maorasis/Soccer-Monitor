@@ -154,5 +154,6 @@ uv run --frozen python copy_bot.py --live # go live
 | 📤 Submitted, no fill | Submission isn't settlement. Check Polymarket. |
 | ▶️ Resume does nothing | `/resume` only shows the warning. Use `/resume confirm`, which won't work after a 🛑 error. |
 | 🛑 Unknown outcome | Don't restart repeatedly or delete state. The host must reconcile. |
+| 🔎 Why wasn't a buy copied? | Run the **Reem DB query** GitHub workflow (Actions tab → Run workflow, term e.g. `Newcastle`). It reads `copy_state.sqlite3` read-only (notices, approvals, operations; never the signed orders) and prints it in the run log. One-time setup: `scripts/setup_db_query_access.sh` (key limited to that one command, secret `ORACLE_DB_SSH_KEY`). |
 
 📚 [Technical README](README.md) · [`.env.example`](.env.example) · [⚽ Soccer wiki](../soccer_monitor/wiki/Home.md)

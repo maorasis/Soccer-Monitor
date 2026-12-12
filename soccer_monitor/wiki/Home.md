@@ -44,12 +44,11 @@ Every **15 seconds** during monitoring hours, the bot checks the **lowest ask** 
 
 | Main menu | What it does |
 | --- | --- |
-| 📊 **Status** | Leagues, schedule, limits, report on/off, API health |
 | ⚙️ **Edit Thresholds** | Change a limit (see below) |
-| 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. Also opens 🔎 **Report Missing Alert**. |
+| 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now. Never sends alerts. |
-| ⚙️ **Settings** | 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🗓 Daily Report · 📈 Fair Value · 🔔 Send Test Notification |
+| ⚙️ **Settings** | 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🗓 Daily Report · 📈 Fair Value · 📊 Status (leagues, schedule, limits, report on/off, API health) · 📈 All-Time Statistics (win rate of all recorded alerts, overall and per Under line, computed when opened) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
 
 ## 🎯 Alert limits
 
@@ -122,10 +121,10 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 2. ✅ The league is enabled.
 3. ✅ It's within monitoring hours.
 4. ✅ A market is **≤ limit** (check **Live Markets**).
-5. ✅ It hasn't already alerted (check **Status**).
+5. ✅ It hasn't already alerted (check Settings → **Status**).
 6. ✅ **Send Test Notification** works.
 
-🔎 **Still missing?** Manage Leagues → **Report Missing Alert** → league → paste the Polymarket link. The bot explains why the match didn't alert. If the league tag is missing, it offers an **Add tag** button that fixes the mapping from the next scan.
+🔎 **Still missing?** Settings → **Report Missing Alert** → league → paste the Polymarket link. The bot explains why the match didn't alert. If the league tag is missing, it offers an **Add tag** button that fixes the mapping from the next scan.
 
 ---
 
@@ -166,7 +165,7 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 **🔐 Control panel and errors**
 
 - Messages and button presses are accepted only from `TELEGRAM_CHAT_ID`. The panel refuses to start if it is missing or invalid.
-- `ApiHealth` records the calls the daemon already makes. **Status** never probes a service.
+- `ApiHealth` records the calls the daemon already makes. Settings → **Status** never probes a service.
 - ERROR logs are sent to Telegram, at most once per hour per code location. An API that keeps failing for 30 min sends one alert. A failure to send to Telegram is never reported through Telegram.
 
 **🧰 Helper script**

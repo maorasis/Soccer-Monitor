@@ -330,6 +330,30 @@ def stats_lines(history: list[dict]) -> list[str]:
     ]
 
 
+def all_time_stats_text(db: sqlite3.Connection) -> str:
+    """Win rate of every alert ever recorded, overall and per Under line.
+
+    One grouped pass over alert_log, one row per market (rearm follow-ups fold into it,
+    as in the daily report), computed when the screen is opened, so it is always current
+    and needs no stored counters. Pending alerts are counted apart, not in the rates.
+    """
+    rows = db.execute("""
+        SELECT MIN(line), MAX(outcome), MAX(peak_bid) FROM alert_log GROUP BY token_id
+    """).fetchall()
+    markets = [{"line": line, "outcome": outcome, "peak_bid": peak} for line, outcome, peak in rows]
+    decided = [a for a in markets if is_win(a) or is_loss(a)]
+    if not decided:
+        return "📈 All-time statistics\n\nNo decided alerts yet."
+    pending = len(markets) - len(decided)
+    lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}"]
+    lines += [f"• U{line:g}: {_rate(group)}" for line, group in
+              _group(sorted(decided, key=lambda a: a["line"]), lambda a: a["line"]).items()]
+    lines += ["", f"Win = Under won or bid reached {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢."]
+    if pending:
+        lines.append(f"{pending} pending alert{'s' if pending != 1 else ''} not counted.")
+    return "\n".join(lines)
+
+
 def format_report(day: date, alerts: list[dict], zone: ZoneInfo, history: list[dict] | None = None) -> str:
     """Build the HTML report text for one day's alerts, grouped by league and match.
 

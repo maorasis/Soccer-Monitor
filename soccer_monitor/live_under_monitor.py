@@ -306,6 +306,7 @@ async def main():
                     live_market_fetcher=partial(fetch_ui_markets, session, config, health),
                     alert_rearmer=partial(schedule_rearm, db),
                     diagnostics=diagnostics,
+                    history_db=db,
                 ),
             )
             loop = asyncio.get_running_loop()

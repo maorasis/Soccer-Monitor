@@ -30,6 +30,7 @@ from config_manager import (
     SUPPORTED_LEAGUES,
     UNDER_DEFAULT_THRESHOLDS,
 )
+from daily_report import all_time_stats_text
 from market_diagnostics import MarketDiagnostics
 from market_discovery import POLL_INTERVAL_SECONDS
 
@@ -44,6 +45,7 @@ test_sender: Any = None
 market_fetcher: Callable[[], Awaitable[dict]] | None = None
 rearm_alert: Callable[[str, datetime], int | None] | None = None
 market_diagnostics: MarketDiagnostics | None = None
+alert_db: sqlite3.Connection | None = None
 
 
 class AuthMiddleware(BaseMiddleware):
@@ -78,7 +80,6 @@ class BotStates(StatesGroup):
 
 def get_main_menu_kb():
     buttons = [
-        [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
         [InlineKeyboardButton(text="⚙️ Edit Thresholds", callback_data="menu_thresholds")],
         [InlineKeyboardButton(text="🏆 Manage Leagues", callback_data="menu_leagues")],
         [InlineKeyboardButton(text="📋 View Thresholds", callback_data="view_thresholds:0")],
@@ -96,6 +97,9 @@ def get_settings_menu_kb():
         [InlineKeyboardButton(text="❄️ Edit Cooldown", callback_data="edit_alert_cooldown")],
         [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
         [InlineKeyboardButton(text=f"📈 Fair Value · {fair_value}", callback_data="toggle_fair_value")],
+        [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
+        [InlineKeyboardButton(text="📈 All-Time Statistics", callback_data="all_time_stats")],
+        [InlineKeyboardButton(text="🔎 Report Missing Alert", callback_data="report_market")],
         [InlineKeyboardButton(text="🔔 Send Test Notification", callback_data="test_notification")],
         [InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")],
     ]
@@ -142,7 +146,7 @@ def get_under_all_lines_kb():
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def get_leagues_menu_kb():
-    buttons = [[InlineKeyboardButton(text="🔎 Report Missing Alert", callback_data="report_market")]]
+    buttons = []
     for league, data in SUPPORTED_LEAGUES.items():
         is_active = league in config.active_leagues
         status = "✅" if is_active else "❌"
@@ -197,8 +201,25 @@ async def cb_menu_status(callback: CallbackQuery):
     if health is not None:
         # Recorded from calls the daemon already makes; opening this menu probes nothing.
         text += "\n\n🔌 *API Health*\n" + "\n".join(health.status_lines())
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Back", callback_data="menu_main")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")]])
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "all_time_stats")
+async def cb_all_time_stats(callback: CallbackQuery):
+    """Win rates of all recorded alerts, computed from the alert log when opened."""
+    if alert_db is None:
+        await callback.answer("Statistics are unavailable.", show_alert=True)
+        return
+    try:
+        text = all_time_stats_text(alert_db)
+    except sqlite3.Error:
+        logger.exception("Could not compute all-time statistics")
+        await callback.answer("Could not read the alert history.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")]])
+    await callback.message.edit_text(text, reply_markup=kb)
     await callback.answer()
 
 @router.callback_query(F.data.regexp(r"^view_thresholds:\d+$"))
@@ -498,7 +519,7 @@ async def cb_toggle_league(callback: CallbackQuery):
 def report_keyboard(buttons):
     return InlineKeyboardMarkup(inline_keyboard=[
         *buttons,
-        [InlineKeyboardButton(text="⬅️ Manage Leagues", callback_data="menu_leagues")],
+        [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")],
     ])
 
 
@@ -635,15 +656,17 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
                             notification_sender: Any = None,
                             live_market_fetcher: Callable[[], Awaitable[dict]] | None = None,
                             alert_rearmer: Callable[[str, datetime], int | None] | None = None,
-                            diagnostics: MarketDiagnostics | None = None):
+                            diagnostics: MarketDiagnostics | None = None,
+                            history_db: sqlite3.Connection | None = None):
     """Initialize shared UI dependencies and poll only when a valid chat ID is set."""
-    global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics
+    global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics, alert_db
     config = runtime_config
     health = api_health
     test_sender = notification_sender
     market_fetcher = live_market_fetcher
     rearm_alert = alert_rearmer
     market_diagnostics = diagnostics
+    alert_db = history_db
     if chat_id:
         try:
             allowed_chat_id = int(chat_id)

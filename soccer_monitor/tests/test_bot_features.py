@@ -41,7 +41,8 @@ class BotFeatureTests(unittest.TestCase):
         return SimpleNamespace(data=data, message=message, answer=AsyncMock())
 
     def test_settings_actions_are_reachable_from_the_settings_submenu(self):
-        actions = ["menu_schedule", "edit_alert_cooldown", "toggle_daily_report", "toggle_fair_value", "test_notification"]
+        actions = ["menu_schedule", "edit_alert_cooldown", "toggle_daily_report", "toggle_fair_value",
+                   "menu_status", "all_time_stats", "report_market", "test_notification"]
         main_menu = bot_ui.get_main_menu_kb()
         main_actions = [row[0].callback_data for row in main_menu.inline_keyboard]
         self.assertIn("menu_settings", main_actions)
@@ -258,3 +259,23 @@ class BotFeatureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AllTimeStatsTests(unittest.TestCase):
+    def test_counts_wins_per_line_once_per_market(self):
+        from daily_report import all_time_stats_text, prepare_report_tables
+        db = sqlite3.connect(":memory:")
+        prepare_report_tables(db)
+        rows = [("a", 2.5, "won", None), ("a", 2.5, None, None),  # rearmed: one market
+                ("b", 2.5, "lost", None), ("c", 3.5, "lost", .93), ("d", 3.5, None, None)]
+        for i, (token, line, outcome, peak) in enumerate(rows):
+            db.execute("INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask, outcome, peak_bid)"
+                       " VALUES (?, 'c', ?, 't', 'L', ?, .8, ?, ?)", (token, i, line, outcome, peak))
+        text = all_time_stats_text(db)
+        self.assertIn("Wins: 67% (2/3)", text)
+        self.assertIn("U2.5: 50% (1/2)", text)
+        self.assertIn("U3.5: 100% (1/1)", text)
+        self.assertIn("1 pending alert not counted", text)
+        empty = sqlite3.connect(":memory:")
+        prepare_report_tables(empty)
+        self.assertIn("No decided alerts", all_time_stats_text(empty))

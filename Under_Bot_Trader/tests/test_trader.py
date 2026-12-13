@@ -475,6 +475,40 @@ class TraderTests(unittest.TestCase):
         self.assertIsNone(after['tp_order_id'])
         self.assertIn('minimum order', self.notes.sent[-1])
 
+    def refuse_take_profit(self):
+        def refuse(token, shares, price, tick):
+            self.broker.calls.append(('tp', token, shares, price))
+            raise OrderRejected('HTTP 400 not enough balance / allowance', 'HTTP 400 not enough balance / allowance')
+        self.broker.sell_post_only = refuse
+
+    def test_a_balance_refusal_just_after_the_buy_waits_quietly_and_retries_later(self):
+        self.refuse_take_profit()
+        self.broker.held = D(0)
+        self.alert(5.5, 0.84)
+        position = self.store.positions('OPEN')[0]
+        self.assertEqual(position['status'], 'OPEN')
+        self.assertFalse([m for m in self.notes.sent if 'Take-profit not placed' in m])
+        calls = len(self.broker.calls)
+        self.trader.cycle_positions()  # inside the 30 s back-off: no new attempt
+        self.assertEqual(len(self.broker.calls), calls)
+
+    def test_a_position_with_no_shares_in_the_wallet_is_closed_once_instead_of_retried_forever(self):
+        self.refuse_take_profit()
+        self.broker.held = D(0)
+        self.alert(5.5, 0.84)
+        pid = self.store.positions('OPEN')[0]['position_id']
+        self.now += 200
+        self.trader.cycle_positions()
+        self.assertEqual(self.store.position(pid)['status'], 'CLOSED')
+        self.assertIn('no shares are in the wallet', self.notes.sent[-1])
+
+    def test_fewer_shares_than_recorded_are_resized_to_the_wallet(self):
+        self.refuse_take_profit()
+        self.broker.held = D('40')
+        self.alert(5.5, 0.84)
+        pid = self.store.positions('OPEN')[0]['position_id']
+        self.assertEqual(D(self.store.position(pid)['shares']), D('40'))
+
     def test_dust_is_never_offered_for_sale(self):
         self.alert(5.5, 0.84)
         position = self.store.positions('OPEN')[0]

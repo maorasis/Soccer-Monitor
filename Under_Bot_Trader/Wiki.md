@@ -299,6 +299,8 @@ Chain reads, failure classification and cancel handling are copied from [`reem_t
 
 **🔄 Position states:** `ENTERING` → `OPEN` → `TP_FILLED` / `SL_FILLED` / `HOLD_SETTLEMENT` → `SETTLED_WIN` / `SETTLED_LOSS`. A position is saved as `ENTERING` **before** the order is sent, so a crash between the two is recovered from the chain balance.
 
+**🛑 Take-profit refused ("not enough balance / allowance"):** a refused sell is retried every 30 s (not every cycle) and logged as a warning, so it is one Telegram message, not two. For a balance refusal the bot checks the wallet: within 2 minutes of the buy it waits quietly (the exchange can lag the chain); fewer shares than recorded → the position is resized to what is held; no shares after 2 minutes (sold or moved outside the bot) → the position is closed in the bot with one message to check the wallet.
+
 **🕒 Fills the response missed:** Polymarket can answer "nothing filled" (or accept the order as delayed) and match it a moment later, as happens on sports markets. So when the response shows no fill, the bot checks the wallet four times, 2 s apart, and a found balance is recorded as the entry: Bought message, Positions, and the 95¢ take-profit. An accepted order that is still empty stays `ENTERING` and reconcile keeps watching the wallet; an entry the bot closed as "not filled" is re-checked against the wallet every 10 minutes for 24 hours and recovered if shares show up. An entry that really bought nothing no longer uses up the match's one position, so a later line of the same match can still trade. Buy responses are logged (status, amounts, rejection code).
 
 **📉 Request economy**

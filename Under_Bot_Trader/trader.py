@@ -49,6 +49,8 @@ LATE_FILL_SECONDS = 2
 ORPHAN_WINDOW_SECONDS = 86400  # an entry closed as "not filled" is re-checked against the wallet for this long
 ORPHAN_CHECK_SECONDS = 600
 ENTERING_GIVE_UP_SECONDS = 300 # an unconfirmed entry is closed only after this long with no shares on the chain
+TP_RETRY_SECONDS = 30  # a refused take-profit is tried again after this long, not every 2 s cycle
+TP_BALANCE_GRACE_SECONDS = 120  # "not enough balance" this soon after a buy is the exchange lagging the chain
 OUTCOME_CHECK_SECONDS = 180  # how often one position's resolution is looked up
 REPORT_RETRY_SECONDS = 300
 OUTAGE_ALERT_SECONDS = 60
@@ -104,6 +106,7 @@ class Trader:
         self.outcome_checked = {}
         self.orphan_checked = {}
         self.gone_seen = set()
+        self.tp_retry_at = {}
         self.failing_since = None
         self.outage_notified = False
         self.report_retry_at = 0.0
@@ -312,9 +315,7 @@ class Trader:
             order_id, placed = self.broker.sell_post_only(position['token_id'], shares, target, tick)
         except OrderRejected as exc:
             if exc.code != 'post_only_would_cross':
-                logger.error('Take-profit for %s not placed: %s', position['position_id'], exc.reason)
-                self.notify.send(f'🛑 Take-profit not placed for {html.escape(position["title"] or "")}: {html.escape(exc.reason)}',
-                                 key=('tp', position['position_id']), every=300)
+                self.take_profit_refused(position, exc)
                 return
             # The market is already at or above the target: take the profit now with a plain FAK sell at 95c.
             fill = self.broker.sell_fak(position['token_id'], shares, rules.TP_PRICE, tick)
@@ -322,6 +323,44 @@ class Trader:
                 self.sold(position, fill, 'TP_95', taker=True)
             return
         self.store.update_position(position['position_id'], tp_order_id=order_id, tp_target_price=placed)
+
+    def take_profit_refused(self, position, exc):
+        """The sell was refused. A balance refusal is checked against the wallet; every refusal backs off 30 s.
+
+        Logged as a warning (not an error) so one problem is one Telegram message, not two.
+        """
+        pid = position['position_id']
+        self.tp_retry_at[pid] = self.clock() + TP_RETRY_SECONDS
+        reason = exc.reason or ''
+        if 'balance' in reason or 'allowance' in reason:
+            try:
+                held = self.broker.shares_held(position['token_id'])
+            except Exception as read_exc:
+                if not transient(read_exc):
+                    raise
+                held = None
+            shares = D(position['shares'])
+            age = self.clock() - (position['entry_ts'] or position['created'])
+            if held is not None and held < shares * D('0.99'):
+                if held >= D('0.01'):
+                    # Fewer shares than recorded (part sold elsewhere): sell what is really there.
+                    logger.warning('Position %s holds %s shares, not %s; resized', pid, held, shares)
+                    self.store.update_position(pid, shares=held)
+                    return
+                if age >= TP_BALANCE_GRACE_SECONDS:
+                    # No shares at all: sold or moved outside the bot. Retrying can never succeed.
+                    self.store.update_position(pid, status='CLOSED', tp_order_id=None)
+                    self.store.release_match(position['match_id'])
+                    self.notify.send(f'⚠️ {html.escape(position["title"] or "")} U{position["line"]:g}: no shares are '
+                                     'in the wallet any more (sold or moved outside the bot). Closed in the bot; '
+                                     'check the Polymarket wallet.')
+                    return
+            if age < TP_BALANCE_GRACE_SECONDS:
+                logger.info('Take-profit for %s waits for the exchange to see the new shares', pid)
+                return
+        logger.warning('Take-profit for %s not placed: %s', pid, reason)
+        self.notify.send(f'🛑 Take-profit not placed for {html.escape(position["title"] or "")}: {html.escape(reason)}',
+                         key=('tp', pid), every=300)
 
     def park_dust(self, position):
         """Fewer shares than Polymarket's minimum order cannot be sold: hold them to settlement, no retries."""
@@ -372,6 +411,8 @@ class Trader:
 
     def watch(self, position, book):
         if position['tp_order_id'] is None:
+            if self.clock() < self.tp_retry_at.get(position['position_id'], 0):
+                return
             self.place_take_profit(position, book.tick if book else None)
             return
         shares = D(position['shares'])

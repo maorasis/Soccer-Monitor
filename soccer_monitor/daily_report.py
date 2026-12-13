@@ -84,6 +84,9 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     if "peak_bid" not in columns:
         # Highest best bid seen from the alert until the market left the live list.
         db.execute("ALTER TABLE alert_log ADD COLUMN peak_bid REAL")
+    if "low_bid" not in columns:
+        # Lowest best bid seen from the alert until the market left the live list: how far a bet fell on its way.
+        db.execute("ALTER TABLE alert_log ADD COLUMN low_bid REAL")
     if "target_at" not in columns:
         # When a poll first saw the bid reach the sell window after the alert.
         db.execute("ALTER TABLE alert_log ADD COLUMN target_at REAL")
@@ -106,7 +109,7 @@ def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at
 
 def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: datetime,
                      max_age: timedelta = timedelta(hours=6)) -> None:
-    """Raise the stored peak bid of recent unresolved alerts on these tokens.
+    """Raise the stored peak bid (and lower the stored low bid) of recent unresolved alerts on these tokens.
 
     Called on every poll with the current best bid per token, so each alert ends up
     with the highest bid seen while its market stayed live after the alert. The first
@@ -130,6 +133,11 @@ def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: dateti
             UPDATE alert_log SET peak_bid = ?
             WHERE token_id = ? AND sent_at <= ? AND sent_at >= ? AND outcome IS NULL
               AND (peak_bid IS NULL OR peak_bid < ?)
+        """, [(bid, token, newest, oldest, bid) for token, bid in bids.items()])
+        db.executemany("""
+            UPDATE alert_log SET low_bid = ?
+            WHERE token_id = ? AND sent_at <= ? AND sent_at >= ? AND outcome IS NULL
+              AND (low_bid IS NULL OR low_bid > ?)
         """, [(bid, token, newest, oldest, bid) for token, bid in bids.items()])
         db.executemany("""
             UPDATE alert_log SET target_at = ?

@@ -23,10 +23,13 @@ from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest
 
+from auto_sell import mask_wallet, stop_history_text
 from config_manager import (
     RuntimeConfig,
     MAX_ALERT_COOLDOWN_MINUTES,
+    MAX_STOP_LOSS_PERCENT,
     MIN_ALERT_COOLDOWN_MINUTES,
+    MIN_STOP_LOSS_PERCENT,
     SUPPORTED_LEAGUES,
     UNDER_DEFAULT_THRESHOLDS,
 )
@@ -47,6 +50,7 @@ rearm_alert: Callable[[str, datetime], int | None] | None = None
 market_diagnostics: MarketDiagnostics | None = None
 alert_db: sqlite3.Connection | None = None
 outcome_refresher: Callable[[], Awaitable[Any]] | None = None  # Records results that arrived since the last check.
+auto_seller: Any = None  # The automatic stop loss, or None when no wallet is configured.
 OUTCOME_REFRESH_TIMEOUT = 8
 
 
@@ -76,6 +80,7 @@ class BotStates(StatesGroup):
     waiting_for_under_threshold = State()
     waiting_for_schedule = State()
     waiting_for_alert_cooldown = State()
+    waiting_for_stop_loss_percent = State()
     waiting_for_market_link = State()
     confirming_reported_match = State()
     approving_market_tag = State()
@@ -98,6 +103,8 @@ def get_settings_menu_kb():
         [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
         [InlineKeyboardButton(text="🕒 Monitoring Schedule", callback_data="menu_schedule")],
         [InlineKeyboardButton(text="❄️ Edit Cooldown", callback_data="edit_alert_cooldown")],
+        [InlineKeyboardButton(text=f"🛡️ Auto Stop Loss · {'On' if config.auto_sell_enabled else 'Off'}",
+                              callback_data="menu_auto_sell")],
         [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
         # [InlineKeyboardButton(text=f"📈 Fair Value · {fair_value}", callback_data="toggle_fair_value")],
         [InlineKeyboardButton(text="📈 All-Time Statistics", callback_data="all_time_stats")],
@@ -350,6 +357,114 @@ async def process_alert_cooldown(message: Message, state: FSMContext):
         f"Cooldown saved. Future alerts will offer a {config.alert_cooldown_minutes}-minute rearm.",
         reply_markup=get_settings_menu_kb(),
     )
+
+
+def auto_sell_text() -> str:
+    percent = f"{config.stop_loss_percent:g}"
+    lines = ["🛡️ <b>Auto Stop Loss</b>", ""]
+    if auto_seller is None:
+        lines += ["⚠️ <b>Not available.</b> No selling wallet is set up.",
+                  "Put SOCCER_SELL_PRIVATE_KEY and SOCCER_SELL_WALLET_ADDRESS in the server's .env and restart the bot.", ""]
+    else:
+        lines += [f"Status: <b>{auto_seller.status()}</b>", f"Wallet: <code>{mask_wallet(auto_seller.wallet)}</code>", ""]
+    lines += [f"Sells <b>real shares</b> automatically when a position's best bid falls <b>{percent}%</b> below its entry price "
+              f"(entry 85¢ at 33% → sells at 57¢ or lower).",
+              "It waits until the bid has stayed in that range for 5 seconds, so a momentary touch does not sell.",
+              "Only soccer Under markets, only that wallet, no price floor. The entry price is the wallet's average buy price.",
+              f"The percent can be {MIN_STOP_LOSS_PERCENT:g} to {MAX_STOP_LOSS_PERCENT:g}."]
+    return "\n".join(lines)
+
+
+def auto_sell_kb() -> InlineKeyboardMarkup:
+    rows = []
+    if auto_seller is not None:
+        rows.append([InlineKeyboardButton(
+            text="⏹ Turn off" if config.auto_sell_enabled else "▶️ Turn on", callback_data="toggle_auto_sell")])
+    rows.append([InlineKeyboardButton(text=f"✏️ Percent · {config.stop_loss_percent:g}%", callback_data="edit_stop_loss")])
+    rows.append([InlineKeyboardButton(text="📊 Stop History", callback_data="auto_sell_history")])
+    rows.append([InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "menu_auto_sell")
+async def cb_menu_auto_sell(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text(auto_sell_text(), reply_markup=auto_sell_kb(), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "auto_sell_history")
+async def cb_auto_sell_history(callback: CallbackQuery):
+    if alert_db is None:
+        await callback.answer("History is unavailable.", show_alert=True)
+        return
+    await callback.message.edit_text(stop_history_text(alert_db), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Auto Stop Loss", callback_data="menu_auto_sell")]]))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "toggle_auto_sell")
+async def cb_toggle_auto_sell(callback: CallbackQuery):
+    if auto_seller is None:
+        await callback.answer("No selling wallet is set up.", show_alert=True)
+        return
+    if config.auto_sell_enabled:
+        if not config.set_auto_sell(False):
+            await callback.answer("Could not save the setting. Try again.", show_alert=True)
+            return
+        await callback.message.edit_text(auto_sell_text(), reply_markup=auto_sell_kb(), parse_mode="HTML")
+        await callback.answer("Auto stop loss is off. Nothing will be sold automatically.", show_alert=True)
+        return
+    # Turning it on needs a second tap: it starts selling real positions.
+    await callback.message.edit_text(
+        f"⚠️ <b>Turn on Auto Stop Loss?</b>\n\nFrom now on the bot sells positions in wallet "
+        f"<code>{mask_wallet(auto_seller.wallet)}</code> by itself when a soccer Under bid falls "
+        f"{config.stop_loss_percent:g}% below its entry price. Positions that are already down that far are sold right away.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Yes, turn on", callback_data="confirm_auto_sell_on")],
+            [InlineKeyboardButton(text="⬅️ Cancel", callback_data="menu_auto_sell")],
+        ]), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "confirm_auto_sell_on")
+async def cb_confirm_auto_sell_on(callback: CallbackQuery):
+    if auto_seller is None or not config.set_auto_sell(True):
+        await callback.answer("Could not turn it on.", show_alert=True)
+        return
+    await callback.message.edit_text(auto_sell_text(), reply_markup=auto_sell_kb(), parse_mode="HTML")
+    await callback.answer("Auto stop loss is on.", show_alert=True)
+
+
+@router.callback_query(F.data == "edit_stop_loss")
+async def cb_edit_stop_loss(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(BotStates.waiting_for_stop_loss_percent)
+    await callback.message.edit_text(
+        f"Stop loss is currently {config.stop_loss_percent:g}%.\n"
+        f"Send a number from {MIN_STOP_LOSS_PERCENT:g} to {MAX_STOP_LOSS_PERCENT:g} (one decimal at most), or /cancel.\n"
+        "It also applies to positions that are already open.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Auto Stop Loss", callback_data="menu_auto_sell")],
+        ]),
+    )
+    await callback.answer()
+
+
+@router.message(BotStates.waiting_for_stop_loss_percent, ~F.text.startswith("/"))
+async def process_stop_loss_percent(message: Message, state: FSMContext):
+    try:
+        percent = float((message.text or "").strip().rstrip("%").strip())
+        saved = config.set_stop_loss_percent(percent)
+    except ValueError:
+        await message.answer(f"Send a number from {MIN_STOP_LOSS_PERCENT:g} to {MAX_STOP_LOSS_PERCENT:g} "
+                             "(one decimal at most), or /cancel.")
+        return
+    if not saved:
+        await message.answer("Could not save the percent. Try again or use /cancel.")
+        return
+    await state.clear()
+    await message.answer("✅ Saved. It applies from the next check.\n\n" + auto_sell_text(),
+                         reply_markup=auto_sell_kb(), parse_mode="HTML")
 
 
 def schedule_text():
@@ -667,9 +782,11 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
                             alert_rearmer: Callable[[str, datetime], int | None] | None = None,
                             diagnostics: MarketDiagnostics | None = None,
                             history_db: sqlite3.Connection | None = None,
-                            refresh_outcomes: Callable[[], Awaitable[Any]] | None = None):
+                            refresh_outcomes: Callable[[], Awaitable[Any]] | None = None,
+                            seller: Any = None):
     """Initialize shared UI dependencies and poll only when a valid chat ID is set."""
     global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics, alert_db, outcome_refresher
+    global auto_seller
     config = runtime_config
     health = api_health
     test_sender = notification_sender
@@ -678,6 +795,7 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
     market_diagnostics = diagnostics
     alert_db = history_db
     outcome_refresher = refresh_outcomes
+    auto_seller = seller
     if chat_id:
         try:
             allowed_chat_id = int(chat_id)

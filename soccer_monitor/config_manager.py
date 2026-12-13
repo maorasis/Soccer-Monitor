@@ -75,6 +75,17 @@ MONITOR_TIMEZONE = "Asia/Jerusalem"
 DEFAULT_ALERT_COOLDOWN_MINUTES = 15
 MIN_ALERT_COOLDOWN_MINUTES = 2
 MAX_ALERT_COOLDOWN_MINUTES = 1440
+# Automatic stop loss: sell when the best bid has fallen this many percent below the entry price.
+DEFAULT_STOP_LOSS_PERCENT = 33.0  # about a third
+MIN_STOP_LOSS_PERCENT = 20.0
+MAX_STOP_LOSS_PERCENT = 60.0
+
+
+def valid_stop_loss_percent(value) -> bool:
+    """A real number (not a bool) from 20 to 60 with at most one decimal place."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return (MIN_STOP_LOSS_PERCENT <= value <= MAX_STOP_LOSS_PERCENT) and round(value, 1) == value
 
 
 class RuntimeConfig:
@@ -98,6 +109,8 @@ class RuntimeConfig:
         self.alert_cooldown_minutes = DEFAULT_ALERT_COOLDOWN_MINUTES
         self.daily_report_enabled = True
         self.fair_value_enabled = True
+        self.auto_sell_enabled = False  # real sells: off until it is switched on in the menu
+        self.stop_loss_percent = DEFAULT_STOP_LOSS_PERCENT
         self.load()
 
     def load(self):
@@ -121,6 +134,12 @@ class RuntimeConfig:
                 fair_value = data.get("fair_value_enabled", True)
                 if type(fair_value) is bool:
                     self.fair_value_enabled = fair_value
+                auto_sell = data.get("auto_sell_enabled", False)
+                if type(auto_sell) is bool:
+                    self.auto_sell_enabled = auto_sell
+                stop_loss = data.get("stop_loss_percent", DEFAULT_STOP_LOSS_PERCENT)
+                if valid_stop_loss_percent(stop_loss):
+                    self.stop_loss_percent = float(stop_loss)
                 schedule = data.get("monitor_schedule", {})
                 try:
                     self._validate_schedule(schedule.get("start", "14:00"), schedule.get("end", "23:00"))
@@ -142,6 +161,8 @@ class RuntimeConfig:
             "alert_cooldown_minutes": self.alert_cooldown_minutes,
             "daily_report_enabled": self.daily_report_enabled,
             "fair_value_enabled": self.fair_value_enabled,
+            "auto_sell_enabled": self.auto_sell_enabled,
+            "stop_loss_percent": self.stop_loss_percent,
         }
         if self.under_thresholds:
             data["under_thresholds"] = self.under_thresholds
@@ -199,6 +220,28 @@ class RuntimeConfig:
         if self.save():
             return True
         self.fair_value_enabled = previous
+        return False
+
+    def set_auto_sell(self, enabled: bool) -> bool:
+        """Persist whether the automatic stop loss sells real positions; roll back if saving fails."""
+        if type(enabled) is not bool:
+            raise ValueError("Invalid auto sell setting")
+        previous = self.auto_sell_enabled
+        self.auto_sell_enabled = enabled
+        if self.save():
+            return True
+        self.auto_sell_enabled = previous
+        return False
+
+    def set_stop_loss_percent(self, percent) -> bool:
+        """Persist the stop-loss drawdown (20-60, one decimal at most); roll back if saving fails."""
+        if not valid_stop_loss_percent(percent):
+            raise ValueError("Invalid stop loss percent")
+        previous = self.stop_loss_percent
+        self.stop_loss_percent = float(percent)
+        if self.save():
+            return True
+        self.stop_loss_percent = previous
         return False
 
     @staticmethod

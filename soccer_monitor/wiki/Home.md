@@ -9,6 +9,9 @@ Telegram bot that alerts when live soccer **Under** markets on Polymarket get ch
 
 Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** of live full-game Under markets in enabled leagues.
 
+- 🐢 If Polymarket answers **HTTP 429** (too many requests), the wait between polls doubles each time (20 s, 40 s, at most 60 s) and returns to 10 s after one poll works.
+- 🐕 **Watchdog:** if no poll has finished for **5 minutes** inside the monitoring hours, the bot sends `⚠️ Polling stopped` (once), and `✅ Polling is back` when it recovers. Nothing is sent outside the hours. This is separate from the 30-minute API outage alert.
+
 | Market | Wins if total goals ≤ | Default limit |
 | --- | :---: | ---: |
 | Under 5.5 | 5 | 80¢ |
@@ -46,7 +49,7 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now. Never sends alerts. |
-| ⚙️ **Settings** | 📊 Status (leagues, schedule, limits, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall and per Under line, computed when opened) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+| ⚙️ **Settings** | 📊 Status (leagues, schedule, limits, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line, per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
 
 ## 🎯 Alert limits
 
@@ -109,6 +112,7 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 - 💰 **The ¢ after the result:** Under won = 100¢ − ask, sale at 🎯 = 🎯 − ask, loss = −ask. There's no daily P&L total.
 - 📊 **Bottom of the report:** 7-day win rate overall, then each line and each alerted price range (<84¢ / 84–87¢ / 88¢+) on its own row.
 - ⚠️ Bids are checked every 10 s, so a very short spike can be missed.
+- 🔄 Results (WON / LOST) are looked up **every hour** for alerts of the last 30 days that have none yet, and again when **All-Time Statistics** is opened, so a finished match is not "pending" until the next report. The daily report still tries too.
 - 📴 Toggle it in Settings. While the report is off, alerts are still logged, but reports aren't sent later.
 
 ## 🧰 Troubleshooting

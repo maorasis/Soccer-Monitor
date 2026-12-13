@@ -111,13 +111,31 @@ Source sells everything       →  Reem sells everything the bot manages
 | 🟢 **Bought** | Amount, shares, price, source bet and the rule used |
 | 🔴 **Sold** | Result vs. the average buy price |
 | 📌 / 🗑 **Sell order** placed / cancelled | Mirrored from the source |
-| ⏭ **Bet skipped** | Price moved >10%, no cash, nothing to sell… |
+| ⏭ **Bet skipped** | A buy that did not happen. It gives the exact reason, an `Error type` and Polymarket's own words (see below). |
 | ⚠️ **Polymarket refused** | Buy → skipped. Sell → retried ~3 min, then you're asked to sell manually. |
 | 🔌 **Connection hiccup** | The order was checked: it either went through or will be retried |
 | 🛑 **Copying stopped** | Credentials refused, or an order can't be matched. The host must review it. |
 | 🤖 **Online** / 🔄 **Upgraded** | One message per restart |
 | 😴 **Went offline** | Unexpected stop only. Planned stops send nothing. |
 | 📡 **Connection lost** → ✅ **restored** | After 1 minute of failures, with a reminder every ~5 min |
+
+### ⏭ Why a bet was skipped
+
+Every failed buy sends one notice with its own text, its error type and, when Polymarket refused it, the refusal itself.
+
+| Error type | Meaning |
+| --- | --- |
+| `FEE_NOT_COVERED` | Balance could not cover the bet plus Polymarket's fee, even after the retries with a bigger fee reserve |
+| `INSUFFICIENT_BALANCE` | Not enough USDC for the bet (balance and bet size shown) |
+| `NO_ALLOWANCE` | Polymarket may not spend enough of the USDC: approve USDC trading again |
+| `NOT_ENOUGH_CASH` / `BET_BELOW_MINIMUM` | The bot's own check: cash left, or the bet would be under $1 |
+| `RATE_LIMITED` | Polymarket kept rate-limiting for 2 minutes |
+| `NOT_FILLED` | Not enough sellers at or below the source's price + 10% |
+| `PRICE_MOVED` / `NO_SELLERS` / `NO_PRICE_GRID` | The order book had no ask within the limit, no asks, or no valid price grid |
+| `MARKET_NOT_READY` / `MARKET_CLOSED` | Market not open yet, or closed / resolved |
+| `INVALID_PRICE` / `BELOW_MINIMUM` / `SIGNING_FAILED` | Price steps, minimum order size, or the order could not be signed |
+| `UNRECOGNISED_REFUSAL` | A refusal the bot does not know yet: the text Polymarket sent is shown so it can be added |
+
 
 - 📬 Notices are saved and retried until Telegram is back. A notice Telegram never answered (it may have been delivered) is not resent right away: it waits 30 s, then 60 s, and after 3 such timeouts counts as delivered, so one slow Telegram outage does not repeat it many times.
 - A duplicate message after a timeout is **not** a duplicate trade.

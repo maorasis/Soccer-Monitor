@@ -166,13 +166,50 @@ class CopyTests(unittest.TestCase):
         self.assertTrue(self.db.seen('buy1'))
         self.assertLessEqual(amounts[-1] + self.broker.fee, self.broker.cash)
         self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='skip:buy1'").fetchone())
+    def test_each_kind_of_buy_failure_has_its_own_text_and_error_type(self):
+        import messages
+        fee = ("HTTP 400 not enough balance / allowance: the balance is not enough to cover the fee estimate -> "
+               "balance: 67812287, order amount: 67810000, fee estimate: 71200, required ")
+        cases = [
+            (fee, 'FEE_NOT_COVERED', ['$67.81', '$0.07', 'retried 5 times']),
+            ('HTTP 400 not enough balance / allowance: the balance is not enough -> balance: 5000000, order amount: 20000000',
+             'INSUFFICIENT_BALANCE', ['$5.00', '$20.00']),
+            ('HTTP 400 not enough balance / allowance: the allowance is not enough -> allowance: 0', 'NO_ALLOWANCE', ['allowance']),
+            ('HTTP 429 rate limit: try again', 'RATE_LIMITED', ['rate-limiting']),
+            ("HTTP 400 order couldn't be fully filled. FOK orders are fully filled or killed.", 'NOT_FILLED', ['fill the whole bet']),
+            ('HTTP 400 market_not_ready', 'MARKET_NOT_READY', ['not open']),
+            ('HTTP 404 No orderbook exists for the requested token id', 'MARKET_CLOSED', ['closed or already resolved']),
+            ('HTTP 400 invalid tick size', 'INVALID_PRICE', ['price steps']),
+            ('HTTP 400 order size lower than the minimum: 5', 'BELOW_MINIMUM', ['minimum order size']),
+            ('SigningError: could not sign', 'SIGNING_FAILED', ['signed']),
+            ('HTTP 400 something nobody has seen before', 'UNRECOGNISED_REFUSAL', ['does not recognise']),
+        ]
+        seen = set()
+        for raw, code, words in cases:
+            reason = messages.buy_failure(raw, D('50'), 5)
+            self.assertEqual(reason.code, code, raw)
+            for word in words:
+                self.assertIn(word, reason, raw)
+            seen.add(str(reason))
+            text = messages.buy_skipped({'title': 'A vs. B', 'outcome': 'Under'}, reason, D('50'))
+            self.assertIn(f'<code>{code}</code>', text)
+            self.assertIn('Polymarket said', text)
+        self.assertEqual(len(seen), len(cases))  # no two kinds share a text
+    def test_buy_that_stays_short_of_fee_cash_says_exactly_why(self):
+        self.broker.cash = D('67.812287')
+        self.broker.fee = D('500')
+        self.bot.cycle([fill(size='125', price='.8')], [], self.source)
+        text = self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0]
+        self.assertIn('FEE_NOT_COVERED', text)
+        self.assertIn('retried 1 time ', text)
+        self.assertIn('fee estimate: 500000000', text)
     def test_buy_gives_up_after_the_retries_when_it_is_still_refused_for_balance(self):
         self.broker.cash = D('67.812287')
         self.broker.fee = D('500')  # can never be covered
         self.bot.cycle([fill(size='125', price='.8')], [], self.source)
         self.assertLessEqual(len(self.broker.sent), copy_bot.FEE_RETRIES + 1)
         self.assertTrue(self.db.seen('buy1'))
-        self.assertIn('Not enough', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+        self.assertIn('FEE_NOT_COVERED', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
     def test_buy_carries_ten_percent_cap_from_source_fill(self):
         trade = fill()
         trade.price = D('.8')
@@ -430,7 +467,7 @@ class CopyTests(unittest.TestCase):
         with patch.object(copy_bot, 'BUY_RETRY_SECONDS', -10**10):
             self.bot.cycle([fill()], [], self.source)
         self.assertTrue(self.db.seen('buy1'))
-        self.assertIn('busy', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+        self.assertIn('RATE_LIMITED', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
         self.assertEqual(len(self.broker.sent), 2)
     def test_unknown_market_waits_before_asking_for_approval(self):
         import copy_bot
@@ -485,7 +522,7 @@ class CopyTests(unittest.TestCase):
         self.bot.cycle([fill()], [], self.source)
         self.assertEqual(self.db.operations()[0]['state'], 'rejected')
         self.assertTrue(self.db.seen('buy1'))
-        self.assertIn('Not enough balance', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+        self.assertIn('INSUFFICIENT_BALANCE', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
         self.broker.rejected = False
         self.assertEqual(len(self.broker.sent), copy_bot.FEE_RETRIES + 1)  # a balance refusal is retried with a bigger fee reserve
         self.bot.cycle([fill(), fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)
@@ -520,7 +557,7 @@ class CopyTests(unittest.TestCase):
         self.broker.raise_on_post = RequestRejectedError('fok', status=400, code="order couldn't be fully filled. FOK orders are fully filled or killed.")
         self.bot.cycle([fill()], [], self.source)
         self.assertTrue(self.db.seen('buy1'))
-        self.assertIn('Not enough buyers or sellers', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
+        self.assertIn('NOT_FILLED', self.db.db.execute("SELECT text FROM notices WHERE id='skip:buy1'").fetchone()[0])
         self.broker.raise_on_post = RequestRejectedError('unauthorized', status=401)
         with self.assertRaises(Halt):
             self.bot.cycle([fill('next', order='next-order', timestamp=NOW + 2)], [], self.source)

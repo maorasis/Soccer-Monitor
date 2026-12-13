@@ -1,6 +1,7 @@
 """Friendly Telegram texts for Reem. All texts use Telegram HTML parse mode."""
 import os
 from datetime import datetime, timezone
+import re
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from html import escape
 
@@ -102,11 +103,90 @@ def bought_note(source_cost, factor, approved, wanted=None, amount=None, sport=F
     return '\n'.join(lines)
 
 
+class Reason(str):
+    """A plain-language explanation that also carries the error type and Polymarket's own words."""
+    def __new__(cls, text, code=None, detail=None):
+        self = super().__new__(cls, text)
+        self.code, self.detail = code, detail
+        return self
+
+
+NO_PRICE_GRID = 'This market has no valid price grid right now.'
+NO_SELLERS = 'Nobody is selling this outcome right now.'
+
+
+def _numbers(raw):
+    """Dollar amounts quoted in a balance refusal (Polymarket writes them in millionths of a dollar)."""
+    found = {}
+    for key, name in (('balance', 'balance'), ('amount', 'order amount'), ('fee', 'fee estimate')):
+        match = re.search(re.escape(name) + r': (\d+)', raw)
+        found[key] = D(match.group(1)) / 1000000 if match else None
+    return found
+
+
+def buy_failure(raw, amount=None, tries=0):
+    """The exact reason a buy failed, with its error type and the refusal text, for the 'Bet skipped' notice."""
+    raw = str(raw or '')
+    text = raw.lower()
+    nums = _numbers(text)
+
+    def make(code, explanation):
+        return Reason(explanation, code, escape(raw.strip())[:200] or None)
+
+    if 'fee estimate' in text:
+        parts = []
+        if nums['balance'] is not None:
+            parts.append(f'your balance is {usd(nums["balance"])}')
+        if nums['amount'] is not None:
+            parts.append(f'the bet was {usd(nums["amount"])}')
+        if nums['fee'] is not None:
+            parts.append(f'Polymarket\'s fee was about {usd(nums["fee"])}')
+        retried = f' It was retried {tries} time{"s" if tries != 1 else ""} with a bigger fee reserve and still failed.' if tries else ''
+        return make('FEE_NOT_COVERED', 'The balance could not cover the bet plus Polymarket\'s fee'
+                    + (f' ({", ".join(parts)}).' if parts else '.') + retried)
+    if 'allowance is not enough' in text or 'insufficientallowance' in text.replace(' ', '') or (
+            'allowance' in text and 'balance' not in text):
+        return make('NO_ALLOWANCE', 'Polymarket is not allowed to spend enough of your USDC (the allowance is too low). '
+                    'Approve USDC trading again in your Polymarket account.')
+    if 'not enough balance' in text or 'not_enough_balance' in text or 'balance is not enough' in text:
+        have = f' Your balance is {usd(nums["balance"])}' if nums['balance'] is not None else ''
+        need = f'{" but the bet" if have else " The bet"} needed {usd(nums["amount"] or amount)}.' if (nums['amount'] or amount) else ('.' if have else '')
+        return make('INSUFFICIENT_BALANCE', 'Not enough USDC on Polymarket for this bet.' + have + need)
+    if 'rate limit' in text:
+        return make('RATE_LIMITED', 'Polymarket was rate-limiting requests and the bet could not go through in time.')
+    if 'fully filled' in text or 'fok_not_filled' in text or 'fak_not_filled' in text or 'no orders found to match' in text:
+        return make('NOT_FILLED', 'Polymarket could not fill the whole bet at an allowed price: not enough sellers '
+                    'at or below the source\'s price + 10%.')
+    if 'market_not_ready' in text or 'not yet ready' in text:
+        return make('MARKET_NOT_READY', 'The market is not open for trading right now.')
+    if 'orderbook' in text or 'does not exist' in text or 'resolved' in text or 'closed' in text or 'not found' in text:
+        return make('MARKET_CLOSED', 'This market is closed or already resolved, so it cannot be traded.')
+    if raw.startswith(NO_PRICE_GRID):
+        return Reason(NO_PRICE_GRID, 'NO_PRICE_GRID')
+    if raw.startswith(NO_SELLERS):
+        return Reason(NO_SELLERS, 'NO_SELLERS')
+    if raw.startswith('The price moved to'):
+        return Reason(raw, 'PRICE_MOVED')
+    if 'tick' in text or 'invalid price' in text or 'price' in text and 'range' in text:
+        return make('INVALID_PRICE', 'Polymarket rejected the price of the order (it does not fit the market\'s price steps).')
+    if 'minimum' in text or 'min size' in text or 'maker amount' in text or 'rounds to zero' in text or 'lower than' in text:
+        return make('BELOW_MINIMUM', 'The bet is below Polymarket\'s minimum order size.')
+    if 'signing' in text or 'signature' in text:
+        return make('SIGNING_FAILED', 'The order could not be signed, so it was not sent.')
+    return make('UNRECOGNISED_REFUSAL', 'Polymarket refused the order for a reason the bot does not recognise yet.')
+
+
 def buy_skipped(info, reason, source_cost=None):
     text = f'⏭ <b>Bet skipped</b>\n\n{market(info)}\n'
     if source_cost is not None:
         text += f'👤 Source bet: {usd(source_cost)}\n'
-    return text + f'💬 {reason}'
+    text += f'💬 {reason}'
+    code, detail = getattr(reason, 'code', None), getattr(reason, 'detail', None)
+    if code:
+        text += f'\n🔧 Error type: <code>{code}</code>'
+    if detail:
+        text += f'\n🧾 Polymarket said: <code>{detail}</code>'
+    return text
 
 
 def price_moved(lowest_ask, cap):

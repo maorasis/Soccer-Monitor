@@ -45,6 +45,9 @@ class Halt(RuntimeError):
 
 class SkipBuy(Halt):
     """Permanently skip a source BUY whose current ask exceeds its price cap."""
+    def __init__(self, text, code=None, detail=None):
+        super().__init__(text)
+        self.code, self.detail = code, detail  # The error type and Polymarket's own words, for the notice.
 
 
 class Retry(Exception):
@@ -465,7 +468,7 @@ class CopyBot:
                 with self.store.db:
                     self.store.db.execute('''INSERT INTO operations (intent,state,source_order,fingerprint,error,event,created)
                         VALUES (?,'rejected',?,?,?,?,?)''', (json.dumps(intent), source_order, order_fingerprint, str(exc), event, time.time()))
-            return 'unplaceable', str(exc)
+            return 'unplaceable', messages.Reason(str(exc), exc.code, exc.detail)
         payload = dataclasses.asdict(signed) if dataclasses.is_dataclass(signed) else signed
         # The durable claim precedes POST. Unknown outcomes are never blindly replayed.
         with self.store.db:
@@ -571,9 +574,12 @@ class CopyBot:
             # Cash is never spent down to the last cent: the exchange charges its fee on top of the amount.
             amount = min(wanted, (cash - reserve).quantize(CENT, rounding=ROUND_DOWN))
             if amount < MIN_BUY:
+                if attempt:  # Polymarket already refused for balance: say that, not only that little cash is left.
+                    settle('skipped', messages.buy_failure(reason, amount, attempt))
+                    return False
                 reason = (f'Not enough cash: {messages.usd(follower.cash)} available.' if wanted >= MIN_BUY else
                           f'Your bet would be {messages.usd(wanted)}, below Polymarket\'s $1 minimum.')
-                settle('skipped', reason)
+                settle('skipped', messages.Reason(reason, 'NOT_ENOUGH_CASH' if wanted >= MIN_BUY else 'BET_BELOW_MINIMUM'))
                 return False
             intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount), max_price=str(cap.normalize()))
             note = messages.bought_note(cost, factor, approval is not None, wanted, amount, info.get('sport'))
@@ -598,7 +604,11 @@ class CopyBot:
             return True  # Busy or not open yet: retry shortly, still within the price cap.
         if status != 'submitted':
             # A refused buy is skipped, not retried later at a different price.
-            settle('skipped', reason if status == 'unplaceable' else messages.friendly(reason))
+            if status == 'unplaceable' and getattr(reason, 'code', None):
+                why = reason
+            else:  # The exact cause, from Polymarket's own refusal text.
+                why = messages.buy_failure(getattr(reason, 'detail', None) or reason, amount, attempt)
+            settle('skipped', why)
             return True
         if approval is not None:
             with self.store.db:
@@ -1033,13 +1043,13 @@ class PolymarketBroker:
                     book = self.client.get_order_book(asset_id=intent['asset_id'])
                     tick = D(book.tick_size)
                     if not tick.is_finite() or not 0 < tick < 1:
-                        raise SkipBuy('This market has no valid price grid right now.')
+                        raise SkipBuy(messages.NO_PRICE_GRID, 'NO_PRICE_GRID')
                     cap = (min(positive(intent['max_price']), 1 - tick) / tick).to_integral_value(rounding=ROUND_DOWN) * tick
                     asks = [D(level.price) for level in book.asks if D(level.size) > 0]
                     if not asks:
-                        raise SkipBuy('Nobody is selling this outcome right now.')
+                        raise SkipBuy(messages.NO_SELLERS, 'NO_SELLERS')
                     if min(asks) > cap:
-                        raise SkipBuy(messages.price_moved(min(asks), cap))
+                        raise SkipBuy(messages.price_moved(min(asks), cap), 'PRICE_MOVED')
                     # The signed bound still protects the BUY if prices move after this read.
                     args['max_price'] = str(cap)
                 return self.client.create_market_order(**args, order_type='FOK')
@@ -1048,9 +1058,9 @@ class PolymarketBroker:
             if transient(exc) or exc.status in (401, 403):
                 raise
             # e.g. 404 "No orderbook exists": the market closed or resolved.
-            raise SkipBuy(messages.friendly(f'{exc.code or ""} {exc}')) from exc
+            raise SkipBuy(messages.friendly(f'{exc.code or ""} {exc}'), detail=f'{exc.code or ""} {exc}'.strip()) from exc
         except UserInputError as exc:
-            raise SkipBuy(messages.friendly(str(exc))) from exc
+            raise SkipBuy(messages.friendly(str(exc)), detail=str(exc)) from exc
     def min_order_size(self, asset):
         """Minimum limit-order size, or None when the order book cannot be read right now."""
         from polymarket.errors import PolymarketError

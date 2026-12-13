@@ -1,10 +1,12 @@
 import json
+import time
 import unittest
 from unittest.mock import patch
 import httpx
 import messages
 import test_bot
 from test_bot import fill, order, NOW
+import operator_ui
 from operator_ui import Operator
 
 class OperatorTests(unittest.TestCase):
@@ -30,6 +32,59 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(ui.flush())
         self.assertEqual(sent,['bad broken & text','fine'])
         self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM notices WHERE sent=0').fetchone()[0],0)
+    def test_notice_that_timed_out_without_an_answer_is_not_resent_at_once(self):
+        calls=[]
+        def respond(req):
+            calls.append(json.loads(req.content).get('text'))
+            raise httpx.ReadTimeout('no answer')  # Telegram may have delivered it anyway
+        ui=self.ui(respond)
+        ui.queue('a','hello')
+        ui.queue('b','later')
+        for _ in range(5):
+            ui.flush()
+        self.assertEqual(calls,['hello','later'])  # each tried once; neither is repeated while it waits, and one does not block the other
+        self.assertEqual(self.db.db.execute('SELECT COUNT(*) FROM notices WHERE sent=0').fetchone()[0],2)
+        with patch('operator_ui.time.time',return_value=time.time()+operator_ui.UNSURE_RETRY_SECONDS+1):
+            ui.flush()
+        self.assertEqual(calls,['hello','later','hello'])  # retried once the wait is over
+    def test_notice_that_never_gets_an_answer_is_treated_as_delivered_after_a_few_tries(self):
+        calls=[]
+        def respond(req):
+            calls.append(1)
+            raise httpx.ReadTimeout('no answer')
+        ui=self.ui(respond)
+        ui.queue('a','hello')
+        clock=time.time()
+        for _ in range(operator_ui.UNSURE_TRIES+2):
+            clock+=10_000
+            with patch('operator_ui.time.time',return_value=clock):
+                ui.flush()
+        self.assertEqual(len(calls),operator_ui.UNSURE_TRIES)
+        self.assertEqual(self.db.db.execute('SELECT sent FROM notices WHERE id=?',('a',)).fetchone()[0],1)
+    def test_trading_goes_on_through_a_short_telegram_outage_and_waits_in_a_long_one(self):
+        def respond(req):
+            raise httpx.ConnectError('offline')
+        ui=self.ui(respond)
+        self.assertTrue(ui.trading_ok(True))
+        with patch('operator_ui.time.time',return_value=1000):
+            self.assertFalse(ui.poll())
+            self.assertTrue(ui.trading_ok(False))  # first failed poll: still trading
+        with patch('operator_ui.time.time',return_value=1000+operator_ui.TELEGRAM_ALERT_SECONDS-1):
+            self.assertTrue(ui.trading_ok(False))
+        with patch('operator_ui.time.time',return_value=1000+operator_ui.TELEGRAM_ALERT_SECONDS):
+            self.assertFalse(ui.poll())
+            self.assertFalse(ui.trading_ok(False))  # the outage is long: trading waits, and Reem is told
+        self.assertEqual([r['text'] for r in self.db.db.execute("SELECT text FROM notices WHERE id LIKE 'telegram-lost%'")],[messages.TELEGRAM_LOST])
+    def test_a_failed_send_also_starts_the_outage_clock(self):
+        def respond(req):
+            raise httpx.ConnectError('offline')
+        ui=self.ui(respond)
+        ui.queue('a','hello')
+        with patch('operator_ui.time.time',return_value=500):
+            self.assertFalse(ui.flush())
+            self.assertTrue(ui.trading_ok(False))
+        with patch('operator_ui.time.time',return_value=500+operator_ui.TELEGRAM_ALERT_SECONDS):
+            self.assertFalse(ui.trading_ok(False))
     def test_short_telegram_outage_is_silent_and_long_one_is_announced(self):
         state={'down':True}
         def respond(req):
@@ -48,9 +103,9 @@ class OperatorTests(unittest.TestCase):
             self.assertFalse(ui.poll())
         with patch('operator_ui.time.time',return_value=1050):
             self.assertFalse(ui.poll())
-        self.assertFalse(ui.online)  # trading waits from the first failed poll
-        self.assertEqual(notices(),[])  # a blip under a minute sends nothing
-        for now in (1080,1200):
+        self.assertFalse(ui.online)
+        self.assertEqual(notices(),[])  # a blip under 3 minutes sends nothing
+        for now in (1100,1210):
             with patch('operator_ui.time.time',return_value=now):
                 self.assertFalse(ui.poll())
         self.assertEqual(notices(),[messages.TELEGRAM_LOST])  # once, not on every failed poll

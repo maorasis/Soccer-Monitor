@@ -248,6 +248,36 @@ def target_sell_price(peak_bid: float | None) -> float | None:
     return min(peak_bid, SELL_TARGET_MAX)
 
 
+def pending_outcome_alerts(db: sqlite3.Connection, now: datetime, days: int = 30) -> list[dict]:
+    """One entry per market alerted in the last `days` days whose result is not recorded yet."""
+    since = (now - timedelta(days=days)).timestamp()
+    rows = db.execute("""
+        SELECT token_id, MIN(condition_id), MIN(title) FROM alert_log
+        WHERE sent_at >= ? AND condition_id IS NOT NULL AND condition_id != ''
+        GROUP BY token_id HAVING MAX(outcome) IS NULL
+    """, (since,)).fetchall()
+    return [{"token_id": token, "condition_id": condition, "title": title, "outcome": None}
+            for token, condition, title in rows]
+
+
+async def refresh_outcomes(session, db: sqlite3.Connection) -> bool:
+    """Record the result of every recent alert whose market has resolved since. False if a lookup failed."""
+    return await resolve_outcomes(session, db, pending_outcome_alerts(db, datetime.now(timezone.utc)))
+
+
+OUTCOME_REFRESH_SECONDS = 3600
+
+
+async def run_outcome_refresh(session, db: sqlite3.Connection) -> None:
+    """Resolve pending results every hour, so statistics do not wait for the next daily report."""
+    while True:
+        try:
+            await refresh_outcomes(session, db)
+        except Exception:
+            logger.exception("Could not refresh alert outcomes")
+        await asyncio.sleep(OUTCOME_REFRESH_SECONDS)
+
+
 def _exit_text(peak_bid: float | None) -> str:
     """The best exit inside the sell window, or ✗ when the bid never reached it."""
     if peak_bid is None:
@@ -338,9 +368,12 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     and needs no stored counters. Pending alerts are counted apart, not in the rates.
     """
     rows = db.execute("""
-        SELECT MIN(line), MAX(outcome), MAX(peak_bid) FROM alert_log GROUP BY token_id
+        SELECT first.line, first.league, first.ask, merged.outcome, merged.peak_bid
+        FROM (SELECT token_id, MAX(outcome) AS outcome, MAX(peak_bid) AS peak_bid FROM alert_log GROUP BY token_id) AS merged
+        JOIN alert_log AS first ON first.id = (SELECT MIN(id) FROM alert_log WHERE token_id = merged.token_id)
     """).fetchall()
-    markets = [{"line": line, "outcome": outcome, "peak_bid": peak} for line, outcome, peak in rows]
+    markets = [{"line": line, "league": league or "Unknown", "ask": ask, "outcome": outcome, "peak_bid": peak}
+               for line, league, ask, outcome, peak in rows]
     decided = [a for a in markets if is_win(a) or is_loss(a)]
     if not decided:
         return "📈 All-time statistics\n\nNo decided alerts yet."
@@ -348,6 +381,11 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}"]
     lines += [f"• U{line:g}: {_rate(group)}" for line, group in
               _group(sorted(decided, key=lambda a: a["line"]), lambda a: a["line"]).items()]
+    by_league = _group(sorted(decided, key=lambda a: a["league"]), lambda a: a["league"])
+    lines += ["", "🏆 By league"] + [f"• {league}: {_rate(group)}" for league, group in by_league.items()]
+    priced = [a for a in decided if a["ask"] is not None]
+    by_price = _group(sorted(priced, key=lambda a: a["ask"]), lambda a: ASK_BUCKETS[_ask_bucket(a["ask"])][1])
+    lines += ["", "💲 By alert price"] + [f"• {label}: {_rate(group)}" for label, group in by_price.items()]
     lines += ["", f"Win = Under won or bid reached {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢."]
     if pending:
         lines.append(f"{pending} pending alert{'s' if pending != 1 else ''} not counted.")

@@ -132,7 +132,7 @@ class StatusIntervalTests(unittest.TestCase):
     def test_monitor_and_status_use_the_same_constant(self):
         import live_under_monitor
         self.assertIs(live_under_monitor.POLL_INTERVAL_SECONDS, POLL_INTERVAL_SECONDS)
-        self.assertEqual(POLL_INTERVAL_SECONDS, 15)
+        self.assertEqual(POLL_INTERVAL_SECONDS, 10)
 
 
 if __name__ == "__main__":

@@ -155,6 +155,26 @@ class LiveUnderMonitorTests(unittest.TestCase):
             self.assertNotIn("More Markets", text)
             self.assertNotIn("Full game", text)
 
+    def test_alerts_do_not_show_fair_value_even_when_the_saved_setting_is_on(self):
+        with TemporaryDirectory() as tmp:
+            config = RuntimeConfig(Path(tmp) / "config.json")
+            config.fair_value_enabled = True
+            api = MarketAPI()
+            api.events = [event(line, token, score="3-1") for line, token in
+                          [(5.5, "five"), (6.5, "six"), (7.5, "seven")]]
+            quotes = {"five": (0.40, 0.41), "six": (0.67, 0.68), "seven": (0.85, 0.86)}
+            for line in (5.5, 6.5, 7.5):
+                config.set_under_threshold("Premier League", line, .90)
+            response = Response([{"asset_id": token, "asks": [{"price": ask, "size": 10}], "bids": [{"price": bid, "size": 10}]}
+                                 for token, (bid, ask) in quotes.items()])
+            sender = AsyncMock(return_value=True)
+            with patch.object(api, "post", return_value=response), closing(sqlite3.connect(":memory:")) as db:
+                prepare_alert_history(db)
+                asyncio.run(poll_once(api, config, db, sender, ApiHealth(), NOW))
+            self.assertGreater(sender.await_count, 0)
+            self.assertTrue(all("Fair Value" not in call.args[0] for call in sender.await_args_list))
+
+    @unittest.skip("Fair Value is commented out")
     def test_fair_value_uses_other_lines_from_the_same_poll(self):
         with TemporaryDirectory() as tmp:
             config = RuntimeConfig(Path(tmp) / "config.json")

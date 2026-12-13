@@ -46,6 +46,8 @@ market_fetcher: Callable[[], Awaitable[dict]] | None = None
 rearm_alert: Callable[[str, datetime], int | None] | None = None
 market_diagnostics: MarketDiagnostics | None = None
 alert_db: sqlite3.Connection | None = None
+outcome_refresher: Callable[[], Awaitable[Any]] | None = None  # Records results that arrived since the last check.
+OUTCOME_REFRESH_TIMEOUT = 8
 
 
 class AuthMiddleware(BaseMiddleware):
@@ -91,13 +93,13 @@ def get_main_menu_kb():
 
 def get_settings_menu_kb():
     report = "On" if config.daily_report_enabled else "Off"
-    fair_value = "On" if config.fair_value_enabled else "Off"
+    # fair_value = "On" if config.fair_value_enabled else "Off"  # Fair Value is switched off (commented out).
     buttons = [
+        [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
         [InlineKeyboardButton(text="🕒 Monitoring Schedule", callback_data="menu_schedule")],
         [InlineKeyboardButton(text="❄️ Edit Cooldown", callback_data="edit_alert_cooldown")],
         [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
-        [InlineKeyboardButton(text=f"📈 Fair Value · {fair_value}", callback_data="toggle_fair_value")],
-        [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
+        # [InlineKeyboardButton(text=f"📈 Fair Value · {fair_value}", callback_data="toggle_fair_value")],
         [InlineKeyboardButton(text="📈 All-Time Statistics", callback_data="all_time_stats")],
         [InlineKeyboardButton(text="🔎 Report Missing Alert", callback_data="report_market")],
         [InlineKeyboardButton(text="🔔 Send Test Notification", callback_data="test_notification")],
@@ -212,6 +214,12 @@ async def cb_all_time_stats(callback: CallbackQuery):
     if alert_db is None:
         await callback.answer("Statistics are unavailable.", show_alert=True)
         return
+    if outcome_refresher is not None:
+        # Results of finished matches are looked up now, so the screen is not behind the hourly refresh.
+        try:
+            await asyncio.wait_for(outcome_refresher(), OUTCOME_REFRESH_TIMEOUT)
+        except Exception:
+            logger.warning("Could not refresh alert outcomes before showing the statistics")
     try:
         text = all_time_stats_text(alert_db)
     except sqlite3.Error:
@@ -400,14 +408,15 @@ async def cb_test_notification(callback: CallbackQuery):
     status = "Test notification sent." if result is True else ("Delivery was uncertain. Check your messages." if result is None else "Test notification failed. Check Telegram settings and status.")
     await callback.answer(status, show_alert=True)
 
-@router.callback_query(F.data == "toggle_fair_value")
-async def cb_toggle_fair_value(callback: CallbackQuery):
-    enabled = not config.fair_value_enabled
-    if not config.set_fair_value(enabled):
-        await callback.answer("Could not save the setting. Try again.", show_alert=True)
-        return
-    await callback.message.edit_text("⚙️ Settings", reply_markup=get_settings_menu_kb())
-    await callback.answer()
+# Fair Value is switched off (commented out).
+# @router.callback_query(F.data == "toggle_fair_value")
+# async def cb_toggle_fair_value(callback: CallbackQuery):
+#     enabled = not config.fair_value_enabled
+#     if not config.set_fair_value(enabled):
+#         await callback.answer("Could not save the setting. Try again.", show_alert=True)
+#         return
+#     await callback.message.edit_text("⚙️ Settings", reply_markup=get_settings_menu_kb())
+#     await callback.answer()
 
 
 @router.callback_query(F.data == "toggle_daily_report")
@@ -657,9 +666,10 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
                             live_market_fetcher: Callable[[], Awaitable[dict]] | None = None,
                             alert_rearmer: Callable[[str, datetime], int | None] | None = None,
                             diagnostics: MarketDiagnostics | None = None,
-                            history_db: sqlite3.Connection | None = None):
+                            history_db: sqlite3.Connection | None = None,
+                            refresh_outcomes: Callable[[], Awaitable[Any]] | None = None):
     """Initialize shared UI dependencies and poll only when a valid chat ID is set."""
-    global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics, alert_db
+    global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics, alert_db, outcome_refresher
     config = runtime_config
     health = api_health
     test_sender = notification_sender
@@ -667,6 +677,7 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
     rearm_alert = alert_rearmer
     market_diagnostics = diagnostics
     alert_db = history_db
+    outcome_refresher = refresh_outcomes
     if chat_id:
         try:
             allowed_chat_id = int(chat_id)

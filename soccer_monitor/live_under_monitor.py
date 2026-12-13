@@ -25,6 +25,7 @@ from bot_ui import start_bot_polling
 from common import (
     DEP_BOOKS,
     DEP_GAMMA,
+    POLL_WATCHDOG_SECONDS,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     ApiHealth,
@@ -33,7 +34,15 @@ from common import (
     error_alert_loop,
 )
 from config_manager import RuntimeConfig
-from daily_report import clean_title, prepare_report_tables, record_alert, record_peak_bids, run_daily_reports
+from daily_report import (
+    clean_title,
+    prepare_report_tables,
+    record_alert,
+    record_peak_bids,
+    refresh_outcomes,
+    run_daily_reports,
+    run_outcome_refresh,
+)
 from market_discovery import (
     POLL_INTERVAL_SECONDS,
     UnderMarket,
@@ -150,8 +159,10 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
     """
     try:
         markets, books = await fetch_market_books(session, config, health, now)
-    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError):
+    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as exc:
+        health.poll_failed(exc)
         return
+    health.poll_ok()
 
     logger.info("Polled %d live Under markets, received %d order books", len(markets), len(books))
     for token, market in markets.items():
@@ -186,16 +197,17 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
             f"📊 Under {market.line:g} goals\n"
             f"💰 Lowest ask: {price * 100:g}¢ · Limit: {threshold * 100:g}¢\n"
         )
-        if config.fair_value_enabled:
-            fair_value = estimate_fair_value(market, markets, books)
-            if fair_value is None:
-                message += "📈 Fair Value: unavailable\n"
-            else:
-                if math.isclose(price, fair_value, rel_tol=0, abs_tol=1e-9):
-                    indicator = "➖"
-                else:
-                    indicator = "🟢⬆️" if price < fair_value else "❌"
-                message += f"📈 Fair Value: {fair_value * 100:.1f}¢ vs ask: {price * 100:g}¢ {indicator}\n"
+        # Fair Value is switched off (commented out).
+        # if config.fair_value_enabled:
+        #     fair_value = estimate_fair_value(market, markets, books)
+        #     if fair_value is None:
+        #         message += "📈 Fair Value: unavailable\n"
+        #     else:
+        #         if math.isclose(price, fair_value, rel_tol=0, abs_tol=1e-9):
+        #             indicator = "➖"
+        #         else:
+        #             indicator = "🟢⬆️" if price < fair_value else "❌"
+        #         message += f"📈 Fair Value: {fair_value * 100:.1f}¢ vs ask: {price * 100:g}¢ {indicator}\n"
         match_details = []
         if market.score:
             match_details.append(f"🎯 Score: {html.escape(market.score)}")
@@ -273,7 +285,38 @@ async def run_polls(session, config, db, send_text, health):
                 await asyncio.wait_for(poll_once(session, config, db, send_text, health, now), max(0, seconds))
             except asyncio.TimeoutError:
                 logger.info("Polling window closed during the final poll")
-        await asyncio.sleep(POLL_INTERVAL_SECONDS - time.time() % POLL_INTERVAL_SECONDS)
+        if health.rate_limited_polls:
+            # Polymarket is refusing requests: ease off for a while instead of adding to the load every 10 s.
+            await asyncio.sleep(health.poll_delay(POLL_INTERVAL_SECONDS))
+        else:
+            await asyncio.sleep(POLL_INTERVAL_SECONDS - time.time() % POLL_INTERVAL_SECONDS)
+
+
+async def run_watchdog(config, health, send_text, check_seconds: float = 30) -> None:
+    """Report a silent stall: no finished poll for POLL_WATCHDOG_SECONDS during the monitoring hours.
+
+    Failing upstream calls are reported on their own only after a long outage; this notices a loop that
+    stopped (or never finished a poll) soon, and says when polling is back.
+    """
+    active_since, alerted = None, False
+    while True:
+        now = datetime.now(timezone.utc)
+        if config.monitoring_active(now):
+            if active_since is None:
+                active_since = now.timestamp()
+            quiet_since = max(health.last_poll_ok or 0, active_since)
+            silent = now.timestamp() - quiet_since
+            if not alerted and silent >= POLL_WATCHDOG_SECONDS:
+                alerted = True
+                minutes = int(silent // 60)
+                await send_text(f"⚠️ <b>Polling stopped</b>\n\nNo poll has finished for {minutes} min during the monitoring "
+                                f"hours, so no alerts can be sent. Check <b>Status → API Health</b>.")
+            elif alerted and silent < POLL_WATCHDOG_SECONDS:
+                alerted = False
+                await send_text("✅ <b>Polling is back</b>")
+        else:
+            active_since, alerted = None, False
+        await asyncio.sleep(check_seconds)
 
 
 async def main():
@@ -299,6 +342,8 @@ async def main():
             tasks = asyncio.gather(
                 run_polls(session, config, db, send_alert, health),
                 run_daily_reports(session, config, db, send_alert),
+                run_outcome_refresh(session, db),
+                run_watchdog(config, health, send_alert),
                 error_alert_loop(telegram, error_queue),
                 start_bot_polling(
                     TELEGRAM_BOT_TOKEN, config, TELEGRAM_CHAT_ID, health,
@@ -307,6 +352,7 @@ async def main():
                     alert_rearmer=partial(schedule_rearm, db),
                     diagnostics=diagnostics,
                     history_db=db,
+                    refresh_outcomes=partial(refresh_outcomes, session, db),
                 ),
             )
             loop = asyncio.get_running_loop()

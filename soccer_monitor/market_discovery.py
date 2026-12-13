@@ -12,7 +12,7 @@ EVENTS_URL = f"{GAMMA_URL}/events/keyset"
 BOOKS_URL = "https://clob.polymarket.com/books"
 MAX_MATCH_AGE = timedelta(hours=4)
 # The live monitor polls on these boundaries; the status menu shows it.
-POLL_INTERVAL_SECONDS = 15
+POLL_INTERVAL_SECONDS = 10
 # Gamma leaves "live" unset on some leagues' sub-events (e.g. Israel Premier League and
 # DFB-Pokal "-more-markets", where the Under lines are). Such an event counts as live
 # only if its main event is not finished and it kicked off at most this long ago.

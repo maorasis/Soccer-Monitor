@@ -28,6 +28,8 @@ ERROR_ALERT_COOLDOWN = int(os.getenv("ERROR_ALERT_COOLDOWN", "3600"))
 # is logged and shown in the status menu but not pushed: a blip on Polymarket's side is
 # not something to be woken for, a 30-minute outage during a match is.
 SUSTAINED_OUTAGE_ALERT = int(os.getenv("SUSTAINED_OUTAGE_ALERT", "1800"))
+POLL_WATCHDOG_SECONDS = int(os.getenv("POLL_WATCHDOG_SECONDS", "300"))  # No finished poll for this long in the monitoring hours is reported.
+MAX_RATE_LIMIT_DELAY = 60  # Longest wait between polls while Polymarket answers 429.
 
 logger = logging.getLogger("SoccerMonitor")
 
@@ -121,6 +123,23 @@ class ApiHealth:
     def __init__(self, dependencies=DEPENDENCIES):
         self.dependencies = dependencies
         self.deps: Dict[str, DependencyHealth] = {}
+        self.last_poll_ok: Optional[float] = None  # A whole poll (markets and books) that completed.
+        self.rate_limited_polls = 0  # Polls in a row that Polymarket refused with HTTP 429.
+
+    def poll_ok(self):
+        self.last_poll_ok = time.time()
+        self.rate_limited_polls = 0
+
+    def poll_failed(self, exc: BaseException):
+        limited = getattr(exc, "status", None) == 429
+        self.rate_limited_polls = self.rate_limited_polls + 1 if limited else 0
+
+    def poll_delay(self, interval: float) -> float:
+        """Seconds to wait before the next poll: the normal interval, doubled for each poll in a row that
+        Polymarket rate-limited (at most MAX_RATE_LIMIT_DELAY), and back to normal after one that works."""
+        if not self.rate_limited_polls:
+            return interval
+        return min(interval * 2 ** self.rate_limited_polls, MAX_RATE_LIMIT_DELAY)
 
     def _dep(self, name: str) -> DependencyHealth:
         return self.deps.setdefault(name, DependencyHealth())

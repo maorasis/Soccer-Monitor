@@ -17,7 +17,7 @@ import sqlite3
 import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,6 +45,9 @@ class Halt(RuntimeError):
 
 class SkipBuy(Halt):
     """Permanently skip a source BUY whose current ask exceeds its price cap."""
+    def __init__(self, text, code=None, detail=None):
+        super().__init__(text)
+        self.code, self.detail = code, detail  # The error type and Polymarket's own words, for the notice.
 
 
 class Retry(Exception):
@@ -132,6 +135,9 @@ def validate_source_wallet(signer, wallet):
 
 
 MIN_BUY = D('1')  # Polymarket's minimum market BUY in dollars.
+FEE_RESERVE_MIN = D('0.10')  # Cash kept back from a buy for the exchange fee: at least this much...
+FEE_RESERVE_RATE = D('0.01')  # ...or this share of the cash.
+FEE_RETRIES = 5  # A buy refused for balance is retried this many times, each with a larger fee reserve.
 APPROVAL_SECONDS = float(os.getenv('APPROVAL_MINUTES', '30')) * 60
 
 
@@ -277,7 +283,7 @@ class Store:
             self.db.execute('ALTER TABLE fills ADD COLUMN price TEXT')
         for table, column in (('notices', 'markup'), ('notices', 'created'), ('operations', 'note'), ('operations', 'event'),
                               ('operations', 'created'), ('operations', 'reconciled'),
-                              ('operations', 'events'), ('operations', 'credit')):
+                              ('operations', 'events'), ('operations', 'credit'), ('operations', 'error_code')):
             if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')
         identity = self.db.execute('SELECT * FROM identity').fetchone()
@@ -354,6 +360,21 @@ class Store:
         used = sum((D(r['credit']) for r in self.db.execute('SELECT credit FROM seen WHERE asset=?', (asset,))), ZERO)
         return max(ZERO, sold - used)
 
+
+
+def balance_rejection(reason):
+    text = str(reason or '').lower()
+    return 'not enough balance' in text or 'not_enough_balance' in text
+
+
+def balance_and_fee(reason):
+    """The account balance and fee estimate (dollars) quoted in a 'not enough balance' refusal; None if absent."""
+    text = str(reason or '').lower()
+    found = []
+    for name in ('balance', 'fee estimate'):
+        match = re.search(name + r': (\d+)', text)
+        found.append(D(match.group(1)) / 1000000 if match else None)
+    return found[0], found[1]
 
 
 def rejection(exc):
@@ -445,9 +466,11 @@ class CopyBot:
             if not (intent['kind'] == 'market' and intent['side'] == 'BUY'):
                 # Recorded so the same source order or sale is not rebuilt every cycle.
                 with self.store.db:
-                    self.store.db.execute('''INSERT INTO operations (intent,state,source_order,fingerprint,error,event,created)
-                        VALUES (?,'rejected',?,?,?,?,?)''', (json.dumps(intent), source_order, order_fingerprint, str(exc), event, time.time()))
-            return 'unplaceable', str(exc)
+                    self.store.db.execute('''INSERT INTO operations (intent,state,source_order,fingerprint,error,error_code,event,created)
+                        VALUES (?,'rejected',?,?,?,?,?,?)''', (json.dumps(intent), source_order, order_fingerprint, str(exc),
+                                                           getattr(exc, 'code', None) or messages.buy_failure(getattr(exc, 'detail', None) or str(exc)).code,
+                                                           event, time.time()))
+            return 'unplaceable', messages.Reason(str(exc), exc.code, exc.detail)
         payload = dataclasses.asdict(signed) if dataclasses.is_dataclass(signed) else signed
         # The durable claim precedes POST. Unknown outcomes are never blindly replayed.
         with self.store.db:
@@ -470,12 +493,14 @@ class CopyBot:
             response = SimpleNamespace(ok=False, code=reason)
             if status in (401, 403):
                 with self.store.db:
-                    self.store.db.execute("UPDATE operations SET state='rejected',error=? WHERE id=?", (reason, operation_id))
+                    self.store.db.execute("UPDATE operations SET state='rejected',error=?,error_code=? WHERE id=?",
+                                      (reason, messages.buy_failure(reason).code, operation_id))
                 raise Halt('Polymarket refused the account credentials; check them before restarting')
         if not response.ok:
             reason = str(response.code) + (f": {response.message}" if getattr(response, 'message', None) else '')
             with self.store.db:
-                self.store.db.execute("UPDATE operations SET state='rejected',error=? WHERE id=?", (reason, operation_id))
+                self.store.db.execute("UPDATE operations SET state='rejected',error=?,error_code=? WHERE id=?",
+                                      (reason, messages.buy_failure(reason).code, operation_id))
             logger.warning('Copy rejected (%s); operation %s; source %s', reason, operation_id, source)
             return 'rejected', reason
         with self.store.db:
@@ -546,16 +571,44 @@ class CopyBot:
             if approval['state'] == 'declined':
                 settle('declined', notify=False)
                 return False
-        amount = min(wanted, max(ZERO, D(follower.cash)).quantize(CENT, rounding=ROUND_DOWN))
-        if amount < MIN_BUY:
-            reason = (f'Not enough cash: {messages.usd(follower.cash)} available.' if wanted >= MIN_BUY else
-                      f'Your bet would be {messages.usd(wanted)}, below Polymarket\'s $1 minimum.')
-            settle('skipped', reason)
-            return False
-        intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount), max_price=str(cap.normalize()))
-        note = messages.bought_note(cost, factor, approval is not None, wanted, amount, info.get('sport'))
-        status, reason = self.submit(intent, events=events, info=info, note=note,
-                                     source=f'BUY {count} shares at ${price.normalize()}; order {trade.order_id}')
+        cash = max(ZERO, D(follower.cash))
+        reserve = max(FEE_RESERVE_MIN, (cash * FEE_RESERVE_RATE).quantize(CENT, rounding=ROUND_DOWN))
+        attempt, order_type = 0, 'FOK'
+        while True:
+            # Cash is never spent down to the last cent: the exchange charges its fee on top of the amount.
+            amount = min(wanted, (cash - reserve).quantize(CENT, rounding=ROUND_DOWN))
+            if amount < MIN_BUY:
+                if attempt:  # Polymarket already refused for balance: say that, not only that little cash is left.
+                    settle('skipped', messages.buy_failure(reason, amount, attempt))
+                    return False
+                reason = (f'Not enough cash: {messages.usd(follower.cash)} available.' if wanted >= MIN_BUY else
+                          f'Your bet would be {messages.usd(wanted)}, below Polymarket\'s $1 minimum.')
+                settle('skipped', messages.Reason(reason, 'NOT_ENOUGH_CASH' if wanted >= MIN_BUY else 'BET_BELOW_MINIMUM'))
+                return False
+            intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount), max_price=str(cap.normalize()))
+            note = messages.bought_note(cost, factor, approval is not None, wanted, amount, info.get('sport'))
+            if order_type == 'FAK':
+                intent['order_type'] = 'FAK'
+                note += '\n' + messages.PARTIAL_FILL_NOTE
+            status, reason = self.submit(intent, events=events, info=info, note=note,
+                                         source=f'BUY {count} shares at ${price.normalize()}; order {trade.order_id}')
+            if (status == 'rejected' and order_type == 'FOK'
+                    and messages.buy_failure(reason).code == 'NOT_FILLED'):
+                # Not enough sellers for the whole amount at the allowed price: buy what is there, up to the same
+                # amount and price limit, rather than nothing.
+                order_type = 'FAK'
+                logger.warning('Buy not fully fillable at the limit price; retrying as a partial fill')
+                continue
+            if not (status == 'rejected' and attempt < FEE_RETRIES and balance_rejection(reason)):
+                break
+            # The fee reserve was too small: set aside more (at least double, and twice the fee the exchange
+            # quoted) from the balance the exchange reported, and buy again with the rest.
+            attempt += 1
+            balance, fee = balance_and_fee(reason)
+            if balance is not None:
+                cash = min(cash, balance)
+            reserve = max(reserve * 2, (fee or ZERO) * 2).quantize(CENT, rounding=ROUND_UP)
+            logger.warning('Buy refused for balance; retrying with $%s set aside for the fee (attempt %s)', reserve, attempt)
         if status is None:
             return False
         if status == 'unknown':
@@ -565,7 +618,11 @@ class CopyBot:
             return True  # Busy or not open yet: retry shortly, still within the price cap.
         if status != 'submitted':
             # A refused buy is skipped, not retried later at a different price.
-            settle('skipped', reason if status == 'unplaceable' else messages.friendly(reason))
+            if status == 'unplaceable' and getattr(reason, 'code', None):
+                why = reason
+            else:  # The exact cause, from Polymarket's own refusal text.
+                why = messages.buy_failure(getattr(reason, 'detail', None) or reason, amount, attempt)
+            settle('skipped', why)
             return True
         if approval is not None:
             with self.store.db:
@@ -993,31 +1050,32 @@ class PolymarketBroker:
     def prepare(self, intent):
         """Build and sign an order. Raises SkipBuy (with a plain-language reason) when it cannot be placed now."""
         from polymarket.errors import RequestRejectedError, UserInputError
-        args = {k: v for k, v in intent.items() if k != 'kind'}
+        args = {k: v for k, v in intent.items() if k not in ('kind', 'order_type')}
+        order_type = intent.get('order_type', 'FOK')
         try:
             if intent['kind'] == 'market':
                 if intent['side'] == 'BUY':
                     book = self.client.get_order_book(asset_id=intent['asset_id'])
                     tick = D(book.tick_size)
                     if not tick.is_finite() or not 0 < tick < 1:
-                        raise SkipBuy('This market has no valid price grid right now.')
+                        raise SkipBuy(messages.NO_PRICE_GRID, 'NO_PRICE_GRID')
                     cap = (min(positive(intent['max_price']), 1 - tick) / tick).to_integral_value(rounding=ROUND_DOWN) * tick
                     asks = [D(level.price) for level in book.asks if D(level.size) > 0]
                     if not asks:
-                        raise SkipBuy('Nobody is selling this outcome right now.')
+                        raise SkipBuy(messages.NO_SELLERS, 'NO_SELLERS')
                     if min(asks) > cap:
-                        raise SkipBuy(messages.price_moved(min(asks), cap))
+                        raise SkipBuy(messages.price_moved(min(asks), cap), 'PRICE_MOVED')
                     # The signed bound still protects the BUY if prices move after this read.
                     args['max_price'] = str(cap)
-                return self.client.create_market_order(**args, order_type='FOK')
+                return self.client.create_market_order(**args, order_type=order_type)
             return self.client.create_limit_order(**args)
         except RequestRejectedError as exc:
             if transient(exc) or exc.status in (401, 403):
                 raise
             # e.g. 404 "No orderbook exists": the market closed or resolved.
-            raise SkipBuy(messages.friendly(f'{exc.code or ""} {exc}')) from exc
+            raise SkipBuy(messages.friendly(f'{exc.code or ""} {exc}'), detail=f'{exc.code or ""} {exc}'.strip()) from exc
         except UserInputError as exc:
-            raise SkipBuy(messages.friendly(str(exc))) from exc
+            raise SkipBuy(messages.friendly(str(exc)), detail=str(exc)) from exc
     def min_order_size(self, asset):
         """Minimum limit-order size, or None when the order book cannot be read right now."""
         from polymarket.errors import PolymarketError
@@ -1311,7 +1369,7 @@ def main():
             failures += 1
         try:
             while not stopped:
-                if ui.poll() and ui.flush() and ui.error is None:
+                if ui.trading_ok(ui.poll() and ui.flush()) and ui.error is None:
                     try:
                         if not chain_verified:
                             if int(rpc_call(http, rpc, 'eth_chainId', []), 16) != 137:
@@ -1330,7 +1388,7 @@ def main():
                         if not pending_source and ready_for_copy:
                             trades = resolve_fill_order(http, [f for f in trades if f.timestamp >= store.started and not store.seen(f.id)], rpc)
                         # Drain Pause commands after slow reads, before any trading action.
-                        if ui.poll() and ui.flush():
+                        if ui.trading_ok(ui.poll() and ui.flush()):
                             if ready_for_copy and not store.paused and not stopped:
                                 bot.cycle(trades, orders, source, source_pending=pending_source, refreshed=True)
                             # Status figures need two extra reads, so they are refreshed once a minute or after activity.

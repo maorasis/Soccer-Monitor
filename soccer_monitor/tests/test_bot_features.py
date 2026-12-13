@@ -41,8 +41,8 @@ class BotFeatureTests(unittest.TestCase):
         return SimpleNamespace(data=data, message=message, answer=AsyncMock())
 
     def test_settings_actions_are_reachable_from_the_settings_submenu(self):
-        actions = ["menu_schedule", "edit_alert_cooldown", "toggle_daily_report", "toggle_fair_value",
-                   "menu_status", "all_time_stats", "report_market", "test_notification"]
+        actions = ["menu_status", "menu_schedule", "edit_alert_cooldown", "toggle_daily_report",
+                   "all_time_stats", "report_market", "test_notification"]
         main_menu = bot_ui.get_main_menu_kb()
         main_actions = [row[0].callback_data for row in main_menu.inline_keyboard]
         self.assertIn("menu_settings", main_actions)
@@ -55,11 +55,12 @@ class BotFeatureTests(unittest.TestCase):
         settings = callback.message.edit_text.await_args.kwargs["reply_markup"]
         self.assertEqual(
             [row[0].callback_data for row in settings.inline_keyboard],
-            actions + ["menu_main"],
+            actions + ["menu_main"],  # Status is first; Fair Value is no longer offered
         )
-        self.assertEqual(settings.inline_keyboard[1][0].text, "❄️ Edit Cooldown")
+        self.assertEqual(settings.inline_keyboard[2][0].text, "❄️ Edit Cooldown")
         state.clear.assert_awaited_once()
 
+    @unittest.skip("Fair Value is commented out")
     def test_fair_value_switch_is_persisted_and_applies_to_alerts(self):
         callback = self.callback("toggle_fair_value")
         asyncio.run(bot_ui.cb_toggle_fair_value(callback))

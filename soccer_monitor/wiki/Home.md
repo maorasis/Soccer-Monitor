@@ -22,9 +22,7 @@ Every **15 seconds** during monitoring hours, the bot checks the **lowest ask** 
 - 👁️ **First look counts:** already below the limit on the first check is enough.
 - 1️⃣ **Once per market**, even across restarts, unless you [rearm](#-rearm) it.
 - ⚡ Prices can change before you open the link.
-- 📈 **Fair Value** (on by default, toggle in Settings): an estimate calculated from the match's other Under lines.
-  - *`📈 Fair Value: 84.2¢ vs ask: 79¢ 🟢⬆️`*: the ask is below the estimate (🟢⬆️). ❌ = above it, ➖ = equal.
-  - Shows "unavailable" when there isn't enough market data to calculate it.
+- 📈 **Fair Value** is switched off: its code is commented out, alerts do not show it and Settings has no toggle.
 
 ## 🏆 Leagues
 
@@ -48,7 +46,7 @@ Every **15 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now. Never sends alerts. |
-| ⚙️ **Settings** | 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🗓 Daily Report · 📈 Fair Value · 📊 Status (leagues, schedule, limits, report on/off, API health) · 📈 All-Time Statistics (win rate of all recorded alerts, overall and per Under line, computed when opened) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+| ⚙️ **Settings** | 📊 Status (leagues, schedule, limits, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall and per Under line, computed when opened) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
 
 ## 🎯 Alert limits
 
@@ -134,7 +132,7 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 
 | File | Role |
 | --- | --- |
-| [`live_under_monitor.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/live_under_monitor.py) | Polling, alerts, rearms, fair value, `main` |
+| [`live_under_monitor.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/live_under_monitor.py) | Polling, alerts, rearms, `main` (fair value is commented out) |
 | [`market_discovery.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/market_discovery.py) | Gamma events, league mapping, order books |
 | [`market_diagnostics.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/market_diagnostics.py) | "Report Missing Alert" checks |
 | [`daily_report.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/daily_report.py) | Alert log, results, peak bids, the report |

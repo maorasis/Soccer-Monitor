@@ -186,16 +186,17 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
             f"📊 Under {market.line:g} goals\n"
             f"💰 Lowest ask: {price * 100:g}¢ · Limit: {threshold * 100:g}¢\n"
         )
-        if config.fair_value_enabled:
-            fair_value = estimate_fair_value(market, markets, books)
-            if fair_value is None:
-                message += "📈 Fair Value: unavailable\n"
-            else:
-                if math.isclose(price, fair_value, rel_tol=0, abs_tol=1e-9):
-                    indicator = "➖"
-                else:
-                    indicator = "🟢⬆️" if price < fair_value else "❌"
-                message += f"📈 Fair Value: {fair_value * 100:.1f}¢ vs ask: {price * 100:g}¢ {indicator}\n"
+        # Fair Value is switched off (commented out).
+        # if config.fair_value_enabled:
+        #     fair_value = estimate_fair_value(market, markets, books)
+        #     if fair_value is None:
+        #         message += "📈 Fair Value: unavailable\n"
+        #     else:
+        #         if math.isclose(price, fair_value, rel_tol=0, abs_tol=1e-9):
+        #             indicator = "➖"
+        #         else:
+        #             indicator = "🟢⬆️" if price < fair_value else "❌"
+        #         message += f"📈 Fair Value: {fair_value * 100:.1f}¢ vs ask: {price * 100:g}¢ {indicator}\n"
         match_details = []
         if market.score:
             match_details.append(f"🎯 Score: {html.escape(market.score)}")

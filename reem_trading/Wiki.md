@@ -31,7 +31,7 @@ Open the bot's **private chat** → `/start`. Three buttons appear:
 | 🟢 **Copying is ON** | Copying, or waiting for source activity. Not necessarily trading right now. |
 | ⏸ **Paused** | New trading actions are blocked |
 | 🛑 **Stopped** | An error needs the host. **Resume can't clear it.** |
-| 📡 **Connection problem** | Telegram or Polymarket has been unreachable for over 1 minute. Trading waits. |
+| 📡 **Connection problem** | Polymarket has been unreachable for over 1 minute, or Telegram for over 3 minutes. Trading waits (a Telegram outage shorter than 3 minutes does not stop it). |
 
 - 🕒 Times are Israel time (`REEM_TIMEZONE` changes it). The bot checks every ~2 s.
 - 💰 Cash and Bets refresh every minute and after each trade.
@@ -65,6 +65,8 @@ Lowest ask is 90¢     →  skipped permanently + notice ⏭
 ```
 
 - 🔏 The cap is also enforced in the signed order. Fees are extra.
+- 🧩 **Not enough sellers:** the buy is first sent as fill-or-kill (all or nothing). If Polymarket cannot fill all of it at or below the cap (`NOT_FILLED`), it is sent again once as fill-and-kill, the same amount and the same cap, so Reem gets whatever is for sale instead of nothing. The notice says the buy may be partial.
+- 🗂 Every refused order keeps its error type (`error_code`, for example `FEE_NOT_COVERED`) next to Polymarket's text in the `operations` table, so refusals can be counted with a query.
 
 ### 🔴 Sells
 
@@ -117,7 +119,7 @@ Source sells everything       →  Reem sells everything the bot manages
 | 🛑 **Copying stopped** | Credentials refused, or an order can't be matched. The host must review it. |
 | 🤖 **Online** / 🔄 **Upgraded** | One message per restart |
 | 😴 **Went offline** | Unexpected stop only. Planned stops send nothing. |
-| 📡 **Connection lost** → ✅ **restored** | After 1 minute of failures, with a reminder every ~5 min |
+| 📡 **Connection lost** → ✅ **restored** | After 1 minute of Polymarket failures or 3 minutes without Telegram, with a reminder every ~5 min |
 
 ### ⏭ Why a bet was skipped
 

@@ -203,6 +203,28 @@ class CopyTests(unittest.TestCase):
         self.assertIn('FEE_NOT_COVERED', text)
         self.assertIn('retried 1 time ', text)
         self.assertIn('fee estimate: 500000000', text)
+    def test_buy_the_whole_amount_cannot_fill_is_retried_as_a_partial_fill(self):
+        calls=[]
+        post=self.broker.post
+        def post_fok_fails(intent):
+            calls.append(dict(intent))
+            if intent.get('order_type') != 'FAK':
+                self.broker.sent.append(intent)
+                return NS(ok=False, code="HTTP 400 order couldn't be fully filled. FOK orders are fully filled or killed.", message=None)
+            return post(intent)
+        self.broker.post=post_fok_fails
+        self.bot.cycle([fill()], [], self.source)
+        self.assertEqual([c.get('order_type') for c in calls],[None,'FAK'])  # same amount and price limit
+        self.assertEqual((calls[0]['amount'],calls[0]['max_price']),(calls[1]['amount'],calls[1]['max_price']))
+        self.assertEqual([o['state'] for o in self.db.operations()],['rejected','accepted'])
+        self.assertEqual(self.db.operations()[0]['error_code'],'NOT_FILLED')
+        self.assertIn('only what was available',self.db.operations()[1]['note'])
+        self.assertIsNone(self.db.db.execute("SELECT 1 FROM notices WHERE id='skip:buy1'").fetchone())
+    def test_a_refused_order_keeps_its_error_type_in_the_operations_table(self):
+        self.broker.cash = D('67.812287')
+        self.broker.fee = D('500')
+        self.bot.cycle([fill(size='125', price='.8')], [], self.source)
+        self.assertEqual({o['error_code'] for o in self.db.operations()},{'FEE_NOT_COVERED'})
     def test_buy_gives_up_after_the_retries_when_it_is_still_refused_for_balance(self):
         self.broker.cash = D('67.812287')
         self.broker.fee = D('500')  # can never be covered

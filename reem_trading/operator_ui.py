@@ -17,6 +17,7 @@ KEYBOARD = {'keyboard': [['📊 Status', '⏸ Pause'], ['▶️ Resume']], 'resi
 SEND_TIMEOUT_SECONDS = 15  # Telegram can answer slowly during its own outages; waiting longer avoids resending a delivered message.
 UNSURE_RETRY_SECONDS = 30  # After a send timed out without an answer (it may have been delivered), wait this long, doubling...
 UNSURE_TRIES = 3  # ...and after this many such timeouts treat the notice as delivered instead of sending it again.
+TELEGRAM_ALERT_SECONDS = 180  # Telegram must stay unreachable this long before Reem is told; trading goes on until then.
 CONNECTION_ALERT_SECONDS = 60  # Failed checks are retried silently this long before Reem is alerted.
 REMINDER_SECONDS = 300  # While the outage lasts, the alert is repeated this often.
 # The listener's getUpdates waits this long for a button press before Telegram answers empty.
@@ -234,11 +235,19 @@ class Operator:
             now = time.time()
             if self.telegram_down_since is None:
                 self.telegram_down_since = now
-            if not self.telegram_alerted and now - self.telegram_down_since >= CONNECTION_ALERT_SECONDS:
+            if not self.telegram_alerted and now - self.telegram_down_since >= TELEGRAM_ALERT_SECONDS:
                 self.queue(f'telegram-lost:{time.time_ns()}', messages.TELEGRAM_LOST)
                 self.telegram_alerted = True
             self.online = False
             return False
+
+    def trading_ok(self, telegram_ok):
+        """May the bot trade this cycle? Yes while Telegram works, and also through a short outage (under
+        TELEGRAM_ALERT_SECONDS): Telegram's own nightly hiccups last about two minutes. Only a Pause sent during
+        that time is not heard until it ends. A longer outage stops trading, as Reem is told it does."""
+        if telegram_ok:
+            return True
+        return self.telegram_down_since is not None and time.time() - self.telegram_down_since < TELEGRAM_ALERT_SECONDS
 
     def flush(self):
         try:
@@ -287,6 +296,8 @@ class Operator:
             return True
         except Exception as exc:
             logger.warning('Telegram notification pending (%s)', type(exc).__name__)
+            if self.telegram_down_since is None:
+                self.telegram_down_since = time.time()
             self.online = False
             return False
 

@@ -283,7 +283,7 @@ class Store:
             self.db.execute('ALTER TABLE fills ADD COLUMN price TEXT')
         for table, column in (('notices', 'markup'), ('notices', 'created'), ('operations', 'note'), ('operations', 'event'),
                               ('operations', 'created'), ('operations', 'reconciled'),
-                              ('operations', 'events'), ('operations', 'credit')):
+                              ('operations', 'events'), ('operations', 'credit'), ('operations', 'error_code')):
             if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')
         identity = self.db.execute('SELECT * FROM identity').fetchone()
@@ -466,8 +466,10 @@ class CopyBot:
             if not (intent['kind'] == 'market' and intent['side'] == 'BUY'):
                 # Recorded so the same source order or sale is not rebuilt every cycle.
                 with self.store.db:
-                    self.store.db.execute('''INSERT INTO operations (intent,state,source_order,fingerprint,error,event,created)
-                        VALUES (?,'rejected',?,?,?,?,?)''', (json.dumps(intent), source_order, order_fingerprint, str(exc), event, time.time()))
+                    self.store.db.execute('''INSERT INTO operations (intent,state,source_order,fingerprint,error,error_code,event,created)
+                        VALUES (?,'rejected',?,?,?,?,?,?)''', (json.dumps(intent), source_order, order_fingerprint, str(exc),
+                                                           getattr(exc, 'code', None) or messages.buy_failure(getattr(exc, 'detail', None) or str(exc)).code,
+                                                           event, time.time()))
             return 'unplaceable', messages.Reason(str(exc), exc.code, exc.detail)
         payload = dataclasses.asdict(signed) if dataclasses.is_dataclass(signed) else signed
         # The durable claim precedes POST. Unknown outcomes are never blindly replayed.
@@ -491,12 +493,14 @@ class CopyBot:
             response = SimpleNamespace(ok=False, code=reason)
             if status in (401, 403):
                 with self.store.db:
-                    self.store.db.execute("UPDATE operations SET state='rejected',error=? WHERE id=?", (reason, operation_id))
+                    self.store.db.execute("UPDATE operations SET state='rejected',error=?,error_code=? WHERE id=?",
+                                      (reason, messages.buy_failure(reason).code, operation_id))
                 raise Halt('Polymarket refused the account credentials; check them before restarting')
         if not response.ok:
             reason = str(response.code) + (f": {response.message}" if getattr(response, 'message', None) else '')
             with self.store.db:
-                self.store.db.execute("UPDATE operations SET state='rejected',error=? WHERE id=?", (reason, operation_id))
+                self.store.db.execute("UPDATE operations SET state='rejected',error=?,error_code=? WHERE id=?",
+                                      (reason, messages.buy_failure(reason).code, operation_id))
             logger.warning('Copy rejected (%s); operation %s; source %s', reason, operation_id, source)
             return 'rejected', reason
         with self.store.db:
@@ -569,7 +573,7 @@ class CopyBot:
                 return False
         cash = max(ZERO, D(follower.cash))
         reserve = max(FEE_RESERVE_MIN, (cash * FEE_RESERVE_RATE).quantize(CENT, rounding=ROUND_DOWN))
-        attempt = 0
+        attempt, order_type = 0, 'FOK'
         while True:
             # Cash is never spent down to the last cent: the exchange charges its fee on top of the amount.
             amount = min(wanted, (cash - reserve).quantize(CENT, rounding=ROUND_DOWN))
@@ -583,8 +587,18 @@ class CopyBot:
                 return False
             intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount), max_price=str(cap.normalize()))
             note = messages.bought_note(cost, factor, approval is not None, wanted, amount, info.get('sport'))
+            if order_type == 'FAK':
+                intent['order_type'] = 'FAK'
+                note += '\n' + messages.PARTIAL_FILL_NOTE
             status, reason = self.submit(intent, events=events, info=info, note=note,
                                          source=f'BUY {count} shares at ${price.normalize()}; order {trade.order_id}')
+            if (status == 'rejected' and order_type == 'FOK'
+                    and messages.buy_failure(reason).code == 'NOT_FILLED'):
+                # Not enough sellers for the whole amount at the allowed price: buy what is there, up to the same
+                # amount and price limit, rather than nothing.
+                order_type = 'FAK'
+                logger.warning('Buy not fully fillable at the limit price; retrying as a partial fill')
+                continue
             if not (status == 'rejected' and attempt < FEE_RETRIES and balance_rejection(reason)):
                 break
             # The fee reserve was too small: set aside more (at least double, and twice the fee the exchange
@@ -1036,7 +1050,8 @@ class PolymarketBroker:
     def prepare(self, intent):
         """Build and sign an order. Raises SkipBuy (with a plain-language reason) when it cannot be placed now."""
         from polymarket.errors import RequestRejectedError, UserInputError
-        args = {k: v for k, v in intent.items() if k != 'kind'}
+        args = {k: v for k, v in intent.items() if k not in ('kind', 'order_type')}
+        order_type = intent.get('order_type', 'FOK')
         try:
             if intent['kind'] == 'market':
                 if intent['side'] == 'BUY':
@@ -1052,7 +1067,7 @@ class PolymarketBroker:
                         raise SkipBuy(messages.price_moved(min(asks), cap), 'PRICE_MOVED')
                     # The signed bound still protects the BUY if prices move after this read.
                     args['max_price'] = str(cap)
-                return self.client.create_market_order(**args, order_type='FOK')
+                return self.client.create_market_order(**args, order_type=order_type)
             return self.client.create_limit_order(**args)
         except RequestRejectedError as exc:
             if transient(exc) or exc.status in (401, 403):
@@ -1354,7 +1369,7 @@ def main():
             failures += 1
         try:
             while not stopped:
-                if ui.poll() and ui.flush() and ui.error is None:
+                if ui.trading_ok(ui.poll() and ui.flush()) and ui.error is None:
                     try:
                         if not chain_verified:
                             if int(rpc_call(http, rpc, 'eth_chainId', []), 16) != 137:
@@ -1373,7 +1388,7 @@ def main():
                         if not pending_source and ready_for_copy:
                             trades = resolve_fill_order(http, [f for f in trades if f.timestamp >= store.started and not store.seen(f.id)], rpc)
                         # Drain Pause commands after slow reads, before any trading action.
-                        if ui.poll() and ui.flush():
+                        if ui.trading_ok(ui.poll() and ui.flush()):
                             if ready_for_copy and not store.paused and not stopped:
                                 bot.cycle(trades, orders, source, source_pending=pending_source, refreshed=True)
                             # Status figures need two extra reads, so they are refreshed once a minute or after activity.

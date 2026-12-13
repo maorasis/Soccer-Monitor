@@ -176,6 +176,10 @@ def buy_failure(raw, amount=None, tries=0):
     return make('UNRECOGNISED_REFUSAL', 'Polymarket refused the order for a reason the bot does not recognise yet.')
 
 
+PARTIAL_FILL_NOTE = ('⚠️ Not enough was for sale at the allowed price for the whole bet, so Polymarket bought '
+                     'only what was available (never above the price limit).')
+
+
 def buy_skipped(info, reason, source_cost=None):
     text = f'⏭ <b>Bet skipped</b>\n\n{market(info)}\n'
     if source_cost is not None:

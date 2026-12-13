@@ -14,6 +14,9 @@ import messages
 logger = logging.getLogger('ReemTrading.Operator')
 
 KEYBOARD = {'keyboard': [['📊 Status', '⏸ Pause'], ['▶️ Resume']], 'resize_keyboard': True}
+SEND_TIMEOUT_SECONDS = 15  # Telegram can answer slowly during its own outages; waiting longer avoids resending a delivered message.
+UNSURE_RETRY_SECONDS = 30  # After a send timed out without an answer (it may have been delivered), wait this long, doubling...
+UNSURE_TRIES = 3  # ...and after this many such timeouts treat the notice as delivered instead of sending it again.
 CONNECTION_ALERT_SECONDS = 60  # Failed checks are retried silently this long before Reem is alerted.
 REMINDER_SECONDS = 300  # While the outage lasts, the alert is repeated this often.
 # The listener's getUpdates waits this long for a button press before Telegram answers empty.
@@ -49,6 +52,7 @@ class Operator:
         self.last_reminder = 0
         self.telegram_down_since = None  # First failed Telegram poll of the current outage.
         self.telegram_alerted = False  # True once TELEGRAM_LOST was queued, until a poll succeeds.
+        self.unsure = {}  # notice id -> (timeouts without an answer, earliest next attempt); see flush().
         # Background listener (start_listener). Without it, poll() asks Telegram itself every time.
         self.listener = None
         self.inbox = queue.Queue()  # Batches of updates received by the listener, handled by poll().
@@ -124,9 +128,9 @@ class Operator:
             if answer:
                 self.answer(query, answer)
 
-    def api(self, method, **data):
+    def api(self, method, timeout=5, **data):
         # Never log HTTP exception text: Telegram URLs contain the bot token.
-        return telegram_result(self.http.post(f'https://api.telegram.org/bot{self.token}/{method}', json=data, timeout=5))
+        return telegram_result(self.http.post(f'https://api.telegram.org/bot{self.token}/{method}', json=data, timeout=timeout))
 
     def queue(self, key, text, markup=None):
         with self.store.db:
@@ -239,13 +243,28 @@ class Operator:
     def flush(self):
         try:
             # Bound delivery work so notification bursts cannot starve Pause requests.
+            now = time.time()
+            waiting = [key for key, (_, until) in self.unsure.items() if until > now]
             for row in self.store.db.execute(
-                    "SELECT * FROM notices WHERE sent=0 ORDER BY CASE WHEN id LIKE 'command:%' OR id LIKE 'halted:%' "
-                    "OR id LIKE 'approval:%' THEN 0 WHEN id LIKE 'connection:%' THEN 1 ELSE 2 END, rowid LIMIT 5").fetchall():
+                    "SELECT * FROM notices WHERE sent=0 " + f"AND id NOT IN ({','.join('?' * len(waiting))}) " +
+                    "ORDER BY CASE WHEN id LIKE 'command:%' OR id LIKE 'halted:%' "
+                    "OR id LIKE 'approval:%' THEN 0 WHEN id LIKE 'connection:%' THEN 1 ELSE 2 END, rowid LIMIT 5",
+                    waiting).fetchall():
                 markup = json.loads(row['markup']) if row['markup'] else KEYBOARD
                 try:
-                    sent = self.api('sendMessage', chat_id=self.user_id, text=row['text'][:4000], parse_mode='HTML',
-                                    disable_web_page_preview=True, reply_markup=markup)
+                    try:
+                        sent = self.api('sendMessage', timeout=SEND_TIMEOUT_SECONDS, chat_id=self.user_id,
+                                        text=row['text'][:4000], parse_mode='HTML',
+                                        disable_web_page_preview=True, reply_markup=markup)
+                    except httpx.ReadTimeout:
+                        # The request went out but no answer came: Telegram may have delivered it anyway, and
+                        # sending again right away would repeat it (one night it did, seven times in a row).
+                        tries = self.unsure.get(row['id'], (0, 0))[0] + 1
+                        if tries < UNSURE_TRIES:
+                            self.unsure[row['id']] = (tries, time.time() + UNSURE_RETRY_SECONDS * 2 ** (tries - 1))
+                            raise
+                        logger.warning('Telegram never answered for notice %s; treated as delivered', row['id'])
+                        sent = None
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code != 400:
                         raise
@@ -258,6 +277,7 @@ class Operator:
                             raise
                         logger.warning('Telegram refused notice %s; dropped', row['id'])
                         sent = None
+                self.unsure.pop(row['id'], None)
                 with self.store.db:
                     self.store.db.execute('UPDATE notices SET sent=1 WHERE id=?', (row['id'],))
                     if row['id'].startswith('approval:') and isinstance(sent, dict):

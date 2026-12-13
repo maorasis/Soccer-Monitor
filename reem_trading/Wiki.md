@@ -119,7 +119,7 @@ Source sells everything       →  Reem sells everything the bot manages
 | 😴 **Went offline** | Unexpected stop only. Planned stops send nothing. |
 | 📡 **Connection lost** → ✅ **restored** | After 1 minute of failures, with a reminder every ~5 min |
 
-- 📬 Notices are saved and retried until Telegram is back.
+- 📬 Notices are saved and retried until Telegram is back. A notice Telegram never answered (it may have been delivered) is not resent right away: it waits 30 s, then 60 s, and after 3 such timeouts counts as delivered, so one slow Telegram outage does not repeat it many times.
 - A duplicate message after a timeout is **not** a duplicate trade.
 - ⚠️ A dead server can't send alerts. Use external monitoring.
 

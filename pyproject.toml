@@ -8,6 +8,8 @@ dependencies = [
     "apscheduler",
     "matplotlib",
     "pandas",
+    # Signs and sends the automatic stop loss's sell orders. Needs Python 3.11+, so the 3.10 test run skips it.
+    "polymarket-client==0.20.1; python_full_version >= '3.11'",
     "python-dotenv",
     "requests",
     "tzdata",

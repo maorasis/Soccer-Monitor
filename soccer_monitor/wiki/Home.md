@@ -2,7 +2,7 @@
 
 Telegram bot that alerts when live soccer **Under** markets on Polymarket get cheap.
 
-- 📣 Sends alerts only. **Never places orders.**
+- 📣 Sends alerts. It places orders **only** through the optional [🛡️ Auto Stop Loss](#️-auto-stop-loss), which is off until you configure a selling wallet and switch it on.
 - 🖥️ The host must install it and configure your chat first: [Oracle deployment guide](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/oracle_daemon_guide.md).
 
 ## 👀 How it works
@@ -49,7 +49,26 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now. Never sends alerts. |
-| ⚙️ **Settings** | 📊 Status (leagues, schedule, limits, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line, per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+| ⚙️ **Settings** | 📊 Status (leagues, schedule, limits, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line, per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+
+## 🛡️ Auto Stop Loss
+
+Sells **real shares** by itself when a position you hold falls too far. It exists to take the hoping out of a bet that is going wrong.
+
+- 🔐 **Setup (once):** put `SOCCER_SELL_PRIVATE_KEY` and `SOCCER_SELL_WALLET_ADDRESS` in `soccer_monitor/.env` and restart the bot. Use a wallet **separate from the Under trader's**, the one you buy from by hand. Without both, the menu says it is not available and nothing can be sold. The key stays on the server; the bot never prints or sends it.
+- ▶️ **Off by default.** Settings → **Auto Stop Loss** → **Turn on** asks for a second tap to confirm (a position already down that far is sold right away). **Turn off** is one tap.
+- 📉 **The rule:** a position is sold when its **best bid is at or below the entry price minus the stop percent**. Entry 85¢ at 33% → sells when the bid reaches 57¢ or lower. The entry price is the wallet's **average buy price** for that token.
+- ✏️ **Percent:** Settings → Auto Stop Loss → **Percent**. A number from **20 to 60**, at most one decimal (`33`, `33%`, `27.5`). **Default 33** (about a third). It applies to positions that are already open.
+- ⚽ **Only soccer Under markets.** Of the wallet's positions, only tokens this bot alerted on in the last 48 hours, or that are among the live Under markets it is polling, are ever touched. Everything else in the wallet is left alone.
+- 🧊 **No price floor:** a bid that has collapsed after a goal is sold like any other.
+- 🛟 **Guards, so a bad book cannot fire a sale:** the book needs a bid **and** an ask, a spread of at most 5¢, a best bid of at least 20 shares (or the whole position if smaller), and the trigger must hold **without a break for 5 seconds**. One check outside the range (or a book that is not a market) restarts the 5 seconds, so a momentary touch never sells. Books are read every 3 s, **every second while a stop is counting down**; the wallet is re-read every 20 s. Right before the sale a **fresh book is read once more**: if the price has come back, nothing is cancelled and nothing is sold. While a book is suspended after a goal, the stop waits for it to settle.
+- 🧾 **How it sells:** cancels the wallet's resting orders on that token (a resting sell would lock the shares; a resting buy would add to a position being cut), then one fill-or-kill market sell no lower than the best bid minus 5¢. A partial fill is finished on the next attempt (at most one attempt per token every 30 s). A position under **5 shares** cannot be sold (Polymarket's minimum order) and is only reported.
+- 📩 **Telegram messages:** 🛡️ *Auto stop loss is on* (when it goes on duty: after switching on or a restart, with how many positions it watches) · 🚪 **Early sale** (the bid and trigger, entry → sold price, shares, result before fees) · 🛑 could not sell (the reason, repeated at most every 10 min) · ⚠️ no fill seen · 🧩 position too small · 🛑 **NOT protecting you** (the checks stopped for 60 s, or the wallet could not be read for 2 min; repeated every 30 min) and ✅ when it is checking again.
+- 🔎 **A sale with no reply is checked against the wallet.** If a sell reports no fill, or gets no answer within 25 s, the bot reads the wallet three times, 3 s apart. Shares gone means it **was** sold: reported as an early sale with the price marked estimated (the bid). Shares still there means it tries again after 30 s. A second sale is never sent while the first is unsettled.
+- 📊 **Stop History** (Settings → Auto Stop Loss): every stop sale is stored. The screen lists the latest and, for markets with a final result, compares each with **holding to the end**: how much the stop saved on bets that lost, what it cost on bets that went on to win, and the net.
+- 🛑 **Limits:** it protects against a falling bid, not against the bot or Polymarket being down. If the bot is stopped or cannot read the wallet, no stop runs. It does not place buys and does not redeem winnings.
+- 🪵 **Log:** `journalctl -u soccer_monitor | grep AutoSell`. It records only what explains an outcome, and nothing while all is quiet: going on or off duty; the positions it watches and the wallet positions it ignores (when that changes); a stop arming and the reason it disarmed (spread, thin bid, price back); the last look; each sell sent and what came back (shares, money, order id); what the wallet showed after an unfilled sell; every failure as `Type: message at file.py:line` (key-like text hidden, no traceback); a repeating failure once, then every 5 minutes, then when it recovers.
+- 🔁 **Same wallet as the Under trader?** Don't. Both would act on the same shares.
 
 ## 🎯 Alert limits
 
@@ -142,13 +161,14 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 | [`daily_report.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/daily_report.py) | Alert log, results, peak bids, the report |
 | [`bot_ui.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/bot_ui.py) | Telegram control panel (aiogram) |
 | [`config_manager.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/config_manager.py) | Leagues and saved settings |
+| [`auto_sell.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/auto_sell.py) | The Auto Stop Loss: rule, wallet positions, sells |
 | [`common.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/common.py) | Telegram sending, API health, error alerts |
 
 **💾 State**
 
-- `config_state.json`: leagues, limits, cooldown, schedule, report switch. Saved atomically. Not reloaded if edited by hand.
-- `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, and the peak bid after it), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.** The score is deliberately not stored: Polymarket updates it too slowly to be trusted.
-- `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`. 🔐 Never commit it.
+- `config_state.json`: leagues, limits, cooldown, schedule, report switch, auto-sell switch and stop percent. Saved atomically. Not reloaded if edited by hand.
+- `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, and the peak bid and **low bid** after it), `stop_sales` (every Auto Stop Loss sale), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.** The score is deliberately not stored: Polymarket updates it too slowly to be trusted.
+- `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and for the Auto Stop Loss `SOCCER_SELL_PRIVATE_KEY`, `SOCCER_SELL_WALLET_ADDRESS` (the key can sell everything in that wallet). 🔐 Never commit it.
 - ⚠️ No locking: **never run two daemons** with the same config or bot token.
 
 **🔄 Alert flow**

@@ -41,7 +41,7 @@ class BotFeatureTests(unittest.TestCase):
         return SimpleNamespace(data=data, message=message, answer=AsyncMock())
 
     def test_settings_actions_are_reachable_from_the_settings_submenu(self):
-        actions = ["menu_status", "menu_schedule", "edit_alert_cooldown", "toggle_daily_report",
+        actions = ["menu_status", "menu_schedule", "edit_alert_cooldown", "menu_auto_sell", "toggle_daily_report",
                    "all_time_stats", "report_market", "test_notification"]
         main_menu = bot_ui.get_main_menu_kb()
         main_actions = [row[0].callback_data for row in main_menu.inline_keyboard]

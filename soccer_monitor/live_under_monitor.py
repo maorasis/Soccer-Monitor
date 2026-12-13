@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
+from auto_sell import create_auto_seller, run_auto_sell, run_auto_sell_watchdog
 from bot_ui import start_bot_polling
 from common import (
     DEP_BOOKS,
@@ -151,7 +152,7 @@ def estimate_fair_value(target: UnderMarket, markets, books) -> float | None:
 
 
 async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send_text,
-                    health: ApiHealth, now: datetime) -> None:
+                    health: ApiHealth, now: datetime, auto_seller=None) -> None:
     """Fetch markets and books, send alerts and record the bids the daily report tracks.
 
     A qualifying token is claimed in SQLite before delivery. An explicit failure
@@ -163,6 +164,8 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
         health.poll_failed(exc)
         return
     health.poll_ok()
+    if auto_seller is not None:
+        auto_seller.note_markets(markets)  # so a position on a market that has not alerted yet is still covered
 
     logger.info("Polled %d live Under markets, received %d order books", len(markets), len(books))
     for token, market in markets.items():
@@ -270,7 +273,7 @@ async def fetch_ui_markets(session, config, health):
     ]}
 
 
-async def run_polls(session, config, db, send_text, health):
+async def run_polls(session, config, db, send_text, health, auto_seller=None):
     """Poll on POLL_INTERVAL_SECONDS boundaries inside the saved local-time monitoring window."""
     while True:
         now = datetime.now(timezone.utc)
@@ -282,7 +285,7 @@ async def run_polls(session, config, db, send_text, health):
                 close = (local + timedelta(days=1)).replace(hour=hour, minute=minute, second=0, microsecond=0)
             seconds = (close.astimezone(timezone.utc) - now.astimezone(timezone.utc)).total_seconds()
             try:
-                await asyncio.wait_for(poll_once(session, config, db, send_text, health, now), max(0, seconds))
+                await asyncio.wait_for(poll_once(session, config, db, send_text, health, now, auto_seller), max(0, seconds))
             except asyncio.TimeoutError:
                 logger.info("Polling window closed during the final poll")
         if health.rate_limited_polls:
@@ -339,8 +342,13 @@ async def main():
             telegram = TelegramSender(session, health)
             send_alert = partial(telegram.send_text, report_uncertain=True)
             diagnostics = MarketDiagnostics(session, config, db)
+            auto_seller = await create_auto_seller(config, db, session, send_alert)
+            if auto_seller is None and config.auto_sell_enabled:
+                logger.error("Auto stop loss is switched on but not configured, so it is not selling. "
+                             "Set SOCCER_SELL_PRIVATE_KEY and SOCCER_SELL_WALLET_ADDRESS in .env and restart.")
             tasks = asyncio.gather(
-                run_polls(session, config, db, send_alert, health),
+                run_polls(session, config, db, send_alert, health, auto_seller),
+                *([run_auto_sell(auto_seller), run_auto_sell_watchdog(auto_seller)] if auto_seller else []),
                 run_daily_reports(session, config, db, send_alert),
                 run_outcome_refresh(session, db),
                 run_watchdog(config, health, send_alert),
@@ -353,6 +361,7 @@ async def main():
                     diagnostics=diagnostics,
                     history_db=db,
                     refresh_outcomes=partial(refresh_outcomes, session, db),
+                    seller=auto_seller,
                 ),
             )
             loop = asyncio.get_running_loop()

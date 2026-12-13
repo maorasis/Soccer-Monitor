@@ -17,7 +17,7 @@ import sqlite3
 import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -132,6 +132,9 @@ def validate_source_wallet(signer, wallet):
 
 
 MIN_BUY = D('1')  # Polymarket's minimum market BUY in dollars.
+FEE_RESERVE_MIN = D('0.10')  # Cash kept back from a buy for the exchange fee: at least this much...
+FEE_RESERVE_RATE = D('0.01')  # ...or this share of the cash.
+FEE_RETRIES = 5  # A buy refused for balance is retried this many times, each with a larger fee reserve.
 APPROVAL_SECONDS = float(os.getenv('APPROVAL_MINUTES', '30')) * 60
 
 
@@ -356,6 +359,21 @@ class Store:
 
 
 
+def balance_rejection(reason):
+    text = str(reason or '').lower()
+    return 'not enough balance' in text or 'not_enough_balance' in text
+
+
+def balance_and_fee(reason):
+    """The account balance and fee estimate (dollars) quoted in a 'not enough balance' refusal; None if absent."""
+    text = str(reason or '').lower()
+    found = []
+    for name in ('balance', 'fee estimate'):
+        match = re.search(name + r': (\d+)', text)
+        found.append(D(match.group(1)) / 1000000 if match else None)
+    return found[0], found[1]
+
+
 def rejection(exc):
     """(status, reason) when the order was definitely not placed, else None (outcome unknown)."""
     from polymarket.errors import (RequestRejectedError, RateLimitError, UserInputError, InsufficientAllowanceError,
@@ -546,16 +564,31 @@ class CopyBot:
             if approval['state'] == 'declined':
                 settle('declined', notify=False)
                 return False
-        amount = min(wanted, max(ZERO, D(follower.cash)).quantize(CENT, rounding=ROUND_DOWN))
-        if amount < MIN_BUY:
-            reason = (f'Not enough cash: {messages.usd(follower.cash)} available.' if wanted >= MIN_BUY else
-                      f'Your bet would be {messages.usd(wanted)}, below Polymarket\'s $1 minimum.')
-            settle('skipped', reason)
-            return False
-        intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount), max_price=str(cap.normalize()))
-        note = messages.bought_note(cost, factor, approval is not None, wanted, amount, info.get('sport'))
-        status, reason = self.submit(intent, events=events, info=info, note=note,
-                                     source=f'BUY {count} shares at ${price.normalize()}; order {trade.order_id}')
+        cash = max(ZERO, D(follower.cash))
+        reserve = max(FEE_RESERVE_MIN, (cash * FEE_RESERVE_RATE).quantize(CENT, rounding=ROUND_DOWN))
+        attempt = 0
+        while True:
+            # Cash is never spent down to the last cent: the exchange charges its fee on top of the amount.
+            amount = min(wanted, (cash - reserve).quantize(CENT, rounding=ROUND_DOWN))
+            if amount < MIN_BUY:
+                reason = (f'Not enough cash: {messages.usd(follower.cash)} available.' if wanted >= MIN_BUY else
+                          f'Your bet would be {messages.usd(wanted)}, below Polymarket\'s $1 minimum.')
+                settle('skipped', reason)
+                return False
+            intent = dict(kind='market', asset_id=trade.asset, side='BUY', amount=str(amount), max_price=str(cap.normalize()))
+            note = messages.bought_note(cost, factor, approval is not None, wanted, amount, info.get('sport'))
+            status, reason = self.submit(intent, events=events, info=info, note=note,
+                                         source=f'BUY {count} shares at ${price.normalize()}; order {trade.order_id}')
+            if not (status == 'rejected' and attempt < FEE_RETRIES and balance_rejection(reason)):
+                break
+            # The fee reserve was too small: set aside more (at least double, and twice the fee the exchange
+            # quoted) from the balance the exchange reported, and buy again with the rest.
+            attempt += 1
+            balance, fee = balance_and_fee(reason)
+            if balance is not None:
+                cash = min(cash, balance)
+            reserve = max(reserve * 2, (fee or ZERO) * 2).quantize(CENT, rounding=ROUND_UP)
+            logger.warning('Buy refused for balance; retrying with $%s set aside for the fee (attempt %s)', reserve, attempt)
         if status is None:
             return False
         if status == 'unknown':

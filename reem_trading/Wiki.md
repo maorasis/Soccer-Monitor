@@ -53,7 +53,7 @@ Source $60  →  Reem $48   (even if it filled as $35 + $25)
 
 - ⚽ **Sports markets:** bought automatically.
 - 🔔 **Other markets:** sends an approval request (✅ buy / ❌ skip). No answer in **30 min**, or the source already sold → skipped.
-- 💸 **Not enough cash:** buys with what's left. Under $1 (Polymarket's minimum) → skipped.
+- 💸 **Not enough cash:** buys with what's left, minus a reserve for Polymarket's fee (1% of the cash, at least $0.10). If Polymarket still refuses for balance (the fee was bigger), the buy is retried up to 5 times, each time setting aside at least double the reserve and twice the fee Polymarket quoted. Under $1 (Polymarket's minimum) → skipped.
 
 ### 💲 Price cap
 

@@ -3,7 +3,7 @@
 The [wiki](wiki/Home.md) is the source of truth for the user guide and, at its end, the
 internals for maintainers.
 
-`live_under_monitor.py` polls Polymarket every 15 seconds during its configured daily window, which defaults to 14:00 up to 23:00 Israel local time. It looks for the lowest ask, the cheapest offer to sell, on these full-game Under markets in live matches from the enabled leagues.
+`live_under_monitor.py` polls Polymarket every 10 seconds during its configured daily window, which defaults to 14:00 up to 23:00 Israel local time. It looks for the lowest ask, the cheapest offer to sell, on these full-game Under markets in live matches from the enabled leagues.
 
 | Full-game total | Default alert limit |
 | --- | ---: |

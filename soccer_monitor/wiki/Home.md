@@ -7,7 +7,7 @@ Telegram bot that alerts when live soccer **Under** markets on Polymarket get ch
 
 ## 👀 How it works
 
-Every **15 seconds** during monitoring hours, the bot checks the **lowest ask** of live full-game Under markets in enabled leagues.
+Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** of live full-game Under markets in enabled leagues.
 
 | Market | Wins if total goals ≤ | Default limit |
 | --- | :---: | ---: |
@@ -108,7 +108,7 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 
 - 💰 **The ¢ after the result:** Under won = 100¢ − ask, sale at 🎯 = 🎯 − ask, loss = −ask. There's no daily P&L total.
 - 📊 **Bottom of the report:** 7-day win rate overall, then each line and each alerted price range (<84¢ / 84–87¢ / 88¢+) on its own row.
-- ⚠️ Bids are checked every 15 s, so a very short spike can be missed.
+- ⚠️ Bids are checked every 10 s, so a very short spike can be missed.
 - 📴 Toggle it in Settings. While the report is off, alerts are still logged, but reports aren't sent later.
 
 ## 🧰 Troubleshooting

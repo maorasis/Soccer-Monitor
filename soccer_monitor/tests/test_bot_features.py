@@ -160,6 +160,14 @@ class BotFeatureTests(unittest.TestCase):
         self.assertEqual(self.config.alert_cooldown_minutes, 10)
         self.assertTrue(callback.answer.await_args.kwargs["show_alert"])
 
+    def test_status_shows_hours_without_the_timezone_or_any_limits(self):
+        callback = self.callback("menu_status")
+        asyncio.run(bot_ui.cb_menu_status(callback))
+        text = callback.message.edit_text.await_args.args[0]
+        self.assertIn("Polling: every", text)
+        for gone in ("limits", "Asia", "Jerusalem"):
+            self.assertNotIn(gone, text)
+
     def test_live_view_only_shows_enabled_leagues_at_or_below_each_limit(self):
         self.config.active_leagues = ["Premier League"]
         self.config.set_under_threshold("Premier League", 5.5, .77)
@@ -334,6 +342,24 @@ class AllTimeStatsTests(unittest.TestCase):
         self.assertIn("U2.5: 50% (1/2)", text)
         self.assertIn("U3.5: 100% (1/1)", text)
         self.assertIn("1 pending alert not counted", text)
+        self.assertIn("• 🥇 U3.5: 100% (1/1)", text)  # the better line gets gold, the other silver
+        self.assertIn("• 🥈 U2.5: 50% (1/2)", text)
         empty = sqlite3.connect(":memory:")
         prepare_report_tables(empty)
         self.assertIn("No decided alerts", all_time_stats_text(empty))
+
+
+class LineMedalTests(unittest.TestCase):
+    def group(self, wins, total):
+        return [{"outcome": "won", "peak_bid": None}] * wins + [{"outcome": "lost", "peak_bid": None}] * (total - wins)
+
+    def test_the_three_best_lines_get_gold_silver_and_bronze_and_the_rest_none(self):
+        from daily_report import _line_medals
+        by_line = {5.5: self.group(3, 4), 6.5: self.group(1, 4), 7.5: self.group(4, 4), 8.5: self.group(0, 4)}
+        self.assertEqual(_line_medals(by_line), {7.5: "🥇 ", 5.5: "🥈 ", 6.5: "🥉 "})
+
+    def test_equal_rates_share_a_medal_and_one_line_alone_gets_none(self):
+        from daily_report import _line_medals
+        self.assertEqual(_line_medals({5.5: self.group(1, 2), 6.5: self.group(2, 4), 7.5: self.group(0, 2)}),
+                         {5.5: "🥇 ", 6.5: "🥇 ", 7.5: "🥈 "})
+        self.assertEqual(_line_medals({5.5: self.group(1, 2)}), {})

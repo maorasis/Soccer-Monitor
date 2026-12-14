@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import bot_ui
 
@@ -123,8 +123,16 @@ class FakeBroker:
         return self.sale or Sale(shares, shares * 0.52)
 
 
+REAL_DWELL = auto_sell.DWELL_SECONDS  # what the bot really waits (10 s)
+
+
 class SellerCase(unittest.IsolatedAsyncioTestCase):
+    DWELL = 5  # most tests only need "a short wait"; RealDwellTests uses the real one
+
     def setUp(self):
+        patcher = patch.object(auto_sell, "DWELL_SECONDS", self.DWELL)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.db = sqlite3.connect(":memory:")
         self.db.execute("CREATE TABLE alert_log (token_id TEXT, sent_at REAL)")
         self.db.execute("INSERT INTO alert_log VALUES (?, ?)", (TOKEN, NOW - 3600))
@@ -164,41 +172,6 @@ class SellerTests(SellerCase):
     async def test_nothing_is_sold_while_the_bid_is_above_the_trigger(self):
         await self.run_cycles(5)
         self.assertEqual(self.broker.calls, [])
-
-    async def test_it_sells_only_after_five_seconds_in_range(self):
-        self.drop()
-        await self.seller.cycle()  # t+0: the countdown starts
-        for offset in (1, 3, 4.9):
-            self.now = NOW + offset
-            await self.seller.cycle()
-            self.assertEqual(self.broker.calls, [], f"{offset} s is not enough")
-        self.now = NOW + 5
-        await self.seller.cycle()
-        self.assertEqual([c[0] for c in self.broker.calls], ["cancel", "sell"], 'cancel resting orders first, then sell')
-        self.assertEqual(self.broker.calls[1][1:3], (TOKEN, 50.0))
-        self.assertEqual(self.broker.calls[1][3], Decimal("0.50"), 'best bid 55c minus 5c')
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn("Early sale · Auto stop loss", self.sent[0])
-        self.assertIn("Bid fell to 55.0¢, 33% under the entry (trigger 56.9¢)", self.sent[0])
-        self.assertIn("85.0¢ → sold 52.0¢", self.sent[0])
-        self.assertIn("−$16.50", self.sent[0])
-
-    async def test_one_read_outside_the_range_restarts_the_five_seconds(self):
-        self.drop()
-        await self.seller.cycle()  # t+0
-        self.now = NOW + 2
-        self.books[TOKEN] = book(bid="0.70", ask="0.72")  # a spike back up
-        await self.seller.cycle()
-        self.drop()
-        self.now = NOW + 3
-        await self.seller.cycle()  # the count restarts here
-        for offset in (5, 7, 7.9):
-            self.now = NOW + offset
-            await self.seller.cycle()
-            self.assertEqual(self.broker.calls, [], f"{offset} s: only {offset - 3:g} s since it restarted")
-        self.now = NOW + 8
-        await self.seller.cycle()
-        self.assertEqual([c[0] for c in self.broker.calls], ["cancel", "sell"])
 
     async def test_a_book_that_stops_being_a_market_restarts_the_count_too(self):
         self.drop()
@@ -492,6 +465,54 @@ class SellerTests(SellerCase):
         self.config.set_auto_sell(True)
         await self.run_cycles(1)
         self.assertEqual(len(self.sent), 2, 'again after being switched off and on')
+
+
+class RealDwellTests(SellerCase):
+    """The stop sells only after the price has stayed in range for the real DWELL_SECONDS (10 s), without a break."""
+    DWELL = REAL_DWELL
+
+    def test_the_wait_is_ten_seconds(self):
+        self.assertEqual(REAL_DWELL, 10)
+
+    async def test_it_sells_only_after_ten_seconds_in_range(self):
+        self.drop()
+        await self.seller.cycle()  # t+0: the countdown starts
+        for offset in (1, 3, 5, 9.9):
+            self.now = NOW + offset
+            await self.seller.cycle()
+            self.assertEqual(self.broker.calls, [], f"{offset} s is not enough")
+        self.now = NOW + 10
+        await self.seller.cycle()
+        self.assertEqual([c[0] for c in self.broker.calls], ["cancel", "sell"], 'cancel resting orders first, then sell')
+        self.assertEqual(self.broker.calls[1][1:3], (TOKEN, 50.0))
+        self.assertEqual(self.broker.calls[1][3], Decimal("0.50"), 'best bid 55c minus 5c')
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Early sale · Auto stop loss", self.sent[0])
+        self.assertIn("Bid fell to 55.0¢, 33% under the entry (trigger 56.9¢)", self.sent[0])
+        self.assertIn("85.0¢ → sold 52.0¢", self.sent[0])
+        self.assertIn("−$16.50", self.sent[0])
+
+    async def test_one_read_outside_the_range_restarts_the_ten_seconds(self):
+        self.drop()
+        await self.seller.cycle()  # t+0
+        self.now = NOW + 6
+        self.books[TOKEN] = book(bid="0.70", ask="0.72")  # a spike back up
+        await self.seller.cycle()
+        self.drop()
+        self.now = NOW + 7
+        await self.seller.cycle()  # the count restarts here
+        for offset in (10, 14, 16.9):
+            self.now = NOW + offset
+            await self.seller.cycle()
+            self.assertEqual(self.broker.calls, [], f"{offset} s: only {offset - 7:g} s since it restarted")
+        self.now = NOW + 17
+        await self.seller.cycle()
+        self.assertEqual([c[0] for c in self.broker.calls], ["cancel", "sell"])
+
+    async def test_the_messages_name_the_ten_seconds(self):
+        self.seller.announced_on = False
+        await self.seller.cycle()
+        self.assertIn("after 10 s", self.sent[0])
 
 
 class LogTests(SellerCase):

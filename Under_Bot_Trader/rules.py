@@ -38,6 +38,8 @@ SLIPPAGE_ALLOWANCE = D('0.01')
 TP_PRICE = D('0.950')
 TP_PRICE_HIGH_ENTRY = D('0.945')
 TP_HIGH_ENTRY_ABOVE = D('0.885')
+# A held position is not held all the way: a sell order rests at this price instead of the take-profit.
+HOLD_SELL_PRICE = D('0.980')
 SETTLEMENT_HOLD_SECONDS = 3600
 SETTLEMENT_HOLD_MIN_BID = D('0.850')
 # Section 8: protected stop-loss window, as fractions of the entry price.

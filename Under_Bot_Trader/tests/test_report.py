@@ -41,7 +41,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn('20:14 U5.5 @ 84¢ → ✅ +$12.40 · 🎯 95¢ (+18 min)', text)
         self.assertIn('21:14 U6.5 @ 88¢ → 🛡️ −$51.20 · stop 39¢ (+30 min)', text)
         self.assertIn('22:14 U7.5 @ 86¢ → ⏳', text)
-        self.assertIn('💵 Net −$38.80 · 1 won · 1 lost · 1 pending', text)
+        self.assertIn('\n1 won · 1 lost · 1 pending\n', text)
+        self.assertNotIn('💵', text)  # no Net summary under the day's lines
 
     def test_settlement_results(self):
         self.add('w', DAY, 19, 'SETTLED_WIN', net='17.00', exit_price='1')

@@ -82,7 +82,7 @@ def balance_text(cash, active_positions, open_limit, today, week, total):
 
 
 # ---- Stats ---------------------------------------------------------------------------------------------------
-EXIT_NAMES = (('TP_95', '🎯 Take profit'), ('TP_945', '🎯 Take profit'), ('SL_WINDOW', '🛡️ Stop loss'),
+EXIT_NAMES = (('TP_95', '🎯 Take profit'), ('TP_945', '🎯 Take profit'), ('TP_98', '🎯 Take profit'), ('SL_WINDOW', '🛡️ Stop loss'),
               ('SETTLEMENT_WIN', '🏁 Settled won'), ('SETTLEMENT_LOSS', '🏁 Settled lost'), ('MANUAL', '🚪 Manual sell'))
 
 

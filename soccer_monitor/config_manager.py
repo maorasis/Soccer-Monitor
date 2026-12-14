@@ -73,8 +73,8 @@ UNDER_DEFAULT_THRESHOLDS = {5.5: 0.80, 6.5: 0.85, 7.5: 0.85, 8.5: 0.92}
 # Monitoring hours are always Israel time; the schedule input takes no timezone.
 MONITOR_TIMEZONE = "Asia/Jerusalem"
 DEFAULT_ALERT_COOLDOWN_MINUTES = 15
-MIN_ALERT_COOLDOWN_MINUTES = 2
-MAX_ALERT_COOLDOWN_MINUTES = 1440
+MIN_ALERT_COOLDOWN_MINUTES = 5
+MAX_ALERT_COOLDOWN_MINUTES = 20
 # Automatic stop loss: sell when the best bid has fallen this many percent below the entry price.
 DEFAULT_STOP_LOSS_PERCENT = 33.0  # about a third
 MIN_STOP_LOSS_PERCENT = 20.0

@@ -29,6 +29,8 @@ LISTEN_RETRY_SECONDS = 2
 TITLE = '🛠 <b>Under Trader Control Panel</b>'
 SETTINGS_TITLE = '⚙️ <b>Settings</b>'
 SETTINGS_BACK = ('menu_settings', '⬅️ Back to Settings')
+BOT_COMMANDS = [{'command': 'menu', 'description': 'Open the control panel'},
+                {'command': 'cancel', 'description': 'Cancel the current input'}]
 STATS_PERIODS = {'7': ('Last 7 days', 7), '30': ('Last 30 days', 30), 'all': ('All time', None)}
 
 
@@ -333,6 +335,11 @@ class Menu:
         self.handled.set()
         self.listener = threading.Thread(target=self._listen, args=(http,), name='telegram-menu', daemon=True)
         self.listener.start()
+
+    def register_commands(self):
+        """Show the "/" commands button next to the text box (as the soccer bot has) and list the commands in it."""
+        self.notifier.call('setMyCommands', commands=BOT_COMMANDS)
+        self.notifier.call('setChatMenuButton', chat_id=self.chat_id, menu_button={'type': 'commands'})
 
     def stop(self):
         self.stopping.set()

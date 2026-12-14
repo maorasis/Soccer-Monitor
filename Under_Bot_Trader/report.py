@@ -114,7 +114,7 @@ def format_report(day: date, positions, week, zone=ZONE) -> str:
     wins, losses, pending, total = tally(positions)
     text = [f'📅 <b>Under Trader report</b> · {day.strftime("%a %d %b")}', '']
     text += day_lines(positions, zone)
-    summary = f'💵 Net {dollars(total)} · {wins} won · {losses} lost'
+    summary = f'{wins} won · {losses} lost'
     text.append(summary + (f' · {pending} pending' if pending else ''))
     text += ['', SEPARATOR, f'📆 <b>Last {STATS_DAYS} days</b>']
     all_rows = []

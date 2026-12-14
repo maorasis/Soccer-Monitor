@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import signal
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +18,8 @@ from config_manager import RuntimeConfig
 
 
 class ShutdownTests(unittest.TestCase):
+    # Windows has no loop signal handlers, and os.kill(SIGTERM) there ends the whole test run (exit code 15).
+    @unittest.skipIf(sys.platform == "win32", "needs POSIX signal handling")
     def test_sigterm_cancels_every_task(self):
         cancelled = []
 

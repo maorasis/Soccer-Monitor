@@ -56,6 +56,13 @@ class MenuTests(unittest.TestCase):
     def buttons(self, data):
         return [b['text'] for row in data['reply_markup']['inline_keyboard'] for b in row]
 
+    def test_the_commands_button_is_registered_for_the_chat(self):
+        self.menu.register_commands()
+        commands = self.notifier.last('setMyCommands')['commands']
+        self.assertEqual([c['command'] for c in commands], ['menu', 'cancel'])
+        self.assertEqual(self.notifier.last('setChatMenuButton'),
+                         {'chat_id': CHAT, 'menu_button': {'type': 'commands'}})
+
     def test_menu_command_shows_every_entry(self):
         self.menu.handle(message('/menu'))
         labels = self.buttons(self.notifier.last('sendMessage'))

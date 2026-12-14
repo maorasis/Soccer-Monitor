@@ -164,12 +164,13 @@ def alerts_for_day(db: sqlite3.Connection, day: date, zone: ZoneInfo, days: int 
     start, _ = day_bounds(day - timedelta(days=days - 1), zone)
     _, end = day_bounds(day, zone)
     keys = ("id", "token_id", "condition_id", "sent_at", "title", "league", "line", "ask", "outcome",
-            "peak_bid", "target_at")
+            "peak_bid", "target_at", "elapsed")
     rows = db.execute("""
         SELECT a.id, a.token_id, a.condition_id, a.sent_at, a.title, a.league, a.line, a.ask,
                COALESCE(a.outcome, (SELECT MAX(o.outcome) FROM alert_log o WHERE o.token_id = a.token_id)),
                (SELECT MAX(p.peak_bid) FROM alert_log p WHERE p.token_id = a.token_id),
-               (SELECT MIN(t.target_at) FROM alert_log t WHERE t.token_id = a.token_id)
+               (SELECT MIN(t.target_at) FROM alert_log t WHERE t.token_id = a.token_id),
+               a.elapsed
         FROM alert_log a
         WHERE a.sent_at >= ? AND a.sent_at < ?
           AND NOT EXISTS (SELECT 1 FROM alert_log e WHERE e.token_id = a.token_id
@@ -313,6 +314,12 @@ def _group(alerts: list[dict], key) -> dict[str, list[dict]]:
     return groups
 
 
+def _match_minute(elapsed) -> str:
+    """The match minute out of the stored match time ("67:12" -> "67'", "45+2:10" -> "45+2'"), or "" if unknown."""
+    found = re.match(r"\s*(\d+(?:\+\d+)?)", elapsed or "")
+    return f"{found.group(1)}'" if found else ""
+
+
 def _alert_line(alert: dict, zone: ZoneInfo) -> str:
     sent = datetime.fromtimestamp(alert["sent_at"], timezone.utc).astimezone(zone).strftime("%H:%M")
     sell = target_sell_price(alert["peak_bid"])
@@ -332,6 +339,9 @@ def _alert_line(alert: dict, zone: ZoneInfo) -> str:
         # How long after the alert the bid first reached the window.
         minutes = max(0, round((alert["target_at"] - alert["sent_at"]) / 60))
         exit_text += f" (+{minutes} min)"
+    minute = _match_minute(alert.get("elapsed"))
+    if minute:
+        sent += f" ⏱{minute}"  # the match minute when the alert was sent
     return f"{sent} U{alert['line']:g} @ {_price(alert['ask'])} → {result}{exit_text}"
 
 

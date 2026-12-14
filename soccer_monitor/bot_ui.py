@@ -33,7 +33,7 @@ from config_manager import (
     SUPPORTED_LEAGUES,
     UNDER_DEFAULT_THRESHOLDS,
 )
-from daily_report import all_time_stats_text
+from daily_report import all_time_stats_text, clean_title
 from market_diagnostics import MarketDiagnostics
 from market_discovery import POLL_INTERVAL_SECONDS
 
@@ -114,13 +114,15 @@ def get_settings_menu_kb():
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-def paged_kb(prefix, page, count, page_size):
+def paged_kb(prefix, page, count, page_size, refresh=False):
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton(text="⬅️ Previous", callback_data=f"{prefix}:{page - 1}"))
     if (page + 1) * page_size < count:
         nav.append(InlineKeyboardButton(text="Next ➡️", callback_data=f"{prefix}:{page + 1}"))
     buttons = [nav] if nav else []
+    if refresh:
+        buttons.append([InlineKeyboardButton(text="🔄 Refresh", callback_data=f"{prefix}:{page}")])
     buttons.append([InlineKeyboardButton(text="🏠 Main menu", callback_data="menu_main")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -135,6 +137,7 @@ def get_thresholds_menu_kb():
 
 # The lines the edit buttons accept, built from the same list the buttons are made from
 # (str(line), as in their callback_data), so a new line needs no change here.
+COOLDOWN_CHOICES = (5, 10, 15, 20)  # quick buttons of Edit Cooldown
 UNDER_LINE_PATTERN = "|".join(re.escape(str(line)) for line in UNDER_DEFAULT_THRESHOLDS)
 
 def get_under_lines_kb(league: str):
@@ -202,10 +205,9 @@ async def cb_menu_status(callback: CallbackQuery):
     active_cnt = len(config.active_leagues)
     text = f"📊 *Status*\n\nActive Leagues: {active_cnt}\n"
     defaults = ", ".join(f"Under {line}: {price * 100:g}¢" for line, price in UNDER_DEFAULT_THRESHOLDS.items())
-    overrides = sum(len(prices) for prices in config.under_thresholds.values())
-    hours = f"{config.monitor_start}–{config.monitor_end} ({config.monitor_timezone})"
+    hours = f"{config.monitor_start}–{config.monitor_end}"
     report = "on" if config.daily_report_enabled else "off"
-    text += (f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}\nDefault limits: {defaults}\nCustom limits: {overrides}\n"
+    text += (f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}\nDefault limits: {defaults}\n"
              f"Daily report: {report}")
     if health is not None:
         # Recorded from calls the daemon already makes; opening this menu probes nothing.
@@ -265,7 +267,7 @@ async def cb_live_markets(callback: CallbackQuery):
         logger.exception("Could not refresh live markets")
         await callback.message.edit_text(
             "⚽ Live markets\nCould not fetch current markets. Please try again.",
-            reply_markup=paged_kb("live_markets", 0, 0, 6),
+            reply_markup=paged_kb("live_markets", 0, 0, 6, refresh=True),
         )
         return
     markets = [(market, price) for market, price in snapshot.get("markets", [])
@@ -280,12 +282,17 @@ async def cb_live_markets(callback: CallbackQuery):
         text += "\nNo live markets at or below your limits in enabled leagues."
     for market, price in markets[page * size:(page + 1) * size]:
         ask = f"{price * 100:g}¢" if price is not None else "No ask"
-        limit = config.get_under_threshold(market.league, market.line) * 100
-        text += f"\n\n{market.title}\n{market.league} · Under {market.line}\nAsk: {ask} · Current limit: {limit:g}¢"
+        text += f"\n\n{clean_title(market.title)}\n{market.league} · Under {market.line}\nAsk: {ask}"
         if market.score:
             text += f" · Score: {market.score}"
+        if market.elapsed:
+            text += f" · ⏱ {market.elapsed}"
     text += "\n\nA qualifying price may already have alerted."
-    await callback.message.edit_text(text, reply_markup=paged_kb("live_markets", page, len(markets), size))
+    try:
+        await callback.message.edit_text(text, reply_markup=paged_kb("live_markets", page, len(markets), size, refresh=True))
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc):  # a refresh that finds nothing new is not an error
+            raise
 
 
 @router.callback_query(F.data.regexp(r"^rearm_alert:[0-9a-f]{32}$"))
@@ -333,9 +340,34 @@ async def cb_edit_alert_cooldown(callback: CallbackQuery, state: FSMContext):
         f"Alert cooldown is currently {config.alert_cooldown_minutes} minutes.\n"
         f"Enter a whole number from {MIN_ALERT_COOLDOWN_MINUTES} to {MAX_ALERT_COOLDOWN_MINUTES}, or /cancel.\n"
         "The new delay appears on future alerts.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")],
-        ]),
+        reply_markup=cooldown_kb(),
+    )
+    await callback.answer()
+
+
+def cooldown_kb() -> InlineKeyboardMarkup:
+    """One tap per quick value (the current one is marked), plus the way back."""
+    choices = [minutes for minutes in COOLDOWN_CHOICES if MIN_ALERT_COOLDOWN_MINUTES <= minutes <= MAX_ALERT_COOLDOWN_MINUTES]
+    row = [InlineKeyboardButton(text=f"✅ {m} min" if m == config.alert_cooldown_minutes else f"{m} min",
+                                callback_data=f"set_cooldown:{m}") for m in choices]
+    return InlineKeyboardMarkup(inline_keyboard=[row, [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")]])
+
+
+@router.callback_query(F.data.regexp(r"^set_cooldown:\d+$"))
+async def cb_set_cooldown(callback: CallbackQuery, state: FSMContext):
+    minutes = int(callback.data.split(":")[1])
+    try:
+        saved = config.set_alert_cooldown(minutes)
+    except ValueError:
+        await callback.answer("That cooldown is not allowed.", show_alert=True)
+        return
+    if not saved:
+        await callback.answer("Could not save the cooldown. Try again.", show_alert=True)
+        return
+    await state.clear()
+    await callback.message.edit_text(
+        f"Cooldown saved. Future alerts will offer a {config.alert_cooldown_minutes}-minute rearm.",
+        reply_markup=get_settings_menu_kb(),
     )
     await callback.answer()
 
@@ -367,11 +399,10 @@ def auto_sell_text() -> str:
                   "Put SOCCER_SELL_PRIVATE_KEY and SOCCER_SELL_WALLET_ADDRESS in the server's .env and restart the bot.", ""]
     else:
         lines += [f"Status: <b>{auto_seller.status()}</b>", f"Wallet: <code>{mask_wallet(auto_seller.wallet)}</code>", ""]
-    lines += [f"Sells <b>real shares</b> automatically when a position's best bid falls <b>{percent}%</b> below its entry price "
-              f"(entry 85¢ at 33% → sells at 57¢ or lower).",
-              "It waits until the bid has stayed in that range for 5 seconds, so a momentary touch does not sell.",
-              "Only soccer Under markets, only that wallet, no price floor. The entry price is the wallet's average buy price.",
-              f"The percent can be {MIN_STOP_LOSS_PERCENT:g} to {MAX_STOP_LOSS_PERCENT:g}."]
+    lines += [f"💸 Sells your <b>real shares</b> if the bid drops <b>{percent}%</b> below your entry price.",
+              "⏱ It waits 5 seconds first, so a quick dip does not trigger a sale.",
+              "⚽ Soccer Under markets only, in your selling wallet.",
+              f"✏️ You can set the percent from {MIN_STOP_LOSS_PERCENT:g} to {MAX_STOP_LOSS_PERCENT:g}."]
     return "\n".join(lines)
 
 
@@ -489,7 +520,7 @@ async def cb_edit_schedule(callback: CallbackQuery, state: FSMContext):
     await state.set_state(BotStates.waiting_for_schedule)
     await callback.message.edit_text(
         "Send the start and end time as HH:MM-HH:MM (9:00 works too).\nExample: 13:00-23:30\n"
-        f"Times are 24-hour, {config.monitor_timezone} time. Overnight windows are supported. Type /cancel to stop.",
+        f"Times are 24-hour, Jerusalem time. Overnight windows are supported. Type /cancel to stop.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")],
         ]),

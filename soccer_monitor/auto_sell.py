@@ -280,12 +280,37 @@ def prepare_stop_table(db: sqlite3.Connection) -> None:
     """)
 
 
-def stop_history_text(db: sqlite3.Connection, limit: int = 8) -> str:
+WEEK_SECONDS = 7 * 24 * 3600
+
+
+def _stop_effect(rows) -> tuple[float, float, int, int, float | None]:
+    """What stopping did compared with holding to the end, over the sales whose market has a final result.
+
+    Returns (saved on losers, cost on winners, winners, losers, net), net being None with no result known.
+    """
+    saved = cost = 0.0
+    went_up = went_down = 0
+    for _, _, _, shares, usdc, _, outcome in rows:
+        if outcome not in ("won", "lost"):
+            continue
+        difference = usdc - shares * (1.0 if outcome == "won" else 0.0)  # sold minus what holding would have paid
+        if outcome == "won":
+            cost += -difference
+            went_up += 1
+        else:
+            saved += difference
+            went_down += 1
+    return saved, cost, went_up, went_down, (saved - cost) if went_up + went_down else None
+
+
+def stop_history_text(db: sqlite3.Connection, limit: int = 8, now: float | None = None) -> str:
     """Recent stop sales and what each would have paid had the position been held to the end.
 
     The final result of a market comes from alert_log.outcome, which the bot fills in after the match;
-    a sale whose market has no result yet is listed but left out of the comparison.
+    a sale whose market has no result yet is listed but left out of the comparison. A line for the last
+    7 days comes first, so the recent effect is not buried in the all-time totals.
     """
+    now = time.time() if now is None else now
     rows = db.execute("""
         SELECT s.sold_at, s.title, s.entry, s.shares, s.usdc, s.estimated,
                (SELECT o.outcome FROM alert_log o WHERE o.token_id = s.token_id AND o.outcome IS NOT NULL
@@ -298,20 +323,21 @@ def stop_history_text(db: sqlite3.Connection, limit: int = 8) -> str:
     actual = sum(usdc - shares * entry for _, _, entry, shares, usdc, _, _ in rows)
     lines.append(f"{len(rows)} sale{'s' if len(rows) != 1 else ''} · result {'+' if actual >= 0 else '−'}${abs(actual):.2f} "
                  "(before fees)")
-    resolved = [(entry, shares, usdc, outcome) for _, _, entry, shares, usdc, _, outcome in rows if outcome in ("won", "lost")]
+    recent = [row for row in rows if row[0] >= now - WEEK_SECONDS]
+    if recent:
+        week_result = sum(usdc - shares * entry for _, _, entry, shares, usdc, _, _ in recent)
+        week_net = _stop_effect(recent)[4]
+        week = (f"📅 Last 7 days: {len(recent)} sale{'s' if len(recent) != 1 else ''} · result "
+                f"{'+' if week_result >= 0 else '−'}${abs(week_result):.2f}")
+        if week_net is not None:
+            week += f" · net effect of stopping {'+' if week_net >= 0 else '−'}${abs(week_net):.2f}"
+        lines.append(week)
+    else:
+        lines.append("📅 Last 7 days: no stop-loss sale")
+    saved, cost, went_up, went_down, net = _stop_effect(rows)
+    resolved = went_up + went_down
     if resolved:
-        saved = cost = 0.0
-        went_up = went_down = 0
-        for entry, shares, usdc, outcome in resolved:
-            difference = usdc - shares * (1.0 if outcome == "won" else 0.0)  # sold minus what holding would have paid
-            if outcome == "won":
-                cost += -difference
-                went_up += 1
-            else:
-                saved += difference
-                went_down += 1
-        net = saved - cost
-        lines += [f"With a known result ({len(resolved)}): the stop saved ${saved:.2f} on {went_down} that lost, "
+        lines += [f"With a known result ({resolved}): the stop saved ${saved:.2f} on {went_down} that lost, "
                   f"and cost ${cost:.2f} on {went_up} that went on to win.",
                   f"<b>Net effect of stopping: {'+' if net >= 0 else '−'}${abs(net):.2f}</b> compared with holding to the end."]
     else:

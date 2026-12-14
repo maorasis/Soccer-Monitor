@@ -13,7 +13,8 @@ import aiohttp
 import bot_ui
 import daily_report
 from config_manager import RuntimeConfig
-from daily_report import alerts_for_day, record_alert, record_peak_bids, report_due, send_due_report
+from zoneinfo import ZoneInfo
+from daily_report import alerts_for_day, format_report, record_alert, record_peak_bids, report_due, send_due_report
 from live_under_monitor import ApiHealth, UnderMarket, poll_once, prepare_alert_history, schedule_rearm
 from tests.test_live_under_monitor import NOW, MarketAPI, Response
 
@@ -189,6 +190,17 @@ class DailyReportTests(unittest.TestCase):
         record_alert(self.db, "untimed", market(6.5, "c-untimed"), 0.84, NOW)  # no match time shown
         self.assertEqual(dict(self.db.execute("SELECT token_id, elapsed FROM alert_log")),
                          {"timed": "67:12", "untimed": None})
+
+    def test_report_line_shows_the_match_minute_of_the_alert(self):
+        for token, elapsed, line in (("m1", "67:12", 5.5), ("m2", "45+2:10", 6.5), ("m3", "", 7.5), ("m4", "HT", 8.5)):
+            timed = UnderMarket("Premier League", line, "Arsenal vs. Chelsea", "slug", "", f"c-{token}", elapsed=elapsed)
+            record_alert(self.db, token, timed, 0.84, NOW)
+        text = format_report(NOW.date(), alerts_for_day(self.db, NOW.date(), ZoneInfo("Asia/Jerusalem")),
+                             ZoneInfo("Asia/Jerusalem"))
+        self.assertIn("19:00 ⏱67' U5.5 @ 84¢", text)
+        self.assertIn("19:00 ⏱45+2' U6.5 @ 84¢", text)
+        self.assertIn("19:00 U7.5 @ 84¢", text)   # no match time stored: the line stays as before
+        self.assertIn("19:00 U8.5 @ 84¢", text)   # not a minute
 
     def test_existing_alert_log_gains_the_peak_and_match_time_columns(self):
         db = sqlite3.connect(":memory:")

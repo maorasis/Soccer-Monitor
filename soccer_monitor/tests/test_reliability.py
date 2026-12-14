@@ -130,6 +130,27 @@ class RateLimitBackoffTests(unittest.TestCase):
         self.assertEqual(health.rate_limited_polls, 0)
         self.assertIsNotNone(health.last_poll_ok)
 
+    def poll_with(self, markets, books):
+        health = ApiHealth()
+        with patch.object(live_under_monitor, "fetch_market_books", AsyncMock(return_value=(markets, books))), \
+                patch.object(live_under_monitor, "record_peak_bids"):
+            asyncio.run(live_under_monitor.poll_once(None, SimpleNamespace(active_leagues=[]), sqlite3.connect(":memory:"),
+                                                     AsyncMock(), health, NOW))
+        return health
+
+    def test_a_reply_without_order_books_is_not_a_finished_poll(self):
+        markets = {f"t{n}": SimpleNamespace(league="Other") for n in range(4)}
+        with self.assertLogs(live_under_monitor.logger, "WARNING") as logs:
+            health = self.poll_with(markets, {"t0": {}})
+        self.assertIsNone(health.last_poll_ok)
+        self.assertIn("only 1 order books for 4 markets", logs.output[0])
+        self.assertFalse(health.deps[live_under_monitor.DEP_BOOKS].ok)
+
+    def test_enough_order_books_or_no_markets_is_a_finished_poll(self):
+        markets = {f"t{n}": SimpleNamespace(league="Other") for n in range(4)}
+        self.assertIsNotNone(self.poll_with(markets, {"t0": {}, "t1": {}}).last_poll_ok)
+        self.assertIsNotNone(self.poll_with({}, {}).last_poll_ok)
+
 
 class WatchdogTests(unittest.TestCase):
     def run_watchdog(self, active, steps):

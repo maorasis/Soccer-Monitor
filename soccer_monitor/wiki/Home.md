@@ -10,7 +10,7 @@ Telegram bot that alerts when live soccer **Under** markets on Polymarket get ch
 Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** of live full-game Under markets in enabled leagues.
 
 - 🐢 If Polymarket answers **HTTP 429** (too many requests), the wait between polls doubles each time (20 s, 40 s, at most 60 s) and returns to 10 s after one poll works.
-- 🐕 **Watchdog:** if no poll has finished for **5 minutes** inside the monitoring hours, the bot sends `⚠️ Polling stopped` (once), and `✅ Polling is back` when it recovers. Nothing is sent outside the hours. This is separate from the 30-minute API outage alert.
+- 🐕 **Watchdog:** if no complete poll has finished for **5 minutes** (a reply with order books for fewer than half of the live markets does not count as complete) inside the monitoring hours, the bot sends `⚠️ Polling stopped` (once), and `✅ Polling is back` when it recovers. Nothing is sent outside the hours. This is separate from the 30-minute API outage alert.
 
 | Market | Wins if total goals ≤ | Default limit |
 | --- | :---: | ---: |
@@ -48,8 +48,8 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | ⚙️ **Edit Thresholds** | Change a limit (see below) |
 | 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
-| ⚽ **Live Markets** | Live markets that are **≤ limit** right now. Never sends alerts. |
-| ⚙️ **Settings** | 📊 Status (leagues, schedule, limits, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line, per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+| ⚽ **Live Markets** | Live markets that are **≤ limit** right now, with the score and match minute. 🔄 **Refresh** reloads the current page. Never sends alerts. |
+| ⚙️ **Settings** | 📊 Status (leagues, schedule, default limits, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line, per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
 
 ## 🛡️ Auto Stop Loss
 
@@ -65,7 +65,7 @@ Sells **real shares** by itself when a position you hold falls too far. It exist
 - 🧾 **How it sells:** cancels the wallet's resting orders on that token (a resting sell would lock the shares; a resting buy would add to a position being cut), then one fill-or-kill market sell no lower than the best bid minus 5¢. A partial fill is finished on the next attempt (at most one attempt per token every 30 s). A position under **5 shares** cannot be sold (Polymarket's minimum order) and is only reported.
 - 📩 **Telegram messages:** 🛡️ *Auto stop loss is on* (when it goes on duty: after switching on or a restart, with how many positions it watches) · 🚪 **Early sale** (the bid and trigger, entry → sold price, shares, result before fees) · 🛑 could not sell (the reason, repeated at most every 10 min) · ⚠️ no fill seen · 🧩 position too small · 🛑 **NOT protecting you** (the checks stopped for 60 s, or the wallet could not be read for 2 min; repeated every 30 min) and ✅ when it is checking again.
 - 🔎 **A sale with no reply is checked against the wallet.** If a sell reports no fill, or gets no answer within 25 s, the bot reads the wallet three times, 3 s apart. Shares gone means it **was** sold: reported as an early sale with the price marked estimated (the bid). Shares still there means it tries again after 30 s. A second sale is never sent while the first is unsettled.
-- 📊 **Stop History** (Settings → Auto Stop Loss): every stop sale is stored. The screen lists the latest and, for markets with a final result, compares each with **holding to the end**: how much the stop saved on bets that lost, what it cost on bets that went on to win, and the net.
+- 📊 **Stop History** (Settings → Auto Stop Loss): every stop sale is stored. The screen lists the latest and, for markets with a final result, compares each with **holding to the end**: how much the stop saved on bets that lost, what it cost on bets that went on to win, and the net. A **📅 Last 7 days** line sums up the latest week on its own.
 - 🛑 **Limits:** it protects against a falling bid, not against the bot or Polymarket being down. If the bot is stopped or cannot read the wallet, no stop runs. It does not place buys and does not redeem winnings.
 - 🪵 **Log:** `journalctl -u soccer_monitor | grep AutoSell`. It records only what explains an outcome, and nothing while all is quiet: going on or off duty; the positions it watches and the wallet positions it ignores (when that changes); a stop arming and the reason it disarmed (spread, thin bid, price back); the last look; each sell sent and what came back (shares, money, order id); what the wallet showed after an unfilled sell; every failure as `Type: message at file.py:line` (key-like text hidden, no traceback); a repeating failure once, then every 5 minutes, then when it recovers.
 - 🔁 **Same wallet as the Under trader?** Don't. Both would act on the same shares.
@@ -90,7 +90,7 @@ Tap the blue **🔁 Rearm in 15 min** button on an alert to get **one** follow-u
 - 🔔 After it ends, the first poll where the market is live and **≤ limit** sends the follow-up, which has its own rearm button.
 - 📋 In the daily report the market stays **one line**, with no mark ([see below](#-daily-report)).
 - 💾 Survives restarts (`live_under_alerts.sqlite3`).
-- Changing the delay (Settings → **Edit Cooldown**, 2–1,440 min) affects future alerts only.
+- Changing the delay (Settings → **Edit Cooldown**, 5–20 min) affects future alerts only. One tap on **5 / 10 / 15 / 20 min** saves it; a number from 5 to 20 can also be typed.
 
 ## 🕒 Monitoring hours
 
@@ -98,7 +98,7 @@ Tap the blue **🔁 Rearm in 15 min** button on an alert to get **one** follow-u
 - To change: Settings → Monitoring Schedule → **Change schedule** → send `start-end`.
   - *`13:00-23:30`*
   - *`22:00-02:00` (overnight works) 🌙*
-- 24-hour times (`9:00` works as `09:00`), start ≠ end. Always **Asia/Jerusalem** time; there is no timezone to enter. Applies from the next poll.
+- 24-hour times (`9:00` works as `09:00`), start ≠ end. Always **Jerusalem** time; there is no timezone to enter. Applies from the next poll.
 
 ## 🗓 Daily report
 
@@ -117,11 +117,12 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 | ⏳ | Pending: no result yet |
 | 🎯 N¢ (+M min) | Best possible sell price in the 92–95¢ window, and minutes from the alert until the bid reached it |
 | ✗ | A pending alert that hasn't reached 92¢ yet |
+| ⏱67' | The match minute when the alert was sent (left out when Polymarket showed none) |
 
 *Examples:*
 
 ```text
-18:42 U5.5 @ 81¢ → ✅ +13¢ · 🎯 94¢ (+18 min)   went Over, but could sell at 94¢ → win
+18:42 ⏱67' U5.5 @ 81¢ → ✅ +13¢ · 🎯 94¢ (+18 min)   went Over, but could sell at 94¢ → win
 20:05 U6.5 @ 85¢ → ✅ +15¢                      Under won
 21:10 U5.5 @ 80¢ → ❌ -80¢                      went Over, never reached 92¢
 22:30 U7.5 @ 84¢ → ⏳ · ✗                       still pending

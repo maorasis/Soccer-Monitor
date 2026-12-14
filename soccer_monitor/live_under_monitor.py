@@ -151,6 +151,16 @@ def estimate_fair_value(target: UnderMarket, markets, books) -> float | None:
     return poisson_under(remaining, expected_goals)
 
 
+MIN_BOOK_COVERAGE = 0.5  # Fewer order books than this share of the live markets is an incomplete poll.
+
+
+def books_incomplete(markets: dict, books: dict) -> bool:
+    """True when markets were found but the book reply covers fewer than MIN_BOOK_COVERAGE of them."""
+    if not markets:
+        return False
+    return sum(1 for token in markets if token in books) < len(markets) * MIN_BOOK_COVERAGE
+
+
 async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send_text,
                     health: ApiHealth, now: datetime, auto_seller=None) -> None:
     """Fetch markets and books, send alerts and record the bids the daily report tracks.
@@ -163,7 +173,13 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
     except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as exc:
         health.poll_failed(exc)
         return
-    health.poll_ok()
+    if books_incomplete(markets, books):
+        # A reply that is mostly empty is not a finished poll: the watchdog keeps counting, so a feed that
+        # answers but sends (almost) no order books is reported instead of looking healthy.
+        detail = f"only {len(books)} order books for {len(markets)} markets"
+        logger.warning("Incomplete poll: %s", detail, extra=health.fail(DEP_BOOKS, detail))
+    else:
+        health.poll_ok()
     if auto_seller is not None:
         auto_seller.note_markets(markets)  # so a position on a market that has not alerted yet is still covered
 
@@ -312,7 +328,7 @@ async def run_watchdog(config, health, send_text, check_seconds: float = 30) -> 
             if not alerted and silent >= POLL_WATCHDOG_SECONDS:
                 alerted = True
                 minutes = int(silent // 60)
-                await send_text(f"⚠️ <b>Polling stopped</b>\n\nNo poll has finished for {minutes} min during the monitoring "
+                await send_text(f"⚠️ <b>Polling stopped</b>\n\nNo complete poll has finished for {minutes} min during the monitoring "
                                 f"hours, so no alerts can be sent. Check <b>Status → API Health</b>.")
             elif alerted and silent < POLL_WATCHDOG_SECONDS:
                 alerted = False

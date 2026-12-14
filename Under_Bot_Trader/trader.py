@@ -42,7 +42,7 @@ RECONCILE_SECONDS = 60
 LOW_CASH_ALERT_SECONDS = 6 * 3600
 # Estimated taker fee rate for sports markets (fee = shares * rate * p * (1 - p)); only used for the PnL estimate.
 DEFAULT_FEE_RATE = D('0.03')
-REPORT_HOUR_UTC = 1
+REPORT_HOUR = 9  # the daily report goes out from 09:00 Israel time
 MIN_ORDER_SHARES = D(5)  # Polymarket's minimum order size; fewer shares cannot be sold and wait for settlement
 LATE_FILL_CHECKS = 4  # wallet checks, LATE_FILL_SECONDS apart, after an order that reported no fill
 LATE_FILL_SECONDS = 2
@@ -57,12 +57,17 @@ OUTAGE_ALERT_SECONDS = 60
 OUTAGE_REMINDER_SECONDS = 300
 
 
+def tp_exit_type(price):
+    """The exit type of a filled sell order, from the price it rested at."""
+    return {rules.TP_PRICE_HIGH_ENTRY: 'TP_945', rules.HOLD_SELL_PRICE: 'TP_98'}.get(price, 'TP_95')
+
+
 def fee(shares, price, rate):
     return shares * rate * price * (1 - price)
 
 
 EXIT_LABELS = {
-    'TP_95': '🎯 Take profit', 'TP_945': '🎯 Take profit', 'SL_WINDOW': '🛡️ Stop loss',
+    'TP_95': '🎯 Take profit', 'TP_945': '🎯 Take profit', 'TP_98': '🎯 Take profit', 'SL_WINDOW': '🛡️ Stop loss',
     'SETTLEMENT_WIN': '🏁 Settled: won', 'SETTLEMENT_LOSS': '🏁 Settled: lost', 'MANUAL': '🚪 Manual sell',
 }
 
@@ -390,14 +395,14 @@ class Trader:
     def finish(self, position, exit_type, price, proceeds, exit_fee, status=None):
         pnl = (D(position['realized_usdc']) + proceeds - exit_fee - D(position['entry_fee_usdc'])
                - D(position['usdc_invested']))
-        final = status or {'TP_95': 'TP_FILLED', 'TP_945': 'TP_FILLED', 'SL_WINDOW': 'SL_FILLED',
+        final = status or {'TP_95': 'TP_FILLED', 'TP_945': 'TP_FILLED', 'TP_98': 'TP_FILLED', 'SL_WINDOW': 'SL_FILLED',
                            'MANUAL': 'MANUAL_SOLD'}.get(exit_type, 'CLOSED')
         self.store.close_position(position['position_id'], final, exit_type, price, pnl, self.clock())
         self.notify.send(sold_message(position, exit_type, price, proceeds + D(position['realized_usdc']), pnl,
                                       self.clock()))
 
     def cycle_positions(self):
-        positions = self.store.positions('OPEN')
+        positions = self.store.positions('OPEN', 'HOLD_SETTLEMENT')
         if not positions:
             return
         books = self.broker.books([p['token_id'] for p in positions])
@@ -410,10 +415,12 @@ class Trader:
                 logger.warning('Position %s not checked (%s)', position['position_id'], type(exc).__name__)
 
     def watch(self, position, book):
+        holding = position['status'] == 'HOLD_SETTLEMENT'
+        place = self.place_hold_sell if holding else self.place_take_profit
         if position['tp_order_id'] is None:
             if self.clock() < self.tp_retry_at.get(position['position_id'], 0):
                 return
-            self.place_take_profit(position, book.tick if book else None)
+            place(position, book.tick if book else None)
             return
         shares = D(position['shares'])
         now = self.clock()
@@ -436,22 +443,57 @@ class Trader:
                 else:
                     self.gone_seen.discard(position['position_id'])
                     self.store.update_position(position['position_id'], tp_order_id=None)
-                    self.place_take_profit(self.store.position(position['position_id']), book.tick if book else None)
+                    place(self.store.position(position['position_id']), book.tick if book else None)
                 return
-        if book is None:
-            return
+        if holding or book is None:
+            return  # a held position only waits for its sell order or the result
         entry = D(position['entry_price'])
         if rules.stop_loss_due(book, entry):
             self.stop_loss(position, book)
         elif rules.settlement_hold_due(book, self.clock() - position['entry_ts']):
-            if self.broker.cancel(position['tp_order_id']):
-                self.store.update_position(position['position_id'], status='HOLD_SETTLEMENT')
-                self.notify.send(f'⏳ Holding to settlement: {html.escape(position["title"] or "")} U{position["line"]:g} '
-                                 f'(bid {book.best_bid * 100:.1f}¢)')
+            self.start_hold(position, book)
+
+    def start_hold(self, position, book):
+        """After the hour with a high bid: swap the 95¢ sell order for one at 98¢ and hold up to that price."""
+        pid = position['position_id']
+        if not self.broker.cancel(position['tp_order_id']):
+            return
+        _, matched = self.broker.order(position['tp_order_id'])
+        if matched and matched > 0:  # The 95¢ order filled partly before it was cancelled.
+            position = self.bank(position, matched, matched * D(position['tp_target_price']), D(0))
+        self.store.update_position(pid, status='HOLD_SETTLEMENT', tp_order_id=None)
+        position = self.store.position(pid)
+        self.notify.send(f'⏳ Holding: {html.escape(position["title"] or "")} U{position["line"]:g} '
+                         f'(bid {book.best_bid * 100:.1f}¢). Selling at {rules.HOLD_SELL_PRICE * 100:.0f}¢ at the latest.')
+        self.place_hold_sell(position, book.tick)
+
+    def place_hold_sell(self, position, tick=None):
+        """Rest a sell at HOLD_SELL_PRICE for a held position; a market already at or above it sells at once."""
+        pid, shares = position['position_id'], D(position['shares'])
+        if shares < MIN_ORDER_SHARES:
+            return  # dust cannot be sold: it waits for the result
+        if tick is None:
+            book = self.broker.books([position['token_id']]).get(position['token_id'])
+            tick = book.tick if book else D('0.01')
+        try:
+            order_id, placed = self.broker.sell_post_only(position['token_id'], shares, rules.HOLD_SELL_PRICE, tick)
+        except OrderRejected as exc:
+            if exc.code != 'post_only_would_cross':
+                self.tp_retry_at[pid] = self.clock() + TP_RETRY_SECONDS
+                logger.warning('Hold sell for %s not placed: %s', pid, exc.reason or exc.code)
+                self.notify.send(f'🛑 Sell order at {rules.HOLD_SELL_PRICE * 100:.0f}¢ not placed for '
+                                 f'{html.escape(position["title"] or "")}: {html.escape(exc.reason or str(exc.code))}. '
+                                 'The shares are held to settlement meanwhile.', key=('hold', pid), every=3600)
+                return
+            fill = self.broker.sell_fak(position['token_id'], shares, rules.HOLD_SELL_PRICE, tick)
+            if fill.shares > 0:
+                self.sold(position, fill, 'TP_98', taker=True)
+            return
+        self.store.update_position(pid, tp_order_id=order_id, tp_target_price=placed)
 
     def take_profit_filled(self, position):
         price, shares = D(position['tp_target_price']), D(position['shares'])
-        self.finish(position, 'TP_945' if price == rules.TP_PRICE_HIGH_ENTRY else 'TP_95', price, shares * price, D(0))
+        self.finish(position, tp_exit_type(price), price, shares * price, D(0))
 
     def stop_loss(self, position, book):
         self.exit_at_market(position, book, 'SL_WINDOW', rules.stop_loss_sell_price(book, D(position['entry_price'])))
@@ -472,14 +514,13 @@ class Trader:
             position = self.bank(position, matched, matched * D(position['tp_target_price']), D(0))
         remaining = D(position['shares'])
         if remaining <= 0:
-            self.finish(position, 'TP_95', D(position['tp_target_price']), D(0), D(0))
+            self.finish(position, tp_exit_type(D(position['tp_target_price'])), D(position['tp_target_price']), D(0), D(0))
             return True
         if remaining < MIN_ORDER_SHARES:
             self.park_dust(position)
             return True
         fill = self.broker.sell_fak(position['token_id'], remaining, floor, book.tick)
-        if position['status'] == 'OPEN':
-            self.store.update_position(position['position_id'], tp_order_id=None)  # Re-armed next cycle if still open.
+        self.store.update_position(position['position_id'], tp_order_id=None)  # Re-armed next cycle if still open or held.
         if fill.shares <= 0:
             logger.warning('%s sell for %s found no buyer', exit_type, position['position_id'])
             return True
@@ -569,7 +610,7 @@ class Trader:
         if position['status'] not in ('OPEN', 'HOLD_SETTLEMENT'):
             return
         shares = D(position['shares'])
-        if position['tp_order_id'] and position['status'] == 'OPEN' and not self.broker.cancel(position['tp_order_id']):
+        if position['tp_order_id'] and not self.broker.cancel(position['tp_order_id']):
             logger.warning('Take-profit order of %s could not be cancelled at settlement', position['position_id'])
             self.notify.send(f'⚠️ The sell order of {html.escape(position["title"] or "")} U{position["line"]:g} could not '
                              'be confirmed cancelled after the market resolved. Check it on Polymarket.',
@@ -577,17 +618,15 @@ class Trader:
         won = outcome == 'WON'
         self.finish(position, 'SETTLEMENT_WIN' if won else 'SETTLEMENT_LOSS', D(1) if won else D(0),
                     shares if won else D(0), D(0), status='SETTLED_WIN' if won else 'SETTLED_LOSS')
-        if won:
-            self.notify.send('💰 Winning shares are settled on Polymarket; redeem them there (automatic redeem is not built yet).',
-                             key='redeem', every=3600)
 
     # ---- daily report ---------------------------------------------------------------------------------------
     def daily_report(self, now=None):
-        """Once a day after 01:00 UTC: yesterday (Israel date) plus the last 7 days. No positions, no report."""
+        """Once a day from 09:00 Israel time: yesterday (Israel date) plus the last 7 days. No positions, no report."""
         now = datetime.now(timezone.utc) if now is None else now
-        if now.hour < REPORT_HOUR_UTC:
+        local = now.astimezone(ZONE)
+        if local.hour < REPORT_HOUR:
             return False
-        day = now.astimezone(ZONE).date() - timedelta(days=1)
+        day = local.date() - timedelta(days=1)
         if self.store.report_sent(day.isoformat()) or self.clock() < self.report_retry_at:
             return False
         self.report_retry_at = self.clock() + REPORT_RETRY_SECONDS
@@ -690,6 +729,7 @@ def main():
         logging.getLogger().addHandler(ErrorAlertHandler(notifier))
         menu = Menu(notifier, trader.settings, store, os.getenv('UNDER_TELEGRAM_CHAT_ID', '').strip(), trader=trader, health=health)
         if menu.enabled:
+            menu.register_commands()
             menu.start_listener(httpx.Client())
         else:
             logger.warning('Telegram menu disabled: set UNDER_TELEGRAM_BOT_TOKEN and a numeric UNDER_TELEGRAM_CHAT_ID')

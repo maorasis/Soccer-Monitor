@@ -100,10 +100,65 @@ class BotFeatureTests(unittest.TestCase):
         callback = self.callback("live_markets:0")
         asyncio.run(bot_ui.cb_live_markets(callback))
         text = callback.message.edit_text.await_args.args[0]
-        self.assertIn("Ask: 80¢ · Current limit: 81¢", text)
+        self.assertIn("Ask: 80¢", text)
         self.assertNotIn("No ask", text)
         self.assertIn("Fetched:", text)
         bot_ui.market_fetcher.assert_awaited_once()
+
+    def test_live_view_shows_match_minute_and_a_clean_title_without_the_limit(self):
+        market = UnderMarket("Premier League", 5.5, "Arsenal vs. Chelsea - More Markets", "slug", "1-0", "c1", elapsed="67:12")
+        bot_ui.market_fetcher = AsyncMock(return_value={"at": NOW, "markets": [(market, .80)]})
+        callback = self.callback("live_markets:0")
+        asyncio.run(bot_ui.cb_live_markets(callback))
+        text = callback.message.edit_text.await_args.args[0]
+        self.assertIn("Arsenal vs. Chelsea\n", text)
+        self.assertNotIn("More Markets", text)
+        self.assertIn("Ask: 80¢ · Score: 1-0 · ⏱ 67:12", text)
+        self.assertNotIn("limit:", text)
+        quiet = UnderMarket("Premier League", 5.5, "Roma vs. Lazio", "slug2", "", "c2")
+        bot_ui.market_fetcher = AsyncMock(return_value={"at": NOW, "markets": [(quiet, .80)]})
+        asyncio.run(bot_ui.cb_live_markets(callback))
+        self.assertNotIn("⏱", callback.message.edit_text.await_args.args[0])
+
+    def test_live_view_has_a_refresh_button_that_reloads_the_same_page(self):
+        rows = [(UnderMarket("Premier League", 5.5, f"Team {n} vs. Other {n}", f"s{n}", "", f"c{n}"), .70) for n in range(8)]
+        bot_ui.market_fetcher = AsyncMock(return_value={"at": NOW, "markets": rows})
+        callback = self.callback("live_markets:1")
+        asyncio.run(bot_ui.cb_live_markets(callback))
+        kb = callback.message.edit_text.await_args.kwargs["reply_markup"]
+        buttons = [button for row in kb.inline_keyboard for button in row]
+        self.assertIn(("🔄 Refresh", "live_markets:1"), [(b.text, b.callback_data) for b in buttons])
+        # A refresh that changes nothing makes Telegram refuse the edit; that is not an error.
+        callback.message.edit_text.side_effect = TelegramBadRequest(method=None, message="message is not modified")
+        asyncio.run(bot_ui.cb_live_markets(callback))
+        callback.message.edit_text.side_effect = TelegramBadRequest(method=None, message="message to edit not found")
+        with self.assertRaises(TelegramBadRequest):
+            asyncio.run(bot_ui.cb_live_markets(callback))
+        fetch_error = AsyncMock(side_effect=OSError("offline"))
+        bot_ui.market_fetcher = fetch_error
+        callback.message.edit_text.side_effect = None
+        asyncio.run(bot_ui.cb_live_markets(callback))
+        failed_kb = callback.message.edit_text.await_args.kwargs["reply_markup"]
+        self.assertIn("🔄 Refresh", [b.text for row in failed_kb.inline_keyboard for b in row])
+
+    def test_cooldown_quick_buttons_save_a_value_in_one_tap(self):
+        callback = self.callback("edit_alert_cooldown")
+        asyncio.run(bot_ui.cb_edit_alert_cooldown(callback, AsyncMock()))
+        kb = callback.message.edit_text.await_args.kwargs["reply_markup"]
+        self.assertEqual([(b.text, b.callback_data) for b in kb.inline_keyboard[0]],
+                         [("5 min", "set_cooldown:5"), ("10 min", "set_cooldown:10"),
+                          ("✅ 15 min", "set_cooldown:15"), ("20 min", "set_cooldown:20")])
+        state = AsyncMock()
+        callback = self.callback("set_cooldown:10")
+        asyncio.run(bot_ui.cb_set_cooldown(callback, state))
+        self.assertEqual(RuntimeConfig(self.path).alert_cooldown_minutes, 10)
+        state.clear.assert_awaited_once()
+        self.assertIn("10-minute", callback.message.edit_text.await_args.args[0])
+        # A value outside 5-20 (a stale or forged button) is refused and changes nothing.
+        callback = self.callback("set_cooldown:30")
+        asyncio.run(bot_ui.cb_set_cooldown(callback, state))
+        self.assertEqual(self.config.alert_cooldown_minutes, 10)
+        self.assertTrue(callback.answer.await_args.kwargs["show_alert"])
 
     def test_live_view_only_shows_enabled_leagues_at_or_below_each_limit(self):
         self.config.active_leagues = ["Premier League"]
@@ -147,8 +202,10 @@ class BotFeatureTests(unittest.TestCase):
     def test_cooldown_setting_and_rearm_callback(self):
         state = AsyncMock()
         message = SimpleNamespace(text="1", answer=AsyncMock())
-        asyncio.run(bot_ui.process_alert_cooldown(message, state))
-        self.assertEqual(self.config.alert_cooldown_minutes, 15)
+        for bad in ("1", "4", "21", "1440"):
+            message.text = bad
+            asyncio.run(bot_ui.process_alert_cooldown(message, state))
+            self.assertEqual(self.config.alert_cooldown_minutes, 15)
         state.clear.assert_not_awaited()
 
         message.text = "20"

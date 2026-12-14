@@ -658,6 +658,27 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("later WON", text)
         self.assertIn("later LOST", text)
 
+    def test_the_last_seven_days_are_summed_up_apart_from_the_older_sales(self):
+        day = 24 * 3600
+        self.stop("recent-lost", 0.85, 100, 50.0, at=NOW - 2 * day)   # result -$35, the stop saved $50
+        self.stop("recent-open", 0.85, 100, 60.0, at=NOW - 1 * day)   # result -$25, no result yet
+        self.stop("old-won", 0.85, 100, 55.0, at=NOW - 9 * day)       # outside the week, would have cost $45
+        self.db.executemany("INSERT INTO alert_log VALUES (?, ?, ?)",
+                            [("recent-lost", NOW - 3 * day, "lost"), ("old-won", NOW - 10 * day, "won")])
+        text = auto_sell.stop_history_text(self.db, now=NOW)
+        self.assertIn("📅 Last 7 days: 2 sales · result −$60.00 · net effect of stopping +$50.00", text)
+        self.assertIn("3 sales", text)                      # the all-time lines still cover everything
+        self.assertIn("Net effect of stopping: +$5.00", text)
+
+    def test_a_week_without_sales_says_so_and_a_week_without_results_leaves_out_the_net(self):
+        day = 24 * 3600
+        self.stop("old", 0.85, 100, 50.0, at=NOW - 20 * day)
+        self.assertIn("📅 Last 7 days: no stop-loss sale", auto_sell.stop_history_text(self.db, now=NOW))
+        self.stop("fresh-open", 0.85, 100, 60.0, at=NOW - day)
+        text = auto_sell.stop_history_text(self.db, now=NOW)
+        self.assertIn("📅 Last 7 days: 1 sale · result −$25.00\n", text + "\n")
+        self.assertNotIn("Last 7 days: 1 sale · result −$25.00 · net", text)
+
     def test_unresolved_only_says_there_is_nothing_to_compare(self):
         self.stop("open-1", 0.85, 100, 52.0, estimated=1)
         text = auto_sell.stop_history_text(self.db)

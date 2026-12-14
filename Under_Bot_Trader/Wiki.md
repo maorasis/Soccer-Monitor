@@ -1,6 +1,6 @@
 # 🤖 Under Bot Trader
 
-Trades live soccer **Under** markets on Polymarket automatically: buys a dip, rests a sell at 95¢, cuts the loss in a protected window, otherwise holds to settlement.
+Trades live soccer **Under** markets on Polymarket automatically: buys a dip, rests a sell at 95¢, cuts the loss in a protected window, otherwise holds, selling at 98¢ at the latest.
 
 - 💸 **Places real orders** with real money, **$100 per trade by default** ([changeable](#-control-panel)). There is **no dry-run mode**: with credentials in `.env`, it trades.
 - 📣 It trades the alerts of the [⚽ soccer bot](https://github.com/maorasis/Soccer-Monitor/blob/main/soccer_monitor/wiki/Home.md). That bot does not trade.
@@ -92,12 +92,12 @@ Then it **cancels the take-profit and waits for the cancel to be confirmed**, an
 
 - 🧊 A bid **below** 35% of entry is **not sold**: the loss is already large and prices tend to recover. It waits.
 
-**4. ⏳ Settlement hold:** 60 minutes after entry, if the best bid is **85¢ or more**, the take-profit is cancelled and the shares are held to the end of the match (pays $1.00). Below 85¢ the sell stays at 95¢.
+**4. ⏳ Settlement hold:** 60 minutes after entry, if the best bid is **85¢ or more**, the 95¢ sell is cancelled and a **sell at 98¢** rests instead, so the shares are held for up to 98¢ and not to the end of the match. If the market is already at 98¢ or more, it sells at once. A refused 98¢ order is retried every 30 s (the shares are held meanwhile); if the match resolves first, the order is cancelled and the result is booked. Below 85¢ the sell stays at 95¢.
 
 **5. 🏁 Resolution:** each open position is looked up on Polymarket every 3 minutes. The result is booked and the slot freed.
 
 - 🧩 **Dust:** fewer than **5 shares** (Polymarket's minimum order) cannot be sold. After a partial take-profit fill or partial stop-loss sale leaves fewer, the rest is held to settlement (`HOLD_SETTLEMENT`) with a message; no sell is attempted.
-- 💰 **Redeeming winnings is not automated.** Redeem winning shares on Polymarket. The bot tells you when a win settles.
+- 💰 **Redeeming winnings is not automated.** Redeem winning shares on Polymarket yourself; the bot sends no message about it.
 
 **6. 🧾 Safety net (once a minute):**
 
@@ -110,7 +110,7 @@ Then it **cancels the take-profit and waits for the cancel to be confirmed**, an
 
 ## 🚀 Control panel
 
-Send `/menu` (or `/start`) to the bot. Only the configured chat can use it. One message with buttons, edited as you navigate.
+Send `/menu` (or `/start`) to the bot. Only the configured chat can use it. One message with buttons, edited as you navigate. At startup the bot registers its commands (`/menu`, `/cancel`) with Telegram, so the **/** button next to the text box lists them, as in the soccer bot.
 
 | Button | What it does |
 | --- | --- |
@@ -192,7 +192,7 @@ It also shows when the soccer bot last logged an alert, open positions, failed c
 
 ## 📅 Daily report
 
-Sent automatically after **01:00 UTC** (03:00–04:00 Israel time) for the previous Israel day, and on demand from the menu. No positions that day, no report.
+Sent automatically from **09:00 Israel time** for the previous Israel day, and on demand from the menu. No positions that day, no report.
 
 ```text
 📅 Under Trader report · Thu 10 Dec
@@ -203,7 +203,7 @@ Sent automatically after **01:00 UTC** (03:00–04:00 Israel time) for the previ
 21:14 U6.5 @ 88¢ → 🛡️ −$51.20 · stop 39¢ (+30 min)
 22:14 U7.5 @ 86¢ → ⏳
 
-💵 Net −$38.80 · 1 won · 1 lost · 1 pending
+1 won · 1 lost · 1 pending
 ━━━━━━━━━━━━━━━━
 📆 Last 7 days
 Fri 04 Dec · no trades
@@ -230,7 +230,7 @@ Thu 10 Dec · 3 trades · 1✅ 1❌ 1⏳ · −$38.80
 | --- | --- |
 | 🟢 **Bought** | A buy filled: league, match, line, alert price vs filled price and difference, shares, cost and estimated fee, the sell order's price, seconds from the alert |
 | ✅ / 🔻 **Sold** | A position ended (🎯 take profit, 🛡️ stop loss, 🏁 settled): bought price → sold price, money in and out, **net** result, minutes held |
-| ⏳ Holding to settlement | The 60-minute hold started |
+| ⏳ Holding | The 60-minute hold started: a sell at 98¢ now rests |
 | ⚠️ / 🛑 Problems | Entry rejected, sell order not placed, low USDC, an entry never confirmed, a sell order that could not be cancelled at settlement, any ERROR in the log (once per 15 min per place in the code) |
 | 🛑 / ✅ Outage | Cycles failing for 60 s (reminder every 5 min), then "working again" |
 | 🛑 Credentials refused | Polymarket answered HTTP 401/403: **new trades are paused** (open positions are still watched). Fix the credentials, then Resume in the menu |

@@ -33,6 +33,7 @@ class FakeBroker:
         self.next_id = 0
         self.reads = Counter()
         self.cancel_ok = True
+        self.reject_next_tp = False
 
     def books(self, tokens):
         self.reads['books'] += 1
@@ -62,6 +63,9 @@ class FakeBroker:
 
     def sell_post_only(self, token, shares, price, tick):
         self.calls.append(('tp', token, shares, price))
+        if self.reject_next_tp:
+            self.reject_next_tp = False
+            raise OrderRejected('refused', 'invalid_order')
         if self.cross:
             raise OrderRejected('crosses', 'post_only_would_cross')
         self.next_id += 1
@@ -219,15 +223,82 @@ class TraderTests(unittest.TestCase):
         self.trader.cycle_positions()
         self.assertEqual([c[0] for c in self.broker.calls], ['buy', 'tp'])
 
-    def test_after_an_hour_with_a_high_bid_the_position_is_held_to_settlement(self):
+    def test_after_an_hour_with_a_high_bid_the_position_is_held_up_to_98_not_to_the_end(self):
         self.alert(5.5, 0.84)
         self.broker.book['tok5.5'] = make_book(0.90, 0.92)
         self.now += 3600
         self.trader.cycle_positions()
-        self.assertEqual(self.broker.calls[-1][0], 'cancel')
-        self.assertEqual(self.store.positions('HOLD_SETTLEMENT')[0]['position_id'], self.store.db.execute('SELECT position_id FROM positions').fetchone()[0])
-        self.trader.cycle_positions()  # nothing more to do until it resolves
+        self.assertEqual([c[0] for c in self.broker.calls][-2:], ['cancel', 'tp'])
+        self.assertEqual(self.broker.calls[-1][3], D('0.980'))  # the new sell order rests at 98c
+        held = self.store.positions('HOLD_SETTLEMENT')[0]
+        self.assertEqual(held['position_id'], self.store.db.execute('SELECT position_id FROM positions').fetchone()[0])
+        self.assertEqual(D(held['tp_target_price']), D('0.98'))
+        self.assertTrue(held['tp_order_id'])
+        self.assertTrue(any('98¢ at the latest' in n for n in self.notes.sent))
+        self.trader.cycle_positions()  # the order rests: nothing more to do until it fills or the market resolves
         self.assertEqual([c[0] for c in self.broker.calls].count('cancel'), 1)
+        self.assertEqual([c[0] for c in self.broker.calls].count('tp'), 2)
+
+    def test_the_98_sell_order_filling_closes_the_held_position_as_a_take_profit(self):
+        self.alert(5.5, 0.84)
+        self.broker.book['tok5.5'] = make_book(0.90, 0.92)
+        self.now += 3600
+        self.trader.cycle_positions()
+        order_id = self.store.positions('HOLD_SETTLEMENT')[0]['tp_order_id']
+        shares = D(self.store.positions('HOLD_SETTLEMENT')[0]['shares'])
+        self.broker.orders[order_id] = ('MATCHED', shares)
+        self.now += 11
+        self.trader.cycle_positions()
+        row = self.store.db.execute('SELECT * FROM trades_log').fetchone()
+        self.assertEqual(row['exit_type'], 'TP_98')
+        self.assertEqual(D(row['exit_price']), D('0.98'))
+        self.assertEqual(self.store.positions('HOLD_SETTLEMENT'), [])
+        self.assertEqual(self.store.open_count(), 0)
+
+    def test_a_market_already_at_98_sells_at_once_when_the_hold_starts(self):
+        self.alert(5.5, 0.84)
+        self.broker.book['tok5.5'] = make_book(0.98, 0.99)
+        self.broker.cross = True
+        self.now += 3600
+        self.trader.cycle_positions()
+        self.assertEqual(self.store.db.execute('SELECT exit_type FROM trades_log').fetchone()[0], 'TP_98')
+        self.assertEqual(self.broker.calls[-1][0], 'sell')
+
+    def test_a_refused_98_order_keeps_holding_and_retries_later(self):
+        self.alert(5.5, 0.84)
+        self.broker.book['tok5.5'] = make_book(0.90, 0.92)
+        self.now += 3600
+        self.broker.reject_next_tp = True
+        self.trader.cycle_positions()
+        held = self.store.positions('HOLD_SETTLEMENT')[0]
+        self.assertIsNone(held['tp_order_id'])
+        self.assertTrue(any('not placed' in n for n in self.notes.sent))
+        self.trader.cycle_positions()
+        self.assertEqual([c[0] for c in self.broker.calls].count('tp'), 2, 'not retried before the back-off')
+        self.now += 31
+        self.trader.cycle_positions()
+        self.assertTrue(self.store.positions('HOLD_SETTLEMENT')[0]['tp_order_id'])
+
+    def test_a_won_settlement_sends_no_redeem_reminder(self):
+        self.alert(5.5, 0.84)
+        self.broker.book['tok5.5'] = make_book(0.90, 0.92)
+        self.now += 3600
+        self.trader.cycle_positions()
+        self.broker.outcomes['tok5.5'] = 'WON'
+        self.trader.reconcile()
+        self.assertEqual(self.store.db.execute('SELECT exit_type FROM trades_log').fetchone()[0], 'SETTLEMENT_WIN')
+        self.assertFalse(any('redeem' in n.lower() or 'settled on Polymarket' in n for n in self.notes.sent))
+
+    def test_resolution_cancels_the_98_order_of_a_held_position(self):
+        self.alert(5.5, 0.84)
+        self.broker.book['tok5.5'] = make_book(0.90, 0.92)
+        self.now += 3600
+        self.trader.cycle_positions()
+        order_id = self.store.positions('HOLD_SETTLEMENT')[0]['tp_order_id']
+        self.broker.outcomes['tok5.5'] = 'WON'
+        self.trader.reconcile()
+        self.assertIn(('cancel', order_id), self.broker.calls)
+        self.assertEqual(self.store.db.execute('SELECT exit_type FROM trades_log').fetchone()[0], 'SETTLEMENT_WIN')
 
     def test_resolution_books_the_final_result_and_frees_the_slot(self):
         self.alert(5.5, 0.84)
@@ -444,16 +515,16 @@ class TraderTests(unittest.TestCase):
         self.assertIn('Net −$', self.notes.sent[-1])
 
     # ---- daily report ---------------------------------------------------------------------------------
-    def test_daily_report_is_sent_once_after_one_utc_for_the_previous_israel_day(self):
+    def test_daily_report_is_sent_once_from_nine_israel_time_for_the_previous_israel_day(self):
         from datetime import datetime, timezone
         self.alert(5.5, 0.84)
         self.broker.orders['tp1'] = ('MATCHED', D('119.05'))
         self.trader.cycle_positions()
         entered = datetime.fromtimestamp(NOW, timezone.utc)
-        after = datetime.fromtimestamp(NOW + 86400, timezone.utc).replace(hour=1, minute=30)
-        before = after.replace(hour=0, minute=30)
-        self.assertFalse(self.trader.daily_report(before))
-        self.assertTrue(self.trader.daily_report(after))
+        after = datetime.fromtimestamp(NOW + 86400, timezone.utc).replace(hour=7, minute=30)  # 09:30 in Israel (winter)
+        for early in (after.replace(hour=0, minute=30), after.replace(hour=6, minute=59)):  # 02:30 and 08:59 in Israel
+            self.assertFalse(self.trader.daily_report(early), 'not before 09:00 Israel time')
+        self.assertTrue(self.trader.daily_report(after.replace(hour=7, minute=0)))
         self.assertIn('Under Trader report', self.notes.sent[-1])
         self.assertFalse(self.trader.daily_report(after), 'only once a day')
 
@@ -673,7 +744,7 @@ class TraderTests(unittest.TestCase):
         self.alert(5.5, 0.84)
         self.broker.orders['tp1'] = ('MATCHED', D('119.05'))
         self.trader.cycle_positions()
-        after = datetime.fromtimestamp(NOW + 86400, timezone.utc).replace(hour=1, minute=30)
+        after = datetime.fromtimestamp(NOW + 86400, timezone.utc).replace(hour=7, minute=30)
         self.notes.ok = False
         self.assertFalse(self.trader.daily_report(after))
         self.notes.ok = True

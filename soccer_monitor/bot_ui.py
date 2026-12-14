@@ -23,7 +23,7 @@ from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramBadRequest
 
-from auto_sell import mask_wallet, stop_history_text
+from auto_sell import DWELL_SECONDS, mask_wallet, stop_history_text
 from config_manager import (
     RuntimeConfig,
     MAX_ALERT_COOLDOWN_MINUTES,
@@ -204,10 +204,9 @@ async def cb_menu_close(callback: CallbackQuery, state: FSMContext):
 async def cb_menu_status(callback: CallbackQuery):
     active_cnt = len(config.active_leagues)
     text = f"📊 *Status*\n\nActive Leagues: {active_cnt}\n"
-    defaults = ", ".join(f"Under {line}: {price * 100:g}¢" for line, price in UNDER_DEFAULT_THRESHOLDS.items())
     hours = f"{config.monitor_start}–{config.monitor_end}"
     report = "on" if config.daily_report_enabled else "off"
-    text += (f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}\nDefault limits: {defaults}\n"
+    text += (f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}\n"
              f"Daily report: {report}")
     if health is not None:
         # Recorded from calls the daemon already makes; opening this menu probes nothing.
@@ -400,7 +399,7 @@ def auto_sell_text() -> str:
     else:
         lines += [f"Status: <b>{auto_seller.status()}</b>", f"Wallet: <code>{mask_wallet(auto_seller.wallet)}</code>", ""]
     lines += [f"💸 Sells your <b>real shares</b> if the bid drops <b>{percent}%</b> below your entry price.",
-              "⏱ It waits 5 seconds first, so a quick dip does not trigger a sale.",
+              f"⏱ It waits {DWELL_SECONDS} seconds first, so a quick dip does not trigger a sale.",
               "⚽ Soccer Under markets only, in your selling wallet.",
               f"✏️ You can set the percent from {MIN_STOP_LOSS_PERCENT:g} to {MAX_STOP_LOSS_PERCENT:g}."]
     return "\n".join(lines)

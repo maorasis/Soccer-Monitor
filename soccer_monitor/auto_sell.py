@@ -8,7 +8,7 @@ is ever sold. It does nothing until config.auto_sell_enabled is switched on in t
 
 Guards, so a stale or thin book cannot fire a sale: the book must show both a bid and an ask, the spread must
 be at most 5c, the best bid must hold at least 20 shares (or the whole position, if smaller), and the trigger
-must hold without a break for DWELL_SECONDS (5 s): one read outside the range, or a book that is not a market,
+must hold without a break for DWELL_SECONDS (10 s): one read outside the range, or a book that is not a market,
 restarts the count. While a stop is counting down the book is read every second instead of every 3, and right
 before the sale a fresh book is read once more (the "last look"); if the price has come back, nothing is
 cancelled and nothing is sold. There is no price floor: a bid that has collapsed after a goal is sold like
@@ -50,7 +50,7 @@ logger = logging.getLogger("AutoSell")
 
 CYCLE_SECONDS = 3
 POSITIONS_REFRESH_SECONDS = 20
-DWELL_SECONDS = 5  # the trigger must hold without a break for this long (wall clock)
+DWELL_SECONDS = 10  # the trigger must hold without a break for this long (wall clock)
 ARMED_CYCLE_SECONDS = 1  # book read interval while a stop is counting down
 MAX_SPREAD = 0.05
 MIN_BID_SIZE = 20.0
@@ -473,7 +473,7 @@ class AutoSeller:
             self.announced_on = True  # once per time it goes on duty (after a restart or after it is switched on)
             watching = len(self.positions)
             await self.send_text(f"🛡️ <b>Auto stop loss is on</b> · watching {watching} position{'s' if watching != 1 else ''}"
-                                 f" · sells at {self.config.stop_loss_percent:g}% under the entry after 5 s")
+                                 f" · sells at {self.config.stop_loss_percent:g}% under the entry after {DWELL_SECONDS} s")
 
     async def check_stall(self) -> None:
         """Runs beside the loop: says so when the stop has stopped checking, and when it is back."""

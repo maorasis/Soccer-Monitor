@@ -378,6 +378,21 @@ def stats_lines(history: list[dict]) -> list[str]:
     ]
 
 
+MEDALS = ("🥇 ", "🥈 ", "🥉 ")
+
+
+def _line_medals(by_line: dict) -> dict:
+    """Medals for the best three Under lines by win rate (🥇 best); lines with the same rate share one.
+
+    No medals when only one line has results: there is nothing to rank.
+    """
+    if len(by_line) < 2:
+        return {}
+    rates = {line: sum(is_win(a) for a in group) / len(group) for line, group in by_line.items()}
+    ordered = sorted(set(rates.values()), reverse=True)
+    return {line: MEDALS[ordered.index(rate)] for line, rate in rates.items() if ordered.index(rate) < len(MEDALS)}
+
+
 def all_time_stats_text(db: sqlite3.Connection) -> str:
     """Win rate of every alert ever recorded, overall and per Under line.
 
@@ -397,8 +412,9 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
         return "📈 All-time statistics\n\nNo decided alerts yet."
     pending = len(markets) - len(decided)
     lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}"]
-    lines += [f"• U{line:g}: {_rate(group)}" for line, group in
-              _group(sorted(decided, key=lambda a: a["line"]), lambda a: a["line"]).items()]
+    by_line = _group(sorted(decided, key=lambda a: a["line"]), lambda a: a["line"])
+    medals = _line_medals(by_line)
+    lines += [f"• {medals.get(line, '')}U{line:g}: {_rate(group)}" for line, group in by_line.items()]
     by_league = _group(sorted(decided, key=lambda a: a["league"]), lambda a: a["league"])
     lines += ["", "🏆 By league"] + [f"• {league}: {_rate(group)}" for league, group in by_league.items()]
     priced = [a for a in decided if a["ask"] is not None]

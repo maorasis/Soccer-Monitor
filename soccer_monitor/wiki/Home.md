@@ -130,7 +130,7 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 ```
 
 - 💰 **The ¢ after the result:** Under won = 100¢ − ask, sale at 🎯 = 🎯 − ask, loss = −ask. There's no daily P&L total.
-- 📊 **Bottom of the report:** 7-day win rate overall, then each line and each alerted price range (<84¢ / 84–87¢ / 88¢+) on its own row.
+- 📊 **Bottom of the report:** 7-day win rate overall, then each Under line (🥇🥈🥉 on the three best win rates, same ties and rules as All-Time Statistics) and each alerted price range (<84¢ / 84–87¢ / 88¢+) on its own row.
 - ⚠️ Bids are checked every 10 s, so a very short spike can be missed.
 - 🔄 Results (WON / LOST) are looked up **every hour** for alerts of the last 30 days that have none yet, and again when **All-Time Statistics** is opened, so a finished match is not "pending" until the next report. The daily report still tries too.
 - 📴 Toggle it in Settings. While the report is off, alerts are still logged, but reports aren't sent later.

@@ -366,12 +366,13 @@ def stats_lines(history: list[dict]) -> list[str]:
         return []
     by_line = _group(sorted(decided, key=lambda a: a["line"]), lambda a: f"U{a['line']:g}")
     by_ask = _group(sorted(decided, key=lambda a: a["ask"]), lambda a: ASK_BUCKETS[_ask_bucket(a["ask"])][1])
+    medals = _line_medals(by_line)  # 🥇🥈🥉 for the three best Under lines, as in All-Time Statistics
     return [
         "",
         STATS_SEPARATOR,  # same ━ as the league headings, set apart from the match list
         f"📊 <b>Last {STATS_DAYS} days</b>",
         f"Wins: {_rate(decided)}",
-        *(f"• {line} {_rate(group)}" for line, group in by_line.items()),  # one row per line
+        *(f"• {medals.get(line, '')}{line} {_rate(group)}" for line, group in by_line.items()),  # one row per line
         "",
         f"💲 <b>Wins by alert price</b> ({STATS_DAYS} days)",
         *(f"• {html.escape(label)} {_rate(group)}" for label, group in by_ask.items()),

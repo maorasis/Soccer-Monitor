@@ -97,7 +97,6 @@ def get_main_menu_kb():
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def get_settings_menu_kb():
-    report = "On" if config.daily_report_enabled else "Off"
     # fair_value = "On" if config.fair_value_enabled else "Off"  # Fair Value is switched off (commented out).
     buttons = [
         [InlineKeyboardButton(text="📊 Status", callback_data="menu_status")],
@@ -105,7 +104,6 @@ def get_settings_menu_kb():
         [InlineKeyboardButton(text="❄️ Edit Cooldown", callback_data="edit_alert_cooldown")],
         [InlineKeyboardButton(text=f"🛡️ Auto Stop Loss · {'On' if config.auto_sell_enabled else 'Off'}",
                               callback_data="menu_auto_sell")],
-        [InlineKeyboardButton(text=f"🗓 Daily Report · {report}", callback_data="toggle_daily_report")],
         # [InlineKeyboardButton(text=f"📈 Fair Value · {fair_value}", callback_data="toggle_fair_value")],
         [InlineKeyboardButton(text="📈 All-Time Statistics", callback_data="all_time_stats")],
         [InlineKeyboardButton(text="🔎 Report Missing Alert", callback_data="report_market")],
@@ -205,9 +203,7 @@ async def cb_menu_status(callback: CallbackQuery):
     active_cnt = len(config.active_leagues)
     text = f"📊 *Status*\n\nActive Leagues: {active_cnt}\n"
     hours = f"{config.monitor_start}–{config.monitor_end}"
-    report = "on" if config.daily_report_enabled else "off"
-    text += (f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}\n"
-             f"Daily report: {report}")
+    text += f"Polling: every {POLL_INTERVAL_SECONDS} seconds, {hours}"
     if health is not None:
         # Recorded from calls the daemon already makes; opening this menu probes nothing.
         text += "\n\n🔌 *API Health*\n" + "\n".join(health.status_lines())
@@ -563,19 +559,6 @@ async def cb_test_notification(callback: CallbackQuery):
 #     await callback.message.edit_text("⚙️ Settings", reply_markup=get_settings_menu_kb())
 #     await callback.answer()
 
-
-@router.callback_query(F.data == "toggle_daily_report")
-async def cb_toggle_daily_report(callback: CallbackQuery):
-    """Switch the daily alert report on or off and persist the choice."""
-    enabled = not config.daily_report_enabled
-    if not config.set_daily_report(enabled):
-        await callback.answer("Could not save the setting. Try again.", show_alert=True)
-        return
-    await callback.message.edit_text("⚙️ Settings", reply_markup=get_settings_menu_kb())
-    if enabled:
-        await callback.answer("Daily report on. It is sent only on days with alerts.", show_alert=True)
-    else:
-        await callback.answer("Daily report off. Alerts are still recorded.", show_alert=True)
 
 @router.callback_query(F.data == "menu_thresholds")
 async def cb_menu_thresholds(callback: CallbackQuery):

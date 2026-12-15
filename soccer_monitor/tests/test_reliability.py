@@ -33,8 +33,9 @@ class AllTimeBreakdownTests(unittest.TestCase):
                        ("c", "La Liga", 6.5, .89, "lost", .93, 3), ("d", "La Liga", 6.5, .90, None, None, 4)])
         text = all_time_stats_text(db)
         self.assertIn("🏆 By league", text)
-        self.assertIn("• La Liga: 100% (1/1)", text)
-        self.assertIn("• Premier League: 50% (1/2)", text)
+        self.assertIn("• 🇪🇸 La Liga: 100% (1/1)", text)
+        self.assertIn("• 🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League: 50% (1/2)", text)
+        self.assertIn("Wins: 67% (2/3)\nWin = Under won or bid reached", text)  # the definition sits under the rate
         self.assertIn("💲 By alert price", text)
         self.assertIn("• <84¢: 100% (1/1)", text)
         self.assertIn("• 84–87¢: 0% (0/1)", text)

@@ -8,7 +8,8 @@
 # Same steps as ORACLE_RELOAD.md sections 3 and 4, plus checks so it can run unattended:
 #   - stops before any change if tracked files have local edits or the update is not a
 #     fast-forward;
-#   - soccer_monitor and sma_crossover_bot are always restarted on the new code;
+#   - soccer_monitor is always restarted on the new code. sma_crossover_bot is PAUSED until
+#     further notice: a deploy never starts, restarts or stops it (see SMA_SERVICE below);
 #   - reem_trading, if running, is restarted only when its own code changed, and needs no
 #     /pause: it gets SIGUSR1 ("restart for an upgrade"), finishes its cycle and exits
 #     without cancelling its open orders, which the new code keeps managing. It is stopped
@@ -32,7 +33,10 @@ set -euo pipefail
 REPO=${DEPLOY_REPO:-/home/ubuntu/soccer_monitor}   # overridable only for a local dry run
 CHECK=${DEPLOY_CHECK:-/home/ubuntu/deploy-check}
 SELF=${DEPLOY_SELF:-/home/ubuntu/bin/soccer-deploy}
-SERVICES=(soccer_monitor sma_crossover_bot)
+SERVICES=(soccer_monitor)
+# The SMA bot is paused by the owner until further notice: the deploy must never start,
+# restart or stop it. It is only listed here so its failure notice and unit file stay current.
+SMA_SERVICE=sma_crossover_bot
 REEM_SERVICE=reem_trading
 UNDER_SERVICE=under_trader
 # Files under Under_Bot_Trader/ that the running bot uses: changing only docs, tests or deploy files doesn't restart it.
@@ -85,7 +89,7 @@ stop_reem() {
 install_failure_notices() {
     sudo install -m 644 scripts/systemd/bot-failure-notify@.service /etc/systemd/system/
     local service
-    for service in "${SERVICES[@]}" "$REEM_SERVICE" "$UNDER_SERVICE"; do
+    for service in "${SERVICES[@]}" "$SMA_SERVICE" "$REEM_SERVICE" "$UNDER_SERVICE"; do
         [ -f "/etc/systemd/system/$service.service" ] || continue
         sudo install -D -m 644 scripts/systemd/notify-on-failure.conf "/etc/systemd/system/$service.service.d/notify-on-failure.conf"
     done
@@ -234,7 +238,7 @@ main() {
         sudo systemctl start "$UNDER_SERVICE"
     fi
     "$REPO/venv/bin/python" -m pip install -q -r requirements.txt \
-        || stop 4 "dependency install failed. Soccer and SMA left stopped (ORACLE_RELOAD.md section 6)."
+        || stop 4 "dependency install failed. Soccer left stopped (ORACLE_RELOAD.md section 6)."
     sudo install -m 644 soccer_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
     sudo systemctl daemon-reload
 
@@ -252,7 +256,7 @@ main() {
         echo "$service: $state"
         [ "$state" = active ] || failed=1
     done
-    journal=(-u soccer_monitor -u sma_crossover_bot)
+    journal=(-u soccer_monitor)
     [ "$reem" = 0 ] || journal+=(-u "$REEM_SERVICE")
     [ "$under" = 0 ] || journal+=(-u "$UNDER_SERVICE")
     sudo journalctl "${journal[@]}" --since "-3 min" --no-pager | tail -30

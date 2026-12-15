@@ -107,7 +107,6 @@ class RuntimeConfig:
         self.monitor_end = "23:00"
         self.monitor_timezone = MONITOR_TIMEZONE  # fixed: never loaded, saved or edited
         self.alert_cooldown_minutes = DEFAULT_ALERT_COOLDOWN_MINUTES
-        self.daily_report_enabled = True
         self.fair_value_enabled = True
         self.auto_sell_enabled = False  # real sells: off until it is switched on in the menu
         self.stop_loss_percent = DEFAULT_STOP_LOSS_PERCENT
@@ -128,9 +127,6 @@ class RuntimeConfig:
                 cooldown = data.get("alert_cooldown_minutes", DEFAULT_ALERT_COOLDOWN_MINUTES)
                 if type(cooldown) is int and MIN_ALERT_COOLDOWN_MINUTES <= cooldown <= MAX_ALERT_COOLDOWN_MINUTES:
                     self.alert_cooldown_minutes = cooldown
-                report = data.get("daily_report_enabled", True)
-                if type(report) is bool:
-                    self.daily_report_enabled = report
                 fair_value = data.get("fair_value_enabled", True)
                 if type(fair_value) is bool:
                     self.fair_value_enabled = fair_value
@@ -159,7 +155,6 @@ class RuntimeConfig:
             "active_leagues": self.active_leagues,
             "monitor_schedule": {"start": self.monitor_start, "end": self.monitor_end},
             "alert_cooldown_minutes": self.alert_cooldown_minutes,
-            "daily_report_enabled": self.daily_report_enabled,
             "fair_value_enabled": self.fair_value_enabled,
             "auto_sell_enabled": self.auto_sell_enabled,
             "stop_loss_percent": self.stop_loss_percent,
@@ -201,17 +196,6 @@ class RuntimeConfig:
         if self.save():
             return True
         self.alert_cooldown_minutes = previous
-        return False
-
-    def set_daily_report(self, enabled: bool) -> bool:
-        """Persist whether the daily alert report is sent; roll back if saving fails."""
-        if type(enabled) is not bool:
-            raise ValueError("Invalid daily report setting")
-        previous = self.daily_report_enabled
-        self.daily_report_enabled = enabled
-        if self.save():
-            return True
-        self.daily_report_enabled = previous
         return False
 
     def set_fair_value(self, enabled: bool) -> bool:

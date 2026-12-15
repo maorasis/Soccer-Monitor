@@ -37,6 +37,8 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 
+from config_manager import SUPPORTED_LEAGUES
+
 logger = logging.getLogger("DailyReport")
 
 CLOB_MARKET_URL = "https://clob.polymarket.com/markets/{}"
@@ -184,10 +186,8 @@ def report_due(config, db: sqlite3.Connection, now: datetime) -> date | None:
     """Return the day whose report should be sent now, or None.
 
     Only the previous local day is considered, from REPORT_TIME onward, so a report
-    switched off at that time is skipped rather than delivered days later.
+    missed at that time is skipped rather than delivered days later.
     """
-    if not config.daily_report_enabled:
-        return None
     local = now.astimezone(ZoneInfo(config.monitor_timezone))
     if local.time() < REPORT_TIME:
         return None
@@ -366,12 +366,13 @@ def stats_lines(history: list[dict]) -> list[str]:
         return []
     by_line = _group(sorted(decided, key=lambda a: a["line"]), lambda a: f"U{a['line']:g}")
     by_ask = _group(sorted(decided, key=lambda a: a["ask"]), lambda a: ASK_BUCKETS[_ask_bucket(a["ask"])][1])
+    medals = _line_medals(by_line)  # 🥇🥈🥉 for the three best Under lines, as in All-Time Statistics
     return [
         "",
         STATS_SEPARATOR,  # same ━ as the league headings, set apart from the match list
         f"📊 <b>Last {STATS_DAYS} days</b>",
         f"Wins: {_rate(decided)}",
-        *(f"• {line} {_rate(group)}" for line, group in by_line.items()),  # one row per line
+        *(f"• {medals.get(line, '')}{line} {_rate(group)}" for line, group in by_line.items()),  # one row per line
         "",
         f"💲 <b>Wins by alert price</b> ({STATS_DAYS} days)",
         *(f"• {html.escape(label)} {_rate(group)}" for label, group in by_ask.items()),
@@ -393,6 +394,12 @@ def _line_medals(by_line: dict) -> dict:
     return {line: MEDALS[ordered.index(rate)] for line, rate in rates.items() if ordered.index(rate) < len(MEDALS)}
 
 
+def _league_label(league: str) -> str:
+    """League name with its country flag, when the league is a known one."""
+    flag = SUPPORTED_LEAGUES.get(league, {}).get("flag", "")
+    return f"{flag} {league}" if flag else league
+
+
 def all_time_stats_text(db: sqlite3.Connection) -> str:
     """Win rate of every alert ever recorded, overall and per Under line.
 
@@ -411,17 +418,18 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     if not decided:
         return "📈 All-time statistics\n\nNo decided alerts yet."
     pending = len(markets) - len(decided)
-    lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}"]
+    lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}",
+             f"Win = Under won or bid reached {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢."]
     by_line = _group(sorted(decided, key=lambda a: a["line"]), lambda a: a["line"])
     medals = _line_medals(by_line)
     lines += [f"• {medals.get(line, '')}U{line:g}: {_rate(group)}" for line, group in by_line.items()]
     by_league = _group(sorted(decided, key=lambda a: a["league"]), lambda a: a["league"])
-    lines += ["", "🏆 By league"] + [f"• {league}: {_rate(group)}" for league, group in by_league.items()]
+    lines += ["", "🏆 By league"] + [f"• {_league_label(league)}: {_rate(group)}" for league, group in by_league.items()]
     priced = [a for a in decided if a["ask"] is not None]
     by_price = _group(sorted(priced, key=lambda a: a["ask"]), lambda a: ASK_BUCKETS[_ask_bucket(a["ask"])][1])
     lines += ["", "💲 By alert price"] + [f"• {label}: {_rate(group)}" for label, group in by_price.items()]
-    lines += ["", f"Win = Under won or bid reached {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢."]
     if pending:
+        lines.append("")
         lines.append(f"{pending} pending alert{'s' if pending != 1 else ''} not counted.")
     return "\n".join(lines)
 

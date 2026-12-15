@@ -49,7 +49,7 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now, with the score and match minute. 🔄 **Refresh** reloads the current page. Never sends alerts. |
-| ⚙️ **Settings** | 📊 Status (leagues, schedule, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line (🥇🥈🥉 for the three best win rates), per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+| ⚙️ **Settings** | 📊 Status (leagues, schedule, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line (🥇🥈🥉 for the three best win rates), per league (with its country flag) and per alert price, with the definition of a win under the overall rate; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
 
 ## 🛡️ Auto Stop Loss
 

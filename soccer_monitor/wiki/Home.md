@@ -49,7 +49,7 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now, with the score and match minute. 🔄 **Refresh** reloads the current page. Never sends alerts. |
-| ⚙️ **Settings** | 📊 Status (leagues, schedule, report on/off, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 🗓 Daily Report · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line (🥇🥈🥉 for the three best win rates), per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+| ⚙️ **Settings** | 📊 Status (leagues, schedule, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line (🥇🥈🥉 for the three best win rates), per league and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
 
 ## 🛡️ Auto Stop Loss
 
@@ -133,7 +133,6 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 - 📊 **Bottom of the report:** 7-day win rate overall, then each Under line (🥇🥈🥉 on the three best win rates, same ties and rules as All-Time Statistics) and each alerted price range (<84¢ / 84–87¢ / 88¢+) on its own row.
 - ⚠️ Bids are checked every 10 s, so a very short spike can be missed.
 - 🔄 Results (WON / LOST) are looked up **every hour** for alerts of the last 30 days that have none yet, and again when **All-Time Statistics** is opened, so a finished match is not "pending" until the next report. The daily report still tries too.
-- 📴 Toggle it in Settings. While the report is off, alerts are still logged, but reports aren't sent later.
 
 ## 🧰 Troubleshooting
 
@@ -167,7 +166,7 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 
 **💾 State**
 
-- `config_state.json`: leagues, limits, cooldown, schedule, report switch, auto-sell switch and stop percent. Saved atomically. Not reloaded if edited by hand.
+- `config_state.json`: leagues, limits, cooldown, schedule, auto-sell switch and stop percent. Saved atomically. Not reloaded if edited by hand.
 - `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, and the peak bid and **low bid** after it), `stop_sales` (every Auto Stop Loss sale), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.** The score is deliberately not stored: Polymarket updates it too slowly to be trusted.
 - `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and for the Auto Stop Loss `SOCCER_SELL_PRIVATE_KEY`, `SOCCER_SELL_WALLET_ADDRESS` (the key can sell everything in that wallet). 🔐 Never commit it.
 - ⚠️ No locking: **never run two daemons** with the same config or bot token.

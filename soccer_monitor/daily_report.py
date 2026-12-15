@@ -184,10 +184,8 @@ def report_due(config, db: sqlite3.Connection, now: datetime) -> date | None:
     """Return the day whose report should be sent now, or None.
 
     Only the previous local day is considered, from REPORT_TIME onward, so a report
-    switched off at that time is skipped rather than delivered days later.
+    missed at that time is skipped rather than delivered days later.
     """
-    if not config.daily_report_enabled:
-        return None
     local = now.astimezone(ZoneInfo(config.monitor_timezone))
     if local.time() < REPORT_TIME:
         return None

@@ -73,13 +73,6 @@ class DailyReportTests(unittest.TestCase):
         # Two days later only the previous day is considered, and it had no alerts.
         self.assertIsNone(report_due(self.config, self.db, AT_REPORT + timedelta(days=1)))
 
-    def test_disabled_report_is_not_sent(self):
-        self.record_day()
-        self.config.set_daily_report(False)
-        sender = AsyncMock(return_value=True)
-        self.assertFalse(asyncio.run(send_due_report(OutcomeAPI({}), self.config, self.db, sender, AT_REPORT)))
-        sender.assert_not_awaited()
-
     def test_report_counts_outcomes_and_is_sent_once(self):
         api = self.record_day()
         sender = AsyncMock(return_value=True)
@@ -355,27 +348,17 @@ class AlertLogTests(unittest.TestCase):
                              {"five": 0.93, "six": None})
 
 
-class ReportToggleTests(unittest.TestCase):
-    def test_menu_button_switches_and_persists_the_report(self):
+class ReportAlwaysOnTests(unittest.TestCase):
+    def test_settings_menu_has_no_daily_report_switch(self):
         with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "config.json"
-            config = RuntimeConfig(path)
             previous = bot_ui.config
-            bot_ui.config = config
+            bot_ui.config = RuntimeConfig(Path(tmp) / "config.json")
             try:
-                self.assertIn("🗓 Daily Report · On", [row[0].text for row in bot_ui.get_settings_menu_kb().inline_keyboard])
-                callback = SimpleNamespace(message=SimpleNamespace(edit_text=AsyncMock()), answer=AsyncMock())
-                asyncio.run(bot_ui.cb_toggle_daily_report(callback))
-                self.assertFalse(RuntimeConfig(path).daily_report_enabled)
-                edit = callback.message.edit_text.await_args
-                self.assertIn("Settings", edit.args[0])
-                self.assertIn("🗓 Daily Report · Off", [row[0].text for row in edit.kwargs["reply_markup"].inline_keyboard])
-                self.assertIn("Daily report off", callback.answer.await_args.args[0])
-
-                asyncio.run(bot_ui.cb_toggle_daily_report(callback))
-                self.assertTrue(RuntimeConfig(path).daily_report_enabled)
+                texts = [row[0].text for row in bot_ui.get_settings_menu_kb().inline_keyboard]
             finally:
                 bot_ui.config = previous
+        self.assertFalse([t for t in texts if "Daily Report" in t], texts)
+        self.assertFalse(hasattr(bot_ui, "cb_toggle_daily_report"))
 
 
 if __name__ == "__main__":

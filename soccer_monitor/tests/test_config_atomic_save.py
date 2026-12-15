@@ -45,15 +45,8 @@ class AtomicSaveTests(unittest.TestCase):
 
     def test_a_normal_save_round_trips(self):
         self.config.set_under_threshold("Serie A", 5.5, 0.75)
-        self.config.set_daily_report(False)
         reloaded = RuntimeConfig(self.path)
         self.assertEqual(reloaded.get_under_threshold("Serie A", 5.5), 0.75)
-        self.assertFalse(reloaded.daily_report_enabled)
-
-    def test_daily_report_setting_rolls_back_when_saving_fails(self):
-        self.config.save = lambda: False
-        self.assertFalse(self.config.set_daily_report(False))
-        self.assertTrue(self.config.daily_report_enabled)
 
     def test_legacy_websocket_fields_are_dropped(self):
         with open(self.path, "w") as f:
@@ -61,7 +54,6 @@ class AtomicSaveTests(unittest.TestCase):
                        "league_thresholds": {"Serie A": 0.05}}, f)
         config = RuntimeConfig(self.path)
         self.assertEqual(config.active_leagues, ["Serie A"])
-        self.assertTrue(config.daily_report_enabled)
         config.save()
         data = json.loads(Path(self.path).read_text())
         self.assertNotIn("global_threshold", data)

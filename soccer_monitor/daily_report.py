@@ -64,6 +64,8 @@ STATS_DAYS = 7
 STATS_SEPARATOR = "━" * 16
 # Alert price groups for the win rate by price: (upper bound in cents, exclusive; label).
 ASK_BUCKETS = ((84, "<84¢"), (88, "84–87¢"), (float("inf"), "88¢+"))
+# Match-minute groups for the win rate by minute of the alert: (last minute, exclusive upper bound; label).
+MINUTE_BUCKETS = ((31, "0–30'"), (61, "31–60'"), (76, "61–75'"), (float("inf"), "76'+"))
 
 
 def prepare_report_tables(db: sqlite3.Connection) -> None:
@@ -308,6 +310,34 @@ def is_loss(alert: dict) -> bool:
     return alert["outcome"] == LOST and not is_win(alert)
 
 
+def hold_payoff(alert: dict) -> float:
+    """What one share of a decided alert paid when held: 1 if the Under won, else the sell-window price, else 0."""
+    if alert["outcome"] == WON:
+        return 1.0
+    sell = target_sell_price(alert["peak_bid"])
+    return sell if sell is not None else 0.0
+
+
+def minute_of(elapsed) -> int | None:
+    """The match minute out of the stored match time ("67:12" -> 67, "45+2:10" -> 45), None if unknown (HT, empty)."""
+    found = re.match(r"\s*(\d+)", elapsed or "")
+    return int(found.group(1)) if found else None
+
+
+def load_markets(db: sqlite3.Connection) -> list[dict]:
+    """One row per market, as the statistics see it: the first alert's line, league, price and match time,
+    and the market's result, highest bid and lowest bid (rearm follow-ups fold into the market)."""
+    rows = db.execute("""
+        SELECT first.line, first.league, first.ask, merged.outcome, merged.peak_bid, merged.low_bid, first.elapsed
+        FROM (SELECT token_id, MAX(outcome) AS outcome, MAX(peak_bid) AS peak_bid, MIN(low_bid) AS low_bid
+              FROM alert_log GROUP BY token_id) AS merged
+        JOIN alert_log AS first ON first.id = (SELECT MIN(id) FROM alert_log WHERE token_id = merged.token_id)
+    """).fetchall()
+    return [{"line": line, "league": league or "Unknown", "ask": ask, "outcome": outcome, "peak_bid": peak,
+             "low_bid": low, "elapsed": elapsed}
+            for line, league, ask, outcome, peak, low, elapsed in rows]
+
+
 def _group(alerts: list[dict], key) -> dict[str, list[dict]]:
     groups: dict[str, list[dict]] = {}
     for alert in alerts:
@@ -395,6 +425,19 @@ def _line_medals(by_line: dict) -> dict:
     return {line: MEDALS[ordered.index(rate)] for line, rate in rates.items() if ordered.index(rate) < len(MEDALS)}
 
 
+def _minute_bucket(alert: dict) -> int:
+    minute = minute_of(alert["elapsed"])
+    return next(i for i, (top, _) in enumerate(MINUTE_BUCKETS) if minute < top)
+
+
+def _profit(alerts: list[dict]) -> str:
+    """Average profit per share of the decided alerts, in cents: what holding paid minus the alert price."""
+    values = [hold_payoff(a) - a["ask"] for a in alerts if a["ask"] is not None]
+    if not values:
+        return "n/a"
+    return f"{sum(values) / len(values) * 100:+.1f}¢".replace("-", "−")
+
+
 def _league_rank(group: list[dict]) -> tuple[float, int]:
     """Sort key for a league: the Wilson lower bound (95%) of its win rate, then its alert count.
 
@@ -421,13 +464,7 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     as in the daily report), computed when the screen is opened, so it is always current
     and needs no stored counters. Pending alerts are counted apart, not in the rates.
     """
-    rows = db.execute("""
-        SELECT first.line, first.league, first.ask, merged.outcome, merged.peak_bid
-        FROM (SELECT token_id, MAX(outcome) AS outcome, MAX(peak_bid) AS peak_bid FROM alert_log GROUP BY token_id) AS merged
-        JOIN alert_log AS first ON first.id = (SELECT MIN(id) FROM alert_log WHERE token_id = merged.token_id)
-    """).fetchall()
-    markets = [{"line": line, "league": league or "Unknown", "ask": ask, "outcome": outcome, "peak_bid": peak}
-               for line, league, ask, outcome, peak in rows]
+    markets = load_markets(db)
     decided = [a for a in markets if is_win(a) or is_loss(a)]
     if not decided:
         return "📈 All-time statistics\n\nNo decided alerts yet."
@@ -439,6 +476,12 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     by_league = _group(sorted(decided, key=lambda a: a["league"]), lambda a: a["league"])
     by_league = dict(sorted(by_league.items(), key=lambda item: _league_rank(item[1]), reverse=True))
     lines += ["", "🏆 By league"] + [f"• {_league_label(league)}: {_rate(group)}" for league, group in by_league.items()]
+    timed = [a for a in decided if minute_of(a.get("elapsed")) is not None]
+    if timed:
+        by_minute = _group(sorted(timed, key=lambda a: minute_of(a["elapsed"])), lambda a: MINUTE_BUCKETS[_minute_bucket(a)][1])
+        lines += ["", "⏱ By match minute"] + [f"• {label}: {_rate(group)} · {_profit(group)}" for label, group in by_minute.items()]
+        if len(timed) < len(decided):
+            lines.append(f"({len(decided) - len(timed)} without a match time not counted)")
     priced = [a for a in decided if a["ask"] is not None]
     by_price = _group(sorted(priced, key=lambda a: a["ask"]), lambda a: ASK_BUCKETS[_ask_bucket(a["ask"])][1])
     lines += ["", "💲 By alert price"] + [f"• {label}: {_rate(group)}" for label, group in by_price.items()]

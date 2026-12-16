@@ -829,7 +829,7 @@ class MenuTests(unittest.TestCase):
         text, buttons = self.shown(first)
         self.assertFalse(self.config.auto_sell_enabled)
         self.assertIn("confirm_auto_sell_on", buttons)
-        self.assertIn("0x1234…5678", text)
+        self.assertNotIn("0x1234", text)  # the wallet address is not shown
         second = self.callback("confirm_auto_sell_on")
         asyncio.run(bot_ui.cb_confirm_auto_sell_on(second))
         self.assertTrue(self.config.auto_sell_enabled)

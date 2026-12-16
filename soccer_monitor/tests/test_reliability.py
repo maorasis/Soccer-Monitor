@@ -35,12 +35,19 @@ class AllTimeBreakdownTests(unittest.TestCase):
         self.assertIn("🏆 By league", text)
         self.assertIn("• 🇪🇸 La Liga: 100% (1/1)", text)
         self.assertIn("• 🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League: 50% (1/2)", text)
-        self.assertIn("Wins: 67% (2/3)\nWin = Under won or bid reached", text)  # the definition sits under the rate
+        self.assertIn("Wins: 67% (2/3)", text)
+        self.assertNotIn("Win = ", text)  # the definition of a win is not shown here
         self.assertIn("💲 By alert price", text)
         self.assertIn("• <84¢: 100% (1/1)", text)
         self.assertIn("• 84–87¢: 0% (0/1)", text)
         self.assertIn("• 88¢+: 100% (1/1)", text)
         self.assertIn("1 pending alert not counted", text)
+
+    def test_leagues_are_ranked_by_win_rate_weighted_by_how_many_alerts_it_rests_on(self):
+        rows = [("s1", "La Liga", 5.5, .80, "won", None, 1), ("s2", "La Liga", 5.5, .80, "won", None, 2)]  # 100% of 2
+        rows += [(f"b{i}", "Premier League", 5.5, .80, "won" if i < 40 else "lost", None, 10 + i) for i in range(50)]  # 80% of 50
+        text = all_time_stats_text(alert_db(rows))
+        self.assertLess(text.index("Premier League: 80% (40/50)"), text.index("La Liga: 100% (2/2)"))
 
     def test_a_rearmed_market_is_counted_once_under_its_first_alerts_league_and_price(self):
         db = alert_db([("a", "La Liga", 5.5, .80, None, None, 1)])

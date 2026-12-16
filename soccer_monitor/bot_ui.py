@@ -393,7 +393,7 @@ def auto_sell_text() -> str:
         lines += ["⚠️ <b>Not available.</b> No selling wallet is set up.",
                   "Put SOCCER_SELL_PRIVATE_KEY and SOCCER_SELL_WALLET_ADDRESS in the server's .env and restart the bot.", ""]
     else:
-        lines += [f"Status: <b>{auto_seller.status()}</b>", f"Wallet: <code>{mask_wallet(auto_seller.wallet)}</code>", ""]
+        lines += [f"Status: <b>{auto_seller.status()}</b>", ""]
     lines += [f"💸 Sells your <b>real shares</b> if the bid drops <b>{percent}%</b> below your entry price.",
               f"⏱ It waits {DWELL_SECONDS} seconds first, so a quick dip does not trigger a sale.",
               "⚽ Soccer Under markets only, in your selling wallet.",
@@ -443,8 +443,8 @@ async def cb_toggle_auto_sell(callback: CallbackQuery):
         return
     # Turning it on needs a second tap: it starts selling real positions.
     await callback.message.edit_text(
-        f"⚠️ <b>Turn on Auto Stop Loss?</b>\n\nFrom now on the bot sells positions in wallet "
-        f"<code>{mask_wallet(auto_seller.wallet)}</code> by itself when a soccer Under bid falls "
+        f"⚠️ <b>Turn on Auto Stop Loss?</b>\n\nFrom now on the bot sells positions in your selling wallet "
+        f"by itself when a soccer Under bid falls "
         f"{config.stop_loss_percent:g}% below its entry price. Positions that are already down that far are sold right away.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Yes, turn on", callback_data="confirm_auto_sell_on")],

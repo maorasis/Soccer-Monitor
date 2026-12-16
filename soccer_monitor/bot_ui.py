@@ -34,6 +34,7 @@ from config_manager import (
     UNDER_DEFAULT_THRESHOLDS,
 )
 from daily_report import all_time_stats_text, clean_title
+from stop_simulation import stop_simulation_text
 from market_diagnostics import MarketDiagnostics
 from market_discovery import POLL_INTERVAL_SECONDS
 
@@ -408,6 +409,7 @@ def auto_sell_kb() -> InlineKeyboardMarkup:
             text="⏹ Turn off" if config.auto_sell_enabled else "▶️ Turn on", callback_data="toggle_auto_sell")])
     rows.append([InlineKeyboardButton(text=f"✏️ Percent · {config.stop_loss_percent:g}%", callback_data="edit_stop_loss")])
     rows.append([InlineKeyboardButton(text="📊 Stop History", callback_data="auto_sell_history")])
+    rows.append([InlineKeyboardButton(text="🧪 Simulation", callback_data="auto_sell_simulation")])
     rows.append([InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -426,6 +428,24 @@ async def cb_auto_sell_history(callback: CallbackQuery):
         return
     await callback.message.edit_text(stop_history_text(alert_db), parse_mode="HTML", reply_markup=InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="⬅️ Auto Stop Loss", callback_data="menu_auto_sell")]]))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "auto_sell_simulation")
+async def cb_auto_sell_simulation(callback: CallbackQuery):
+    """Replays the recorded alerts at other stop percents, computed when opened."""
+    if alert_db is None:
+        await callback.answer("The simulation is unavailable.", show_alert=True)
+        return
+    try:
+        text = stop_simulation_text(alert_db, config.stop_loss_percent)
+    except sqlite3.Error:
+        logger.exception("Could not compute the stop loss simulation")
+        await callback.answer("Could not read the alert history.", show_alert=True)
+        return
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Percent", callback_data="edit_stop_loss")],
+        [InlineKeyboardButton(text="⬅️ Auto Stop Loss", callback_data="menu_auto_sell")]]))
     await callback.answer()
 
 

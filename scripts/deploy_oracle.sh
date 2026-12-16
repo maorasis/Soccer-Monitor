@@ -9,7 +9,8 @@
 #   - stops before any change if tracked files have local edits or the update is not a
 #     fast-forward;
 #   - soccer_monitor is always restarted on the new code. sma_crossover_bot is PAUSED until
-#     further notice: a deploy never starts, restarts or stops it (see SMA_SERVICE below);
+#     further notice: every deploy makes sure it is stopped and disabled (so it can't
+#     message or come back after a reboot) and never starts or restarts it (see SMA_SERVICE below);
 #   - reem_trading, if running, is restarted only when its own code changed, and needs no
 #     /pause: it gets SIGUSR1 ("restart for an upgrade"), finishes its cycle and exits
 #     without cancelling its open orders, which the new code keeps managing. It is stopped
@@ -34,8 +35,8 @@ REPO=${DEPLOY_REPO:-/home/ubuntu/soccer_monitor}   # overridable only for a loca
 CHECK=${DEPLOY_CHECK:-/home/ubuntu/deploy-check}
 SELF=${DEPLOY_SELF:-/home/ubuntu/bin/soccer-deploy}
 SERVICES=(soccer_monitor)
-# The SMA bot is paused by the owner until further notice: the deploy must never start,
-# restart or stop it. It is only listed here so its failure notice and unit file stay current.
+# The SMA bot is paused by the owner until further notice: the deploy stops and disables it
+# (see main) and must never start or restart it. It stays listed so its unit file stays current.
 SMA_SERVICE=sma_crossover_bot
 REEM_SERVICE=reem_trading
 UNDER_SERVICE=under_trader
@@ -111,6 +112,13 @@ main() {
         git show FETCH_HEAD:scripts/deploy_oracle.sh > "$SELF.new"
         chmod 755 "$SELF.new" && mv "$SELF.new" "$SELF"
         DEPLOY_BOOTSTRAPPED=1 exec "$SELF"
+    fi
+
+    step "SMA bot paused"
+    # Idempotent, and independent of the code update: a running or enabled SMA bot is switched off.
+    if systemctl cat "$SMA_SERVICE" >/dev/null 2>&1; then
+        sudo systemctl disable --now "$SMA_SERVICE" 2>/dev/null || true
+        echo "$SMA_SERVICE: $(systemctl is-active "$SMA_SERVICE" || true) (paused)"
     fi
 
     step "Preflight"

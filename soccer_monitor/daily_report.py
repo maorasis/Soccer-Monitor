@@ -30,6 +30,7 @@ counts once in the stats. The bottom of the report gives the win rates of the la
 import asyncio
 import html
 import logging
+import math
 import re
 import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
@@ -394,6 +395,19 @@ def _line_medals(by_line: dict) -> dict:
     return {line: MEDALS[ordered.index(rate)] for line, rate in rates.items() if ordered.index(rate) < len(MEDALS)}
 
 
+def _league_rank(group: list[dict]) -> tuple[float, int]:
+    """Sort key for a league: the Wilson lower bound (95%) of its win rate, then its alert count.
+
+    The more alerts a rate rests on, the more it counts: 100% from 2 alerts ranks below 80% from 50,
+    because the lower bound pulls a small sample toward 50%.
+    """
+    n = len(group)
+    p = sum(is_win(a) for a in group) / n
+    z = 1.96
+    margin = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)
+    return ((p + z * z / (2 * n) - margin) / (1 + z * z / n), n)
+
+
 def _league_label(league: str) -> str:
     """League name with its country flag, when the league is a known one."""
     flag = SUPPORTED_LEAGUES.get(league, {}).get("flag", "")
@@ -418,12 +432,12 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     if not decided:
         return "📈 All-time statistics\n\nNo decided alerts yet."
     pending = len(markets) - len(decided)
-    lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}",
-             f"Win = Under won or bid reached {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢."]
+    lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}"]
     by_line = _group(sorted(decided, key=lambda a: a["line"]), lambda a: a["line"])
     medals = _line_medals(by_line)
     lines += [f"• {medals.get(line, '')}U{line:g}: {_rate(group)}" for line, group in by_line.items()]
     by_league = _group(sorted(decided, key=lambda a: a["league"]), lambda a: a["league"])
+    by_league = dict(sorted(by_league.items(), key=lambda item: _league_rank(item[1]), reverse=True))
     lines += ["", "🏆 By league"] + [f"• {_league_label(league)}: {_rate(group)}" for league, group in by_league.items()]
     priced = [a for a in decided if a["ask"] is not None]
     by_price = _group(sorted(priced, key=lambda a: a["ask"]), lambda a: ASK_BUCKETS[_ask_bucket(a["ask"])][1])

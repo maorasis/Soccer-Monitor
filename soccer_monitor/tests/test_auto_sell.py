@@ -105,6 +105,10 @@ class FakeBroker:
         self.sale = None  # a Sale, an exception to raise, or None for "sold everything at the floor + 3c"
         self.fail_positions = False
         self.fail_cancel = False
+        self.history = True  # the wallet has held something at some point
+
+    def has_history(self):
+        return self.history
 
     def positions(self):
         if self.fail_positions:
@@ -800,6 +804,103 @@ class BrokerTests(unittest.TestCase):
         found = PolymarketBroker(SimpleNamespace(list_positions=list_positions)).positions()
         self.assertEqual(found, [Position(TOKEN, 42.5, 0.84, "A vs. B", False)])
         self.assertEqual(seen["status"], "OPEN")
+
+
+class VisibilityTests(SellerCase):
+    """The 16 Dec Carabao Cup miss: the stop watched a wallet that never held anything and said nothing."""
+
+    async def test_a_wallet_that_never_held_anything_is_announced_as_probably_the_wrong_one(self):
+        self.broker.held, self.broker.history = [], False
+        await self.run_cycles(1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("wrong wallet", self.sent[0])
+        self.now += 100
+        self.seller.positions_at = -1e12
+        await self.run_cycles(1)
+        self.assertEqual(len(self.sent), 1, "the same warning is not repeated within hours")
+
+    async def test_an_empty_wallet_that_has_traded_before_is_normal_and_silent(self):
+        self.broker.held, self.broker.history = [], True
+        await self.run_cycles(2)
+        self.assertEqual(self.sent, [])
+
+    async def test_a_setup_problem_is_announced_once_in_a_while(self):
+        self.seller.setup_problems = ["The key does not control the wallet 0x2222…2222."]
+        await self.run_cycles(3)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("setup problem", self.sent[0])
+
+    async def test_a_soccer_total_the_stop_does_not_cover_is_announced(self):
+        stray = Position("tok-other", 40.0, 0.80, "Liverpool FC vs. AFC Bournemouth: O/U 5.5", False, "Under")
+        self.broker.held = [stray]
+        await self.run_cycles(1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("does NOT cover", self.sent[0])
+        self.assertEqual(self.seller.positions, [])
+
+    async def test_other_wallet_positions_are_not_nagged_about(self):
+        self.broker.held = [Position("tok-x", 100.0, 0.06, "Will Israel win Eurovision 2026?", False, "Yes")]
+        await self.run_cycles(2)
+        self.assertEqual(self.sent, [])
+
+    def logic_alerts(self):
+        return [text for text in self.sent if "problem in the stop logic" in text]
+
+    async def run_for(self, seconds):
+        for _ in range(int(seconds // auto_sell.CYCLE_SECONDS) + 1):
+            await self.run_cycles(1)
+
+    async def test_a_guard_that_keeps_a_position_unsold_for_90_seconds_raises_the_alarm(self):
+        self.books[TOKEN] = book(bid="0.30", ask="0.60")  # the bid is far under the stop, the spread is a suspended book
+        await self.run_for(auto_sell.LOGIC_ALERT_SECONDS - 10)
+        self.assertEqual(self.logic_alerts(), [], "not yet")
+        await self.run_for(20)
+        self.assertEqual(self.broker.calls, [])
+        self.assertEqual(len(self.logic_alerts()), 1)
+        self.assertIn("spread", self.logic_alerts()[0])
+        await self.run_for(60)
+        self.assertEqual(len(self.logic_alerts()), 1, "the same alarm is not repeated within 10 minutes")
+
+    async def test_a_sale_that_keeps_failing_raises_the_alarm_too(self):
+        self.drop()  # a clean book at the stop: the stop arms and tries to sell
+        self.broker.sale = SellRejected("HTTP 400 not enough balance")
+        await self.run_for(auto_sell.LOGIC_ALERT_SECONDS + 10)
+        self.assertEqual(len(self.logic_alerts()), 1)
+        self.assertIn("did not complete", self.logic_alerts()[0])
+
+    async def test_an_open_under_the_stop_does_not_cover_raises_the_alarm(self):
+        stray = Position("tok-other", 40.0, 0.80, "Liverpool FC vs. AFC Bournemouth: O/U 5.5", False, "Under")
+        self.broker.held = [stray]
+        self.books["tok-other"] = book(bid="0.30", ask="0.32")
+        await self.run_for(auto_sell.LOGIC_ALERT_SECONDS + 10)
+        self.assertEqual(len(self.logic_alerts()), 1)
+        self.assertIn("not covered", self.logic_alerts()[0])
+
+    async def test_a_sale_that_works_raises_no_alarm(self):
+        self.drop()
+        real_sell = self.broker.sell
+
+        def sell_and_leave_the_wallet(token, shares, floor, tick):
+            sale = real_sell(token, shares, floor, tick)
+            self.broker.held = []  # the shares are gone from the wallet, as after a real sale
+            return sale
+        self.broker.sell = sell_and_leave_the_wallet
+        await self.run_for(auto_sell.LOGIC_ALERT_SECONDS + 10)
+        self.assertEqual([call[0] for call in self.broker.calls], ["cancel", "sell"])
+        self.assertEqual(self.logic_alerts(), [])
+
+    async def test_a_bid_that_comes_back_above_the_stop_resets_the_count(self):
+        self.books[TOKEN] = book(bid="0.30", ask="0.60")
+        await self.run_for(60)
+        self.books[TOKEN] = book(bid="0.70", ask="0.72")
+        await self.run_for(10)
+        self.books[TOKEN] = book(bid="0.30", ask="0.60")
+        await self.run_for(60)
+        self.assertEqual(self.logic_alerts(), [], "each stretch was under 90 s")
+
+    async def test_a_price_that_is_simply_above_the_stop_is_not_called_a_problem(self):
+        await self.run_cycles(40)
+        self.assertEqual(self.sent, [])
 
 
 class MenuTests(unittest.TestCase):

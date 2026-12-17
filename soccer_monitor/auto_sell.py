@@ -20,6 +20,12 @@ that arms and why it disarms; the last look; each order sent and what came back;
 every failure with its type, a redacted message and the file:line it came from, a repeating one logged once and
 then every 5 minutes, and when it recovers. A quiet stretch writes nothing.
 
+Self-check: check_logic() looks at every open Under in the wallet, covered or not, with no guard at all: a best
+bid at or under the stop for LOGIC_ALERT_SECONDS (90 s) while the position is still held is a Telegram alarm
+("problem in the stop logic") that says whether a guard, a failing sale or a missing cover is the likely cause.
+Two more warnings: a wallet that never held a position ("may be watching the wrong wallet") and a soccer total
+in the wallet that the stop does not cover.
+
 Visibility: a Telegram message when it goes on duty ("Auto stop loss is on"), one for every early sale, and an
 alert when it stops checking (the loop stalls, or the wallet cannot be read for 2 minutes) and when it recovers.
 Every stop sale is stored in the stop_sales table; stop_history_text() compares each with what holding to the
@@ -45,6 +51,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Any, Awaitable, Callable
 
 from market_discovery import fetch_order_books
+from wallet_check import derived_wallets, problems as wallet_setup_problems, under_trader_wallet
 
 logger = logging.getLogger("AutoSell")
 
@@ -67,6 +74,10 @@ SELL_TIMEOUT_SECONDS = 25  # a sell with no answer after this long is treated as
 LATE_CHECKS = 3  # wallet reads, LATE_CHECK_SECONDS apart, after a sell that did not report a fill
 LATE_CHECK_SECONDS = 3
 FAILURE_REMINDER_SECONDS = 300  # a failure that keeps repeating is logged once, then at most this often
+LOGIC_ALERT_SECONDS = 90  # an open Under whose bid sits at or under its stop this long without being sold is a bug
+LOGIC_ALERT_REPEAT_SECONDS = 600
+WALLET_NOTICE_REPEAT_SECONDS = 6 * 3600  # the same "wrong wallet / unprotected position" warning, at most this often
+HISTORY_RECHECK_SECONDS = 3600  # while the wallet shows nothing, ask again whether it ever held anything
 
 KEY_ENV = "SOCCER_SELL_PRIVATE_KEY"
 WALLET_ENV = "SOCCER_SELL_WALLET_ADDRESS"
@@ -81,6 +92,7 @@ class Position:
     entry: float  # average buy price, a fraction of a dollar
     title: str = ""
     redeemable: bool = False
+    outcome: str = ""
 
 
 @dataclass(frozen=True)
@@ -209,6 +221,18 @@ class FailureLog:
             logger.info("%s recovered after %d failures over %d s", what, state[2], self.clock() - state[0])
 
 
+def below_trigger(entry: float, book: dict, percent: float) -> bool:
+    """The best bid alone is at or below the trigger, whatever the guards (spread, size) say about the book."""
+    bid = read_book(book)[0]
+    return bid is not None and bid <= trigger_price(entry, percent) + 1e-9
+
+
+def looks_like_soccer_total(position: Position) -> bool:
+    """A held position that has the shape of the markets this bot alerts on: an Under on a match total."""
+    title = position.title.lower()
+    return " vs" in title and ("o/u" in title or "total" in title) and position.outcome.lower() in ("under", "")
+
+
 def mask_wallet(wallet: str) -> str:
     return f"{wallet[:6]}…{wallet[-4:]}" if len(wallet) > 12 else wallet
 
@@ -229,8 +253,13 @@ class PolymarketBroker:
         found = []
         for item in self.client.list_positions(status="OPEN", page_size=100).iter_items():
             found.append(Position(token=str(item.asset_id), shares=float(item.current_size), entry=float(item.avg_price),
-                                  title=item.title or "", redeemable=bool(item.redeemable)))
+                                  title=item.title or "", redeemable=bool(item.redeemable),
+                                  outcome=str(getattr(item, "outcome", "") or "")))
         return found
+
+    def has_history(self) -> bool:
+        """True when the wallet ever held a position (open or closed). A wallet that never did is not the one in use."""
+        return any(True for _ in self.client.list_positions(status="CLOSED", page_size=1).iter_items())
 
     def cancel_orders(self, token: str) -> int:
         """Cancels the wallet's resting orders on the token; returns how many were cancelled."""
@@ -373,6 +402,11 @@ class AutoSeller:
         self.noticed: dict[tuple, float] = {}
         self.last_cycle_ok: float | None = None
         self.sold_count = 0
+        self.breach_since: dict[str, float] = {}  # token -> when the bid first sat at or under the stop and it was still held
+        self.unwatched: list[Position] = []  # open Under positions the stop does not cover (never alerted, not live)
+        self.wallet_has_history: bool | None = None
+        self.history_checked_at = -1e12
+        self.setup_problems: list[str] = []  # the key does not match the wallet, or is the Under trader's: see wallet_check.py
 
     def note_markets(self, markets) -> None:
         """The poller's live Under markets: tokens bought on a market that has not alerted yet are covered too."""
@@ -407,8 +441,47 @@ class AutoSeller:
         self.failures.ok("positions", "Reading the wallet's positions")
         eligible = self.eligible_tokens()
         self.positions = [p for p in found if p.token in eligible and not p.redeemable and p.entry > 0 and p.shares > 0]
+        self.unwatched = [p for p in found if p.token not in eligible and not p.redeemable and p.entry > 0 and p.shares > 0
+                          and p.outcome.lower() == "under"]
         self.positions_at = self.positions_ok_at = now
         self.log_watching(len(found) - len(self.positions))
+        await self.warn_unprotected(found, eligible)
+        await self.check_wallet(found)
+
+    async def warn_unprotected(self, found: list[Position], eligible: set[str]) -> None:
+        """A soccer total held in the wallet that the stop will not touch: say it, once in a while, per position."""
+        for p in found:
+            if p.token in eligible or p.redeemable or p.shares <= 0 or not looks_like_soccer_total(p):
+                continue
+            logger.warning("Not protected: %s (%.2f shares) is not an alerted or live Under market", p.title or p.token, p.shares)
+            await self.notice(("unprotected", p.token),
+                              f"⚠️ <b>Auto stop loss does NOT cover</b> {_h(p.title or p.token)} ({p.shares:.2f} shares): "
+                              "this market never alerted and is not live in the bot. Sell it by hand if it falls.",
+                              WALLET_NOTICE_REPEAT_SECONDS)
+
+    async def check_wallet(self, found: list[Position]) -> None:
+        """A wallet that shows no position and never held one is almost certainly not the wallet you buy from."""
+        if found:
+            self.wallet_has_history = True
+            return
+        if self.wallet_has_history:
+            return
+        now = self.clock()
+        if now - self.history_checked_at < HISTORY_RECHECK_SECONDS:
+            return
+        self.history_checked_at = now
+        try:
+            self.wallet_has_history = bool(await self.call(self.broker.has_history))
+        except Exception as exc:
+            logger.warning("Wallet history not read: %s", describe(exc))
+            return
+        if not self.wallet_has_history:
+            logger.warning("The wallet %s has no open or closed position, ever: is it the wallet you buy from?",
+                           mask_wallet(self.wallet))
+            await self.notice(("empty-wallet",),
+                              f"⚠️ <b>Auto stop loss may be watching the wrong wallet</b>\nThe wallet {mask_wallet(self.wallet)} "
+                              "has never held a position, so a position you buy from another account is NOT protected. "
+                              "Check SOCCER_SELL_WALLET_ADDRESS on the server.", WALLET_NOTICE_REPEAT_SECONDS)
 
     def log_watching(self, ignored: int) -> None:
         """Logs which positions are watched when that changes: the answer to 'why was this one not protected?'."""
@@ -430,6 +503,8 @@ class AutoSeller:
             self.enabled_since = None
             self.announced_on = False
             return
+        for number, text in enumerate(self.setup_problems):
+            await self.notice(("setup", number), f"⚠️ <b>Auto stop loss setup problem</b>\n{_h(text)}", WALLET_NOTICE_REPEAT_SECONDS)
         if self.enabled_since is None:
             logger.info("Auto stop loss switched on: wallet %s, stop at %g%% under the entry, %d s dwell",
                         mask_wallet(self.wallet), self.config.stop_loss_percent, DWELL_SECONDS)
@@ -437,11 +512,12 @@ class AutoSeller:
             self.positions_at = -1e12  # going on duty: read the wallet now, not up to 20 s from now
         if self.clock() - self.positions_at >= POSITIONS_REFRESH_SECONDS:
             await self.refresh_positions()
-        if not self.positions:
+        if not self.positions and not self.unwatched:
             self.armed_since.clear()
+            self.breach_since.clear()
             await self.finish_cycle()
             return
-        books = await self.fetch_books([p.token for p in self.positions])
+        books = await self.fetch_books([p.token for p in self.positions + self.unwatched])
         percent = self.config.stop_loss_percent
         for position in list(self.positions):
             book = books.get(position.token)
@@ -465,7 +541,44 @@ class AutoSeller:
             await self.sell(position)
         for token in set(self.armed_since) - {p.token for p in self.positions}:
             del self.armed_since[token]  # a position that is gone (sold, redeemed) leaves no countdown behind
+        await self.check_logic(books, percent)
         await self.finish_cycle()
+
+    async def check_logic(self, books: dict, percent: float) -> None:
+        """A second, independent check of the stop itself, over every open Under in the wallet.
+
+        Looks only at the raw best bid against the stop price, with none of the guards (spread, thin bid, dwell,
+        eligibility). If a position stays held while its bid sits at or under the stop for LOGIC_ALERT_SECONDS,
+        the logic above did not do its job, whatever the reason: a Telegram alert says which one it looks like.
+        """
+        everything = self.positions + self.unwatched
+        for token in set(self.breach_since) - {p.token for p in everything}:
+            del self.breach_since[token]  # sold or redeemed: nothing is wrong any more
+        for position in everything:
+            book = books.get(position.token)
+            if book is None or not below_trigger(position.entry, book, percent):
+                self.breach_since.pop(position.token, None)
+                continue
+            since = self.breach_since.setdefault(position.token, self.clock())
+            waited = self.clock() - since
+            if waited < LOGIC_ALERT_SECONDS:
+                continue
+            title = position.title or position.token
+            bid = read_book(book)[0]
+            trigger = trigger_price(position.entry, percent)
+            if position in self.unwatched:
+                why = "the market is not covered by the stop (it never alerted and is not live in the bot)"
+            elif position.token in self.armed_since:
+                why = "the stop armed but the sale did not complete (see the sell errors above and the server log)"
+            else:
+                why = f"a guard kept it from selling: {why_not_due(position.entry, book, position.shares, percent)}"
+            logger.error("Stop logic problem: %s held %d s with the bid %.3f at or under the stop %.3f: %s", title, waited,
+                         bid, trigger, why)
+            await self.notice(("logic", position.token),
+                              f"🚨 <b>Auto stop loss: problem in the stop logic</b>\n⚽ {_h(title)}\n"
+                              f"The bid is {bid * 100:.1f}¢, at or under the stop ({trigger * 100:.1f}¢ = {percent:g}% under "
+                              f"the entry {position.entry * 100:.1f}¢) for {int(waited)} s and the position is still held.\n"
+                              f"Looks like: {_h(why)}.\nSell it by hand now.", LOGIC_ALERT_REPEAT_SECONDS)
 
     async def finish_cycle(self) -> None:
         self.last_cycle_ok = self.clock()
@@ -672,4 +785,8 @@ async def create_auto_seller(config, db, session, send_text: SendText) -> AutoSe
         return None
     logger.info("Auto stop loss ready for wallet %s; it is currently switched %s", mask_wallet(wallet),
                 "on" if config.auto_sell_enabled else "off")
-    return AutoSeller(config, db, broker, lambda tokens: fetch_order_books(session, tokens), send_text, wallet=wallet)
+    seller = AutoSeller(config, db, broker, lambda tokens: fetch_order_books(session, tokens), send_text, wallet=wallet)
+    seller.setup_problems = wallet_setup_problems(wallet, derived_wallets(key), under_trader_wallet(os.path.dirname(__file__)))
+    for text in seller.setup_problems:
+        logger.error("Auto stop loss setup problem: %s", text)
+    return seller

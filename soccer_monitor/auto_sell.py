@@ -51,6 +51,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Any, Awaitable, Callable
 
 from market_discovery import fetch_order_books
+from wallet_check import derived_wallets, problems as wallet_setup_problems, under_trader_wallet
 
 logger = logging.getLogger("AutoSell")
 
@@ -405,6 +406,7 @@ class AutoSeller:
         self.unwatched: list[Position] = []  # open Under positions the stop does not cover (never alerted, not live)
         self.wallet_has_history: bool | None = None
         self.history_checked_at = -1e12
+        self.setup_problems: list[str] = []  # the key does not match the wallet, or is the Under trader's: see wallet_check.py
 
     def note_markets(self, markets) -> None:
         """The poller's live Under markets: tokens bought on a market that has not alerted yet are covered too."""
@@ -501,6 +503,8 @@ class AutoSeller:
             self.enabled_since = None
             self.announced_on = False
             return
+        for number, text in enumerate(self.setup_problems):
+            await self.notice(("setup", number), f"⚠️ <b>Auto stop loss setup problem</b>\n{_h(text)}", WALLET_NOTICE_REPEAT_SECONDS)
         if self.enabled_since is None:
             logger.info("Auto stop loss switched on: wallet %s, stop at %g%% under the entry, %d s dwell",
                         mask_wallet(self.wallet), self.config.stop_loss_percent, DWELL_SECONDS)
@@ -781,4 +785,8 @@ async def create_auto_seller(config, db, session, send_text: SendText) -> AutoSe
         return None
     logger.info("Auto stop loss ready for wallet %s; it is currently switched %s", mask_wallet(wallet),
                 "on" if config.auto_sell_enabled else "off")
-    return AutoSeller(config, db, broker, lambda tokens: fetch_order_books(session, tokens), send_text, wallet=wallet)
+    seller = AutoSeller(config, db, broker, lambda tokens: fetch_order_books(session, tokens), send_text, wallet=wallet)
+    seller.setup_problems = wallet_setup_problems(wallet, derived_wallets(key), under_trader_wallet(os.path.dirname(__file__)))
+    for text in seller.setup_problems:
+        logger.error("Auto stop loss setup problem: %s", text)
+    return seller

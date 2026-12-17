@@ -824,6 +824,12 @@ class VisibilityTests(SellerCase):
         await self.run_cycles(2)
         self.assertEqual(self.sent, [])
 
+    async def test_a_setup_problem_is_announced_once_in_a_while(self):
+        self.seller.setup_problems = ["The key does not control the wallet 0x2222…2222."]
+        await self.run_cycles(3)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("setup problem", self.sent[0])
+
     async def test_a_soccer_total_the_stop_does_not_cover_is_announced(self):
         stray = Position("tok-other", 40.0, 0.80, "Liverpool FC vs. AFC Bournemouth: O/U 5.5", False, "Under")
         self.broker.held = [stray]

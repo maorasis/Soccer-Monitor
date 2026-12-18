@@ -1,0 +1,11 @@
+{
+  "prior_strength_a": 128,
+  "dispersion_r": 40,
+  "total_minutes": 93,
+  "edge_threshold_points": 5,
+  "kelly_fraction": 0.25,
+  "max_stake_pct": 5,
+  "fee": 0.0,
+  "spread": 0.0,
+  "shadow_mode": true
+}

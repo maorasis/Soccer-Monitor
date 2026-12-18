@@ -408,9 +408,11 @@ class Under85Tests(unittest.TestCase):
                                event(8.5, "nine-liga", tags=[{"label": "La Liga"}])]
 
             def post(self, url, *, json):
-                self.requested = [item["token_id"] for item in json]
+                requested = [item["token_id"] for item in json]
+                if not self.requested:  # the poll's own request; later ones read an alert's ladder
+                    self.requested = requested
                 return Response([{"asset_id": token, "asks": [{"price": self.prices[token], "size": "10"}], "bids": []}
-                                 for token in self.requested])
+                                 for token in requested])
 
         with TemporaryDirectory() as tmp, closing(sqlite3.connect(":memory:")) as db:
             config = RuntimeConfig(Path(tmp) / "config.json")

@@ -49,6 +49,7 @@ from market_discovery import (
     UnderMarket,
     fetch_live_markets,
     fetch_order_books,
+    goals_from_ladder,
     highest_bid,
     lowest_ask,
 )
@@ -242,7 +243,14 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
         }]]}
         delivered = await send_text(message, reply_markup=markup)
         if delivered is not False:
-            record_alert(db, token, market, price, now)
+            goals, ladder_prices = None, None
+            if market.ladder:
+                try:
+                    # Polymarket's score lags behind goals, so the goals so far come from the totals ladder.
+                    goals, ladder_prices = await goals_from_ladder(session, market.ladder)
+                except Exception as exc:  # the alert is already sent: never lose its log row over this
+                    logger.warning("Could not infer the goals for %s: %s", market.title, exc)
+            record_alert(db, token, market, price, now, goals, ladder_prices)
         if delivered:
             logger.info("Alert sent for %s, Under %g at %g¢", market.title, market.line, price * 100)
         elif delivered is False:

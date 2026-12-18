@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from common import parse_game_total_line
+from goal_inference import book_price, infer_goals
 from config_manager import RuntimeConfig, UNDER_DEFAULT_THRESHOLDS
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -30,6 +31,9 @@ class UnderMarket:
     # Identifies the market at Polymarket; the daily report looks up its outcome by it.
     condition_id: str = ""
     elapsed: str = ""
+    # (line, Under token) of every whole-game total of the match, whatever its state: the ladder the
+    # goals so far are inferred from (goal_inference). Empty when the event lists none.
+    ladder: tuple = ()
 
 
 def main_event(slug: str, events_by_slug: dict) -> dict:
@@ -115,6 +119,27 @@ def under_market(market: dict) -> tuple[float | None, str, str]:
     return line, token, ""
 
 
+def under_ladder(event: dict) -> tuple:
+    """Return (line, Under token) for every whole-game total of an event, lowest line first."""
+    ladder = {}
+    for market in event.get("markets") or []:
+        if market.get("sportsMarketType") != "totals":
+            continue
+        line = parse_game_total_line(market.get("question") or "")
+        try:
+            outcomes, tokens = market["outcomes"], market["clobTokenIds"]
+            if isinstance(outcomes, str):
+                outcomes = json.loads(outcomes)
+            if isinstance(tokens, str):
+                tokens = json.loads(tokens)
+            token = tokens[outcomes.index("Under")]
+        except (KeyError, ValueError, IndexError, TypeError):
+            continue
+        if line is not None and isinstance(token, str) and token:
+            ladder[line] = token
+    return tuple(sorted(ladder.items()))
+
+
 async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> dict[str, UnderMarket]:
     """Return eligible live Under markets keyed by token ID."""
     if not config.active_leagues:
@@ -137,13 +162,14 @@ async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> d
         league = event_league(event, config)
         if league not in config.active_leagues:
             continue
+        ladder = under_ladder(event)
 
         for market in event.get("markets") or []:
             line, token, reason = under_market(market)
             if reason:
                 continue
             markets[token] = UnderMarket(league, line, event["title"], event["slug"], str(event.get("score") or ""),
-                                         str(market.get("conditionId") or ""), elapsed=elapsed)
+                                         str(market.get("conditionId") or ""), elapsed=elapsed, ladder=ladder)
     return markets
 
 
@@ -178,3 +204,13 @@ def lowest_ask(book) -> float | None:
 def highest_bid(book) -> float | None:
     """Return the highest valid positive-size bid, or None when nobody is bidding."""
     return max(valid_prices(book.get("bids")), default=None)
+
+
+async def goals_from_ladder(session, ladder: tuple) -> tuple[object, dict]:
+    """Read the ladder's order books and return (GoalEstimate, {line: Under price}) for the match so far."""
+    books = await fetch_order_books(session, [token for _, token in ladder])
+    prices = {}
+    for line, token in ladder:
+        book = books.get(token)
+        prices[line] = book_price(highest_bid(book), lowest_ask(book)) if book else None
+    return infer_goals(prices), prices

@@ -21,3 +21,10 @@ Cloud sessions can't SSH (port 22 is blocked), so deploys go through the **Deplo
    - Exit codes: 0 deployed or up to date; 2 stopped before any change (edits to tracked files on the server, not a fast-forward, or Reem's code changed while an older Reem without the SIGUSR1 handler runs unpaused); 3 tests failed (nothing changed); 4 update failed; 5 a service did not start.
 - Access: secrets `ORACLE_SSH_KEY` and `ORACLE_KNOWN_HOSTS`, set once by `scripts/setup_deploy_access.sh`. The key can run only the deploy command on the server.
 - Reem's bot shares the checkout. No `/pause` is needed (`reem_trading/copy_bot.py` handles SIGUSR1). Only if the running Reem predates that handler: a paused Reem restarts still paused (remind the user to check `/status` and send `/resume confirm`); an unpaused one stops the deploy (exit 2) until the user sends `/pause` once. When Reem restarts, tell the user to expect its 🔄 Upgraded message.
+
+# Read Oracle logs (read-only, when you need the bots' real logs or trades)
+
+The **Read Oracle logs** workflow (`.github/workflows/read-oracle-logs.yml`) runs `scripts/read_oracle_logs.sh` on the server with its own key, which can run only that command. It prints the matching journal lines of the bot services and Reem's operations, fills and Telegram notices, and changes nothing. One-time setup by the owner: `scripts/setup_logs_access.sh` (secret `ORACLE_LOGS_SSH_KEY`; `ORACLE_KNOWN_HOSTS` is shared with the deploy).
+
+1. Trigger: `gh api -X POST repos/maorasis/Soccer-Monitor/actions/workflows/read-oracle-logs.yml/dispatches -f ref=main -f 'inputs[term]=Monaco' -f 'inputs[hours]=48'` (the workflow must be on `main` first).
+2. Find the run and read its log like the deploy steps above.

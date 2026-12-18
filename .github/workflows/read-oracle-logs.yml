@@ -1,0 +1,55 @@
+name: Read Oracle logs
+
+# Manual only, read-only: prints the bots' journal lines and Reem's recorded trades that match a
+# search term. Runs scripts/read_oracle_logs.sh on the server through a key that can run only that
+# command (scripts/setup_logs_access.sh). It restarts and changes nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      term:
+        description: 'Text to search for, e.g. Monaco (empty = last lines only)'
+        required: false
+        default: ''
+      hours:
+        description: 'Hours back to read (1-168)'
+        required: false
+        default: '24'
+
+permissions:
+  contents: read
+
+env:
+  ORACLE_HOST: 151.145.94.231
+
+jobs:
+  logs:
+    name: Read bot logs and trades
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Set up SSH
+        env:
+          ORACLE_LOGS_SSH_KEY: ${{ secrets.ORACLE_LOGS_SSH_KEY }}
+          ORACLE_KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$ORACLE_LOGS_SSH_KEY" ] || [ -z "$ORACLE_KNOWN_HOSTS" ]; then
+            echo "::error::Missing secrets ORACLE_LOGS_SSH_KEY / ORACLE_KNOWN_HOSTS (run scripts/setup_logs_access.sh)."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$ORACLE_LOGS_SSH_KEY" > ~/.ssh/logs_key
+          chmod 600 ~/.ssh/logs_key
+          printf '%s\n' "$ORACLE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      # Inputs go through env vars, never into the shell text. The server validates them again.
+      - name: Read logs
+        env:
+          TERM_INPUT: ${{ inputs.term }}
+          HOURS_INPUT: ${{ inputs.hours }}
+        run: |
+          ssh -i ~/.ssh/logs_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              "ubuntu@$ORACLE_HOST" "${TERM_INPUT}|${HOURS_INPUT}"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/logs_key

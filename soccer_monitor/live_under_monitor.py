@@ -44,6 +44,7 @@ from daily_report import (
     run_daily_reports,
     run_outcome_refresh,
 )
+from under_shadow import start_shadow_evaluation
 from market_discovery import (
     POLL_INTERVAL_SECONDS,
     UnderMarket,
@@ -251,6 +252,7 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
                 except Exception as exc:  # the alert is already sent: never lose its log row over this
                     logger.warning("Could not infer the goals for %s: %s", market.title, exc)
             record_alert(db, token, market, price, now, goals, ladder_prices)
+            start_shadow_evaluation(session, db, token, market, price, now, goals)
         if delivered:
             logger.info("Alert sent for %s, Under %g at %g¢", market.title, market.line, price * 100)
         elif delivered is False:

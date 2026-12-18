@@ -34,6 +34,8 @@ class UnderMarket:
     # (line, Under token) of every whole-game total of the match, whatever its state: the ladder the
     # goals so far are inferred from (goal_inference). Empty when the event lists none.
     ladder: tuple = ()
+    # Kickoff as a unix time (0 when unknown): the shadow engine reads the pre-game prices up to it.
+    kickoff: float = 0.0
 
 
 def main_event(slug: str, events_by_slug: dict) -> dict:
@@ -163,13 +165,14 @@ async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> d
         if league not in config.active_leagues:
             continue
         ladder = under_ladder(event)
+        kickoff = datetime.fromisoformat(event["startTime"].replace("Z", "+00:00")).timestamp()  # validated above
 
         for market in event.get("markets") or []:
             line, token, reason = under_market(market)
             if reason:
                 continue
             markets[token] = UnderMarket(league, line, event["title"], event["slug"], str(event.get("score") or ""),
-                                         str(market.get("conditionId") or ""), elapsed=elapsed, ladder=ladder)
+                                         str(market.get("conditionId") or ""), elapsed=elapsed, ladder=ladder, kickoff=kickoff)
     return markets
 
 

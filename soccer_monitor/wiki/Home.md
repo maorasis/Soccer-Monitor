@@ -135,6 +135,17 @@ At **09:00**, a summary of yesterday's alerts. No alerts, no report.
 - ⚠️ Bids are checked every 10 s, so a very short spike can be missed.
 - 🔄 Results (WON / LOST) are looked up **every hour** for alerts of the last 30 days that have none yet, and again when **All-Time Statistics** is opened, so a finished match is not "pending" until the next report. The daily report still tries too.
 
+## 📐 Under probability model (shadow mode)
+
+A statistical engine that says whether an alert is a real edge. **It only logs: nothing is sent and no order is placed.**
+
+- **Model** (`goals_model.py`): the pre-game expected total is a Gamma prior on the scoring rate (strength `a`); goals seen so far update it (posterior rate `(a+G)/(b+t)`); the remaining goals are negative binomial (dispersion `r`), with Poisson computed as a benchmark.
+- **Engine** (`under_engine.py`): `evaluate(...)` returns ENTER (edge at least 5 points), WATCH (positive edge below it) or SKIP, with a quarter-Kelly size capped at 5% of the bankroll. It never raises. `format_message` builds the Telegram text (marked `UNPROVEN SEGMENT` until a segment is proven).
+- **Config**: every number is in `under_model.json` (a, r, 93 minutes, threshold, Kelly fraction, cap, fee, spread, `shadow_mode`). A missing or broken file gives the defaults.
+- **Shadow log** (`under_shadow.py`): after each alert a background task reads the pre-game total from the ladder's kickoff prices, evaluates, and writes one row to `shadow_evaluations` (inputs, fair values, edge, decision, the message that would have been sent). Join it to `alert_log` on `token_id` and `alert_sent_at = sent_at` for the outcome. A failure is only logged.
+- **Fit** (offline): `scripts/build_match_dataset.py` builds the per-match table (pre-game total, dated goals, final total) and `scripts/fit_goals_model.py` fits `r` by maximum likelihood and `a` by replay log loss, with a time-based train/test split. First fit on 347 tracked-league matches (23.11 to 17.12.2026): the log loss kept falling as `a` grew (flat from about 128), so the data prefer the pre-game total over in-game updating, and `r` came out near 40, close to Poisson. The defaults of the build prompt (`a=8`, `r=6`) scored worse on the newer matches (0.3474 against 0.3412). Goal times are dated by the latest minute they can have happened (5-minute resolution in most matches). No league has 300 matches, so the model is pooled.
+- **Not proven yet**: the edge itself. It needs the alerts logged from now on, tested out of sample.
+
 ## 🧰 Troubleshooting
 
 **No alerts?** Check:

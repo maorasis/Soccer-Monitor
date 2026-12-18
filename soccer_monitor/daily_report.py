@@ -29,6 +29,7 @@ counts once in the stats. The bottom of the report gives the win rates of the la
 
 import asyncio
 import html
+import json
 import logging
 import math
 import re
@@ -99,17 +100,36 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
         # Match time Polymarket showed when the alert was sent, exactly as received.
         # NULL when it was not shown, and for alerts sent before this column existed.
         db.execute("ALTER TABLE alert_log ADD COLUMN elapsed TEXT")
+    if "score" not in columns:
+        # Score Polymarket showed when the alert was sent, as received. It lags behind goals: see goals_low.
+        db.execute("ALTER TABLE alert_log ADD COLUMN score TEXT")
+    if "goals_low" not in columns:
+        # Goals scored so far that the Under ladder proves (goal_inference), and goals_high the most it allows.
+        # Equal values mean the count is exact. NULL when the ladder could not be read, and for older alerts.
+        db.execute("ALTER TABLE alert_log ADD COLUMN goals_low INTEGER")
+        db.execute("ALTER TABLE alert_log ADD COLUMN goals_high INTEGER")
+    if "ladder" not in columns:
+        # JSON {line: Under price} the goals were inferred from, kept so the inference can be redone later.
+        db.execute("ALTER TABLE alert_log ADD COLUMN ladder TEXT")
     db.execute("CREATE TABLE IF NOT EXISTS daily_reports (day TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
 
 
-def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at: datetime) -> None:
-    """Log one delivered (or possibly delivered) alert for the daily report."""
+def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at: datetime,
+                 goals=None, ladder_prices: dict | None = None) -> None:
+    """Log one delivered (or possibly delivered) alert for the daily report.
+
+    goals is the goal_inference.GoalEstimate of the match at that moment and ladder_prices the
+    {line: Under price} behind it; both are None when the ladder could not be read.
+    """
     with db:
         db.execute("""
-            INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask, elapsed)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask, elapsed,
+                                   score, goals_low, goals_high, ladder)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (token, market.condition_id, sent_at.timestamp(), market.title, market.league, market.line, ask,
-              market.elapsed or None))
+              market.elapsed or None, market.score or None,
+              goals.low if goals else None, goals.high if goals else None,
+              json.dumps({str(line): price for line, price in ladder_prices.items()}) if ladder_prices else None))
 
 
 def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: datetime,

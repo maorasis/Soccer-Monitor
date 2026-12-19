@@ -39,6 +39,7 @@ from daily_report import (
     clean_title,
     prepare_report_tables,
     record_alert,
+    record_halftime,
     record_peak_bids,
     refresh_outcomes,
     run_daily_reports,
@@ -166,7 +167,8 @@ def books_incomplete(markets: dict, books: dict) -> bool:
     return sum(1 for token in markets if token in books) < len(markets) * MIN_BOOK_COVERAGE
 
 
-async def send_halftime_alerts(session, db: sqlite3.Connection, send_text, matches: dict[str, HalftimeMatch]) -> None:
+async def send_halftime_alerts(session, db: sqlite3.Connection, send_text, matches: dict[str, HalftimeMatch],
+                               now: datetime | None = None) -> None:
     """Announce each goalless halftime once. Claimed in SQLite before sending, like the Under alerts."""
     for slug, match in matches.items():
         if db.execute("SELECT 1 FROM halftime_alerted WHERE slug = ?", (slug,)).fetchone():
@@ -183,14 +185,26 @@ async def send_halftime_alerts(session, db: sqlite3.Connection, send_text, match
         with db:
             if not db.execute("INSERT OR IGNORE INTO halftime_alerted VALUES (?)", (slug,)).rowcount:
                 continue
+        ask = bid = None
+        if match.over:
+            try:  # the Over 0.5 price now; a failed read leaves it out and never blocks the alert
+                book = (await fetch_order_books(session, [match.over[1]])).get(match.over[1], {})
+                ask, bid = lowest_ask(book), highest_bid(book)
+            except Exception as exc:
+                logger.warning("Could not read the Over 0.5 book of %s: %s", match.title, exc)
         message = (
             f"⏸ <b>HALFTIME 0-0</b>\n\n"
             f"⚽ <b>{html.escape(clean_title(match.title))}</b>\n"
             f"🏆 {html.escape(match.league)}\n"
             f"🎯 Score: {html.escape(match.score)} · ⏱ {html.escape(match.elapsed)}\n"
-            f"🔗 https://polymarket.com/event/{html.escape(slug)}"
         )
+        if ask is not None or bid is not None:
+            prices = [f"{ask * 100:g}¢ ask" if ask is not None else "", f"{bid * 100:g}¢ bid" if bid is not None else ""]
+            message += f"💰 Over 0.5: {' · '.join(price for price in prices if price)}\n"
+        message += f"🔗 https://polymarket.com/event/{html.escape(slug)}"
         delivered = await send_text(message)
+        if delivered is not False:
+            record_halftime(db, match, ask, bid, now or datetime.now(timezone.utc))
         if delivered is False:
             with db:
                 db.execute("DELETE FROM halftime_alerted WHERE slug = ?", (slug,))  # retry on the next poll
@@ -225,7 +239,7 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
 
     logger.info("Polled %d live Under markets, received %d order books", len(markets), len(books))
     try:
-        await send_halftime_alerts(session, db, send_text, halftime)
+        await send_halftime_alerts(session, db, send_text, halftime, now)
     except Exception:  # a halftime problem must never stop the Under alerts of the same poll
         logger.exception("Halftime alerts failed")
     for token, market in markets.items():

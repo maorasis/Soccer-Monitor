@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from common import parse_game_total_line
-from goal_inference import book_price, infer_goals
+from goal_inference import book_price, infer_goals, whole_game_line
 from config_manager import RuntimeConfig, UNDER_DEFAULT_THRESHOLDS
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
@@ -49,6 +49,9 @@ class HalftimeMatch:
     elapsed: str
     # (line, Under token) of the match's totals, to double-check the goalless score (Polymarket's score lags).
     ladder: tuple = ()
+    # (condition ID, Over token) of the match's whole-game O/U 0.5 market, or () when it lists none: what the
+    # halftime log prices and later looks the result up by.
+    over: tuple = ()
 
 
 # Polymarket marks the break with period "HT" (and an empty elapsed), on the main event and on every sub-event of
@@ -58,6 +61,25 @@ HALFTIME_PERIOD = "HT"
 # the same way comes two hours after it, and is not a 0-0 halftime.
 HALFTIME_MAX_KICKOFF_AGE = timedelta(minutes=90)
 _GOALLESS = re.compile(r"\s*0\s*[-–:]\s*0\s*")
+
+
+def over_half_market(event: dict) -> tuple:
+    """(condition ID, Over token) of an event's whole-game O/U 0.5 market, or () when it has none."""
+    for market in event.get("markets") or []:
+        if market.get("sportsMarketType") != "totals" or whole_game_line(market.get("question") or "") != 0.5:
+            continue
+        try:
+            outcomes, tokens = market["outcomes"], market["clobTokenIds"]
+            if isinstance(outcomes, str):
+                outcomes = json.loads(outcomes)
+            if isinstance(tokens, str):
+                tokens = json.loads(tokens)
+            token = tokens[outcomes.index("Over")]
+        except (KeyError, ValueError, IndexError, TypeError):
+            continue
+        if isinstance(token, str) and token:
+            return str(market.get("conditionId") or ""), token
+    return ()
 
 
 def halftime_match(event: dict, parent: dict, league: str) -> HalftimeMatch | None:
@@ -71,7 +93,7 @@ def halftime_match(event: dict, parent: dict, league: str) -> HalftimeMatch | No
     if not slug:
         return None
     title = parent.get("title") or event.get("title") or ""
-    return HalftimeMatch(league, title, slug, score, "HT", under_ladder(event))
+    return HalftimeMatch(league, title, slug, score, "HT", under_ladder(event), over_half_market(event))
 
 
 def main_event(slug: str, events_by_slug: dict) -> dict:
@@ -209,7 +231,8 @@ async def fetch_live_markets(session, config: RuntimeConfig, now: datetime,
         if halftime is not None and halftime_league in config.halftime_leagues:
             match = None if now - kickoff_time > HALFTIME_MAX_KICKOFF_AGE else halftime_match(event, parent, halftime_league)
             # A match's main event and its sub-events are one match: keep the one that has the totals ladder.
-            if match and (match.slug not in halftime or (match.ladder and not halftime[match.slug].ladder)):
+            if match and (match.slug not in halftime or
+                          (bool(match.over), bool(match.ladder)) > (bool(halftime[match.slug].over), bool(halftime[match.slug].ladder))):
                 halftime[match.slug] = match
         if league not in config.active_leagues:
             continue

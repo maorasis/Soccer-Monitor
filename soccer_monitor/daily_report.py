@@ -66,6 +66,10 @@ STATS_SEPARATOR = "━" * 16
 # Alert price groups for the win rate by price: (upper bound in cents, exclusive; label).
 ASK_BUCKETS = ((84, "<84¢"), (88, "84–87¢"), (float("inf"), "88¢+"))
 # Match-minute groups for the win rate by minute of the alert: (last minute, exclusive upper bound; label).
+# Over 0.5 price groups for the halftime statistics: (upper bound in cents, exclusive; label).
+HALFTIME_ASK_BUCKETS = ((55, "<55¢"), (65, "55–65¢"), (float("inf"), "65¢+"))
+# The 0-0 halftime block of the daily report never takes more than this many characters.
+HALFTIME_MAX_CHARS = 1500
 MINUTE_BUCKETS = ((31, "0–30'"), (61, "31–60'"), (76, "61–75'"), (float("inf"), "76'+"))
 
 
@@ -111,6 +115,21 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     if "ladder" not in columns:
         # JSON {line: Under price} the goals were inferred from, kept so the inference can be redone later.
         db.execute("ALTER TABLE alert_log ADD COLUMN ladder TEXT")
+    # One row per match announced at a goalless halftime: the Over 0.5 price then, and later its result.
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS halftime_log (
+            id INTEGER PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            condition_id TEXT NOT NULL,
+            token_id TEXT NOT NULL,
+            sent_at REAL NOT NULL,
+            title TEXT NOT NULL,
+            league TEXT NOT NULL,
+            ask REAL,
+            bid REAL,
+            outcome TEXT
+        )
+    """)
     db.execute("CREATE TABLE IF NOT EXISTS daily_reports (day TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
 
 
@@ -130,6 +149,24 @@ def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at
               market.elapsed or None, market.score or None,
               goals.low if goals else None, goals.high if goals else None,
               json.dumps({str(line): price for line, price in ladder_prices.items()}) if ladder_prices else None))
+
+
+def record_halftime(db: sqlite3.Connection, match, ask: float | None, bid: float | None, sent_at: datetime) -> None:
+    """Log a goalless halftime with the Over 0.5 ask and bid then (None when the book had none)."""
+    condition_id, token = match.over or ("", "")
+    with db:
+        db.execute("""
+            INSERT OR IGNORE INTO halftime_log (slug, condition_id, token_id, sent_at, title, league, ask, bid)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (match.slug, condition_id, token, sent_at.timestamp(), match.title, match.league, ask, bid))
+
+
+def halftime_rows(db: sqlite3.Connection, start: float | None = None, end: float | None = None) -> list[dict]:
+    """Logged halftimes sent in [start, end) (all of them by default), oldest first."""
+    keys = ("id", "slug", "condition_id", "token_id", "sent_at", "title", "league", "ask", "bid", "outcome")
+    rows = db.execute("SELECT " + ", ".join(keys) + " FROM halftime_log WHERE sent_at >= ? AND sent_at < ? ORDER BY sent_at, id",
+                      (start if start is not None else 0, end if end is not None else 1e18)).fetchall()
+    return [dict(zip(keys, row)) for row in rows]
 
 
 def record_peak_bids(db: sqlite3.Connection, bids: dict[str, float], now: datetime,
@@ -217,7 +254,8 @@ def report_due(config, db: sqlite3.Connection, now: datetime) -> date | None:
     day = local.date() - timedelta(days=1)
     if db.execute("SELECT 1 FROM daily_reports WHERE day = ?", (day.isoformat(),)).fetchone():
         return None
-    if not alerts_for_day(db, day, ZoneInfo(config.monitor_timezone)):
+    zone = ZoneInfo(config.monitor_timezone)
+    if not alerts_for_day(db, day, zone) and not halftime_rows(db, *day_bounds(day, zone)):
         return None
     return day
 
@@ -260,6 +298,24 @@ async def resolve_outcomes(session, db: sqlite3.Connection, alerts: list[dict]) 
     return complete
 
 
+async def resolve_halftime_outcomes(session, db: sqlite3.Connection, rows: list[dict]) -> bool:
+    """Fill in the Over 0.5 result of logged halftimes whose market has resolved. False if a lookup failed."""
+    complete = True
+    for row in rows:
+        if row["outcome"] is not None or not row["condition_id"] or not row["token_id"]:
+            continue
+        try:
+            row["outcome"] = await fetch_outcome(session, row["condition_id"], row["token_id"])
+        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as exc:
+            logger.warning("Could not fetch the Over 0.5 result of %s: %s", row["title"], type(exc).__name__)
+            complete = False
+            continue
+        if row["outcome"] is not None:
+            with db:
+                db.execute("UPDATE halftime_log SET outcome = ? WHERE id = ?", (row["outcome"], row["id"]))
+    return complete
+
+
 def _cents(value: float) -> str:
     return f"{value * 100:+.1f}".rstrip("0").rstrip(".") + "¢"
 
@@ -294,7 +350,10 @@ def pending_outcome_alerts(db: sqlite3.Connection, now: datetime, days: int = 30
 
 async def refresh_outcomes(session, db: sqlite3.Connection) -> bool:
     """Record the result of every recent alert whose market has resolved since. False if a lookup failed."""
-    return await resolve_outcomes(session, db, pending_outcome_alerts(db, datetime.now(timezone.utc)))
+    now = datetime.now(timezone.utc)
+    alerts_complete = await resolve_outcomes(session, db, pending_outcome_alerts(db, now))
+    recent = halftime_rows(db, (now - timedelta(days=30)).timestamp())
+    return await resolve_halftime_outcomes(session, db, recent) and alerts_complete
 
 
 OUTCOME_REFRESH_SECONDS = 3600
@@ -477,6 +536,90 @@ def _league_label(league: str) -> str:
     return f"{flag} {league}" if flag else league
 
 
+def _ht_decided(rows: list[dict]) -> list[dict]:
+    return [row for row in rows if row["outcome"] in (WON, LOST)]
+
+
+def _ht_rate(rows: list[dict]) -> str:
+    """How often Over 0.5 hit (a goal after the break) among decided halftimes, as "75% (3/4)"."""
+    hits = sum(row["outcome"] == WON for row in rows)
+    return f"{round(hits / len(rows) * 100)}% ({hits}/{len(rows)})"
+
+
+def _ht_profit(rows: list[dict]) -> str:
+    """Average profit per share of buying Over 0.5 at the halftime ask, in cents; n/a without a priced row."""
+    values = [(1.0 if row["outcome"] == WON else 0.0) - row["ask"] for row in rows if row["ask"] is not None]
+    if not values:
+        return "n/a"
+    return f"{sum(values) / len(values) * 100:+.1f}¢".replace("-", "−")
+
+
+def _ht_line(row: dict, zone: ZoneInfo) -> str:
+    sent = datetime.fromtimestamp(row["sent_at"], timezone.utc).astimezone(zone).strftime("%H:%M")
+    price = _price(row["ask"]) if row["ask"] is not None else "n/a"
+    won = (1.0 if row["outcome"] == WON else 0.0) - (row["ask"] or 0)
+    if row["outcome"] is None:
+        result = "⏳"
+    elif row["ask"] is None:
+        result = "✅" if row["outcome"] == WON else "❌"
+    else:
+        result = f"{'✅' if row['outcome'] == WON else '❌'} {_cents(won)}"
+    return f"{sent} · Over 0.5 @ {price} → {result}"
+
+
+def halftime_lines(rows: list[dict], zone: ZoneInfo) -> list[str]:
+    """The daily report's 0-0 halftime block: apart from the Under alerts, grouped by league, then by match."""
+    if not rows:
+        return []
+    decided = _ht_decided(rows)
+    head = [STATS_SEPARATOR, f"⏸ <b>0-0 at halftime</b> · {len(rows)} match{'es' if len(rows) != 1 else ''}"]
+    if decided:
+        head.append(f"Over 0.5 hit: {_ht_rate(decided)} · avg {_ht_profit(decided)}")
+    lines = list(head)
+    for index, (league, group) in enumerate(_group(rows, lambda r: r["league"] or "Other").items()):
+        block = ["", f"━━ 🏆 <b>{html.escape(league)}</b> ━━"]
+        for title, matches in _group(group, lambda r: clean_title(r["title"])).items():
+            block += [f"<b>{html.escape(title)}</b>"] + [_ht_line(row, zone) for row in matches]
+        if len("\n".join(lines + block)) > HALFTIME_MAX_CHARS and index:
+            shown = sum(1 for _ in lines if _.startswith("<b>"))
+            lines.append(f"…and {len(rows) - shown} more")
+            break
+        lines += block
+    return lines
+
+
+def halftime_all_time_lines(db: sqlite3.Connection) -> list[str]:
+    """The All-Time Statistics section for 0-0 halftimes: Over 0.5 hit rate, by league and by price."""
+    rows = halftime_rows(db)
+    decided = _ht_decided(rows)
+    if not rows:
+        return []
+    lines = ["", "⏸ 0-0 at halftime"]
+    if decided:
+        lines.append(f"Over 0.5 hit: {_ht_rate(decided)} · avg {_ht_profit(decided)}")
+        by_league = _group(sorted(decided, key=lambda r: r["league"]), lambda r: r["league"] or "Unknown")
+        by_league = dict(sorted(by_league.items(), key=lambda item: _ht_league_rank(item[1]), reverse=True))
+        lines += ["🏆 By league"] + [f"• {_league_label(league)}: {_ht_rate(group)} · {_ht_profit(group)}"
+                                     for league, group in by_league.items()]
+        priced = sorted((r for r in decided if r["ask"] is not None), key=lambda r: r["ask"])
+        by_price = _group(priced, lambda r: next(label for top, label in HALFTIME_ASK_BUCKETS if r["ask"] * 100 < top))
+        if by_price:
+            lines += ["💲 By Over 0.5 price"] + [f"• {label}: {_ht_rate(group)}" for label, group in by_price.items()]
+    pending = len(rows) - len(decided)
+    if pending:
+        lines.append(f"({pending} pending, not counted)" if decided else f"{pending} pending, not counted yet.")
+    return lines
+
+
+def _ht_league_rank(group: list[dict]) -> tuple[float, int]:
+    """Same ranking as _league_rank (Wilson lower bound of the hit rate, then the count) for halftimes."""
+    n = len(group)
+    p = sum(row["outcome"] == WON for row in group) / n
+    z = 1.96
+    margin = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n)
+    return ((p + z * z / (2 * n) - margin) / (1 + z * z / n), n)
+
+
 def all_time_stats_text(db: sqlite3.Connection) -> str:
     """Win rate of every alert ever recorded, overall and per Under line.
 
@@ -487,7 +630,7 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     markets = load_markets(db)
     decided = [a for a in markets if is_win(a) or is_loss(a)]
     if not decided:
-        return "📈 All-time statistics\n\nNo decided alerts yet."
+        return "\n".join(["📈 All-time statistics", "", "No decided alerts yet.", *halftime_all_time_lines(db)])
     pending = len(markets) - len(decided)
     lines = ["📈 All-time statistics", "", f"Wins: {_rate(decided)}"]
     by_line = _group(sorted(decided, key=lambda a: a["line"]), lambda a: a["line"])
@@ -508,15 +651,17 @@ def all_time_stats_text(db: sqlite3.Connection) -> str:
     if pending:
         lines.append("")
         lines.append(f"{pending} pending alert{'s' if pending != 1 else ''} not counted.")
-    return "\n".join(lines)
+    return "\n".join(lines + halftime_all_time_lines(db))
 
 
-def format_report(day: date, alerts: list[dict], zone: ZoneInfo, history: list[dict] | None = None) -> str:
+def format_report(day: date, alerts: list[dict], zone: ZoneInfo, history: list[dict] | None = None,
+                  halftime: list[dict] | None = None) -> str:
     """Build the HTML report text for one day's alerts, grouped by league and match.
 
-    `history` holds the alerts of the last STATS_DAYS days, for the win rates at the bottom.
+    `history` holds the alerts of the last STATS_DAYS days, for the win rates at the bottom, and `halftime`
+    the day's 0-0 halftimes, shown in a block of their own between the Under alerts and those win rates.
     """
-    footer = stats_lines(history or [])
+    footer = ([""] + halftime_lines(halftime or [], zone) if halftime else []) + stats_lines(history or [])
     wins = sum(is_win(a) for a in alerts)
     losses = sum(is_loss(a) for a in alerts)
     pending = len(alerts) - wins - losses
@@ -524,13 +669,14 @@ def format_report(day: date, alerts: list[dict], zone: ZoneInfo, history: list[d
     tracked = [a for a in alerts if a["peak_bid"] is not None]
     hit = [a for a in tracked if target_sell_price(a["peak_bid"]) is not None]
 
-    lines = [
-        f"🗓 <b>Daily report · {day.isoformat()}</b>",
-        "",
-        f"Alerts: {len(alerts)} on {len(matches)} match{'es' if len(matches) != 1 else ''}",
-        f"✅ Wins: {wins} · ❌ {losses}" + (f" · ⏳ {pending} pending" if pending else ""),
-        f"<i>Win = ✅ Under or 🎯 {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢</i>",
-    ]
+    lines = [f"🗓 <b>Daily report · {day.isoformat()}</b>"]
+    if alerts or not halftime:
+        lines += [
+            "",
+            f"Alerts: {len(alerts)} on {len(matches)} match{'es' if len(matches) != 1 else ''}",
+            f"✅ Wins: {wins} · ❌ {losses}" + (f" · ⏳ {pending} pending" if pending else ""),
+            f"<i>Win = ✅ Under or 🎯 {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢</i>",
+        ]
     if tracked:
         lines.append(f"🎯 Exit at {SELL_TARGET_MIN * 100:g}–{SELL_TARGET_MAX * 100:g}¢ possible: "
                      f"{len(hit)}/{len(tracked)} alerts")
@@ -567,7 +713,9 @@ async def send_due_report(session, config, db: sqlite3.Connection, send_text, no
         return False
     zone = ZoneInfo(config.monitor_timezone)
     alerts = alerts_for_day(db, day, zone)
+    halftime = halftime_rows(db, *day_bounds(day, zone))
     complete = await resolve_outcomes(session, db, alerts)
+    complete = await resolve_halftime_outcomes(session, db, halftime) and complete
     if not complete and now.astimezone(zone).time() < REPORT_DEADLINE:
         return False  # retry the failed lookups on the next check
 
@@ -577,7 +725,7 @@ async def send_due_report(session, config, db: sqlite3.Connection, send_text, no
     day_ids = {alert["id"] for alert in alerts}
     await resolve_outcomes(session, db, [a for a in history if a["id"] not in day_ids])
 
-    delivered = await send_text(format_report(day, alerts, zone, history))
+    delivered = await send_text(format_report(day, alerts, zone, history, halftime))
     if delivered is False:
         return False  # explicit failure: retry on the next check
     # Delivered, or uncertain: Telegram may already have shown it, so do not repeat it.

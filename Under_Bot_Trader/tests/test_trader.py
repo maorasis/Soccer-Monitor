@@ -674,8 +674,13 @@ class TraderTests(unittest.TestCase):
         self.broker.buy_fak = lambda *args: Fill('buy1', D(0), D(0))  # accepted, "delayed", nothing reported
         self.broker.held = D('71.17')
         self.alert(5.5, 0.84)
+        # 71.17 shares is ~$60 of the $100 bet: the rest is bought as the book allows, then the sell order rests.
+        self.assertEqual(self.store.positions('OPEN'), [])
+        self.assertEqual(len(self.store.positions('ACCUMULATING')), 1)
+        self.broker.buy_fak = FakeBroker.buy_fak.__get__(self.broker)
+        self.trader.cycle_positions()
         position = self.store.positions('OPEN')[0]
-        self.assertEqual(D(position['shares']), D('71.17'))
+        self.assertGreater(D(position['shares']), D('71.17'))  # the rest was bought
         self.assertEqual(position['tp_order_id'], 'tp1')
         self.assertTrue(any('Bought' in n or '🟢' in n for n in self.notes.sent))
         self.assertEqual(self.decisions(), ['EXECUTED'])

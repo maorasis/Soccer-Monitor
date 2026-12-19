@@ -46,7 +46,7 @@ Every alert is first **written to its match's history, even if it is rejected**.
 | 📊 Line | Only U5.5, U6.5, U7.5, U8.5 | `REJECT_LINE` |
 | 💰 Price | Inside the range above | `REJECT_PRICE` |
 | ⛔ Blacklist | The match is blacklisted (below) | `REJECT_BLACKLIST` / `REJECT_DELTA_T` |
-| 1️⃣ One shot | **One** position per match, ever. No adding, no averaging down | `REJECT_ALREADY_TRADED` |
+| 1️⃣ One shot | **One** position per match, ever. No second entry and no averaging down; only the first entry is topped up to the bet size (see Trade lifecycle) | `REJECT_ALREADY_TRADED` |
 | 🧮 Portfolio | At most **10** open positions and at least the **bet size** in USDC free | `REJECT_PORTFOLIO` |
 | 🕒 Freshness | Alert not older than 90 s | `REJECT_STALE` |
 | ⏸ Paused | Trading is paused in the menu | `REJECT_PAUSED` |
@@ -72,7 +72,12 @@ A skipped trade leaves the match free for a later alert.
 
 ## 💼 Trade lifecycle
 
-**1. Entry:** one **FAK** buy of the bet size, with the best ask as the price limit. A partial fill is kept and never topped up. Zero shares means no position.
+**1. Entry:** a **FAK** buy of the bet size, with the best ask as the price limit. Zero shares means no position.
+
+- 🧱 **Buy what the book allows, then the rest.** After a goal the book reorganises, and for a moment the spread, price and depth do not all hold together. A partial first fill is therefore not final: the position stays `ACCUMULATING` and every 3 s the bot reads the book. Whenever it is settled (spread ≤ 5¢) and the best ask is within the entry cap (alert + 1¢, never above the line's range top), it buys the **remaining** amount with another FAK. It stops when the bet is bought, the remainder is under **$1**, **10 minutes** have passed, or the exchange refused 3 times.
+- 👛 The wallet is the truth: shares that arrive beyond what was recorded (a delayed match) are added. After a buy the exchange accepted without a fill, the bot waits 6 s before the next one, so nothing is bought twice.
+- ⏱️ When the response says nothing filled but shares show up in the wallet, the bot waits until two checks in a row show the same balance before recording it.
+- 📣 The 🟢 Bought message and the 95¢ sell order come once the position is complete (average price, all shares). While it accumulates there is no stop loss and no sell order, for at most 10 minutes.
 
 **2. Take profit:** a resting **post-only** sell (no taker fee).
 
@@ -230,6 +235,7 @@ Thu 10 Dec · 3 trades · 1✅ 1❌ 1⏳ · −$38.80
 | --- | --- |
 | 🟢 **Bought** | A buy filled: league, match, line, alert price vs filled price and difference, shares, cost and estimated fee, the sell order's price, seconds from the alert |
 | ✅ / 🔻 **Sold** | A position ended (🎯 take profit, 🛡️ stop loss, 🏁 settled): bought price → sold price, money in and out, **net** result, minutes held |
+| ⚠️ **Stop loss not executed** | The stop loss is due but nobody has bought at its price for **3 minutes in a row** and the shares are still held. At most once per 10 min; the bot keeps trying. A sale the exchange confirms late is checked against the wallet and booked as a normal Sold message with an estimated price |
 | ⏳ Holding | The 60-minute hold started: a sell at 98¢ now rests |
 | ⚠️ / 🛑 Problems | Entry rejected, sell order not placed, low USDC, an entry never confirmed, a sell order that could not be cancelled at settlement, any ERROR in the log (once per 15 min per place in the code) |
 | 🛑 / ✅ Outage | Cycles failing for 60 s (reminder every 5 min), then "working again" |

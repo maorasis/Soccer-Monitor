@@ -90,6 +90,7 @@ def get_main_menu_kb():
     buttons = [
         [InlineKeyboardButton(text="⚙️ Edit Thresholds", callback_data="menu_thresholds")],
         [InlineKeyboardButton(text="🏆 Manage Leagues", callback_data="menu_leagues")],
+        [InlineKeyboardButton(text="⏸ Halftime 0-0 Alerts", callback_data="menu_halftime")],
         [InlineKeyboardButton(text="📋 View Thresholds", callback_data="view_thresholds:0")],
         [InlineKeyboardButton(text="⚽ Live Markets", callback_data="live_markets:0")],
         [InlineKeyboardButton(text="⚙️ Settings", callback_data="menu_settings")],
@@ -167,6 +168,19 @@ def get_leagues_menu_kb():
         
     buttons.append([InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def get_halftime_menu_kb():
+    buttons = [[InlineKeyboardButton(text="✅ All leagues", callback_data="halftime_all:1"),
+                InlineKeyboardButton(text="❌ None", callback_data="halftime_all:0")]]
+    for league, data in SUPPORTED_LEAGUES.items():
+        status = "✅" if league in config.halftime_leagues else "❌"
+        buttons.append([InlineKeyboardButton(text=f"{status}   {league}   {data.get('flag', '')}".strip(),
+                                             callback_data=f"toggle_ht_{league}")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Back to Main Menu", callback_data="menu_main")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+HALFTIME_MENU_TEXT = ("⏸ *Halftime 0-0 Alerts*\nGet a message when a match in a selected league "
+                      "goes into halftime goalless. Independent of the Under alerts and of Manage Leagues.")
 
 
 @router.message(Command("menu", "start"))
@@ -662,6 +676,34 @@ async def cb_menu_leagues(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text("🏆 *Manage Leagues*\nTap to toggle monitoring:", reply_markup=get_leagues_menu_kb(), parse_mode="Markdown")
     await callback.answer()
+
+@router.callback_query(F.data == "menu_halftime")
+async def cb_menu_halftime(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text(HALFTIME_MENU_TEXT, reply_markup=get_halftime_menu_kb(), parse_mode="Markdown")
+    await callback.answer()
+
+@router.callback_query(F.data.startswith("toggle_ht_"))
+async def cb_toggle_halftime_league(callback: CallbackQuery):
+    league = callback.data.replace("toggle_ht_", "")
+    if league not in SUPPORTED_LEAGUES:
+        await callback.answer("Unknown league")
+        return
+    enabled = config.toggle_halftime_league(league)
+    await callback.message.edit_reply_markup(reply_markup=get_halftime_menu_kb())
+    await callback.answer(f"{league}: halftime alert {'on' if enabled else 'off'}")
+
+@router.callback_query(F.data.in_({"halftime_all:1", "halftime_all:0"}))
+async def cb_halftime_all(callback: CallbackQuery):
+    enable = callback.data.endswith("1")
+    if not config.set_halftime_leagues(enable):
+        await callback.answer("Could not save the setting", show_alert=True)
+        return
+    try:
+        await callback.message.edit_reply_markup(reply_markup=get_halftime_menu_kb())
+    except TelegramBadRequest:
+        pass  # nothing changed
+    await callback.answer("All leagues on" if enable else "All leagues off")
 
 @router.callback_query(F.data.startswith("toggle_league_"))
 async def cb_toggle_league(callback: CallbackQuery):

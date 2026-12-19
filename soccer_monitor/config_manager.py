@@ -102,6 +102,8 @@ class RuntimeConfig:
 
         # Default settings
         self.active_leagues: List[str] = list(DEFAULT_ACTIVE_LEAGUES)
+        # Leagues whose goalless halftimes are announced; independent of active_leagues, none by default.
+        self.halftime_leagues: List[str] = []
         self.under_thresholds: Dict[str, Dict[str, float]] = {}
         self.monitor_start = "14:00"
         self.monitor_end = "23:00"
@@ -124,6 +126,9 @@ class RuntimeConfig:
                     data = json.load(f)
                 self.active_leagues = data.get("active_leagues", self.active_leagues)
                 self.under_thresholds = data.get("under_thresholds", {})
+                halftime = data.get("halftime_leagues", [])
+                if isinstance(halftime, list):
+                    self.halftime_leagues = [name for name in SUPPORTED_LEAGUES if name in halftime]
                 cooldown = data.get("alert_cooldown_minutes", DEFAULT_ALERT_COOLDOWN_MINUTES)
                 if type(cooldown) is int and MIN_ALERT_COOLDOWN_MINUTES <= cooldown <= MAX_ALERT_COOLDOWN_MINUTES:
                     self.alert_cooldown_minutes = cooldown
@@ -153,6 +158,7 @@ class RuntimeConfig:
         """Replace the config file atomically; return False on any write failure."""
         data = {
             "active_leagues": self.active_leagues,
+            "halftime_leagues": self.halftime_leagues,
             "monitor_schedule": {"start": self.monitor_start, "end": self.monitor_end},
             "alert_cooldown_minutes": self.alert_cooldown_minutes,
             "fair_value_enabled": self.fair_value_enabled,
@@ -314,6 +320,28 @@ class RuntimeConfig:
             self.active_leagues.append(league_name)
             self.save()
             return True
+
+    def toggle_halftime_league(self, league_name: str) -> bool:
+        """Toggle the 0-0 halftime alert of a league. Return the new state; roll back if saving fails."""
+        if league_name not in SUPPORTED_LEAGUES:
+            raise ValueError("Invalid league")
+        previous = self.halftime_leagues
+        enabled = league_name not in previous
+        chosen = {*previous, league_name} if enabled else set(previous) - {league_name}
+        self.halftime_leagues = [name for name in SUPPORTED_LEAGUES if name in chosen]
+        if self.save():
+            return enabled
+        self.halftime_leagues = previous
+        return not enabled
+
+    def set_halftime_leagues(self, enabled: bool) -> bool:
+        """Switch the 0-0 halftime alert on for every supported league, or off for all; roll back if saving fails."""
+        previous = self.halftime_leagues
+        self.halftime_leagues = list(SUPPORTED_LEAGUES) if enabled else []
+        if self.save():
+            return True
+        self.halftime_leagues = previous
+        return False
 
     def use_league_tags(self, db: sqlite3.Connection) -> None:
         """Seed the runtime mapping in the monitor's existing SQLite database."""

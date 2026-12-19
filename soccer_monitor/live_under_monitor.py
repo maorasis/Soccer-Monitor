@@ -47,6 +47,7 @@ from daily_report import (
 from under_shadow import start_shadow_evaluation
 from market_discovery import (
     POLL_INTERVAL_SECONDS,
+    HalftimeMatch,
     UnderMarket,
     fetch_live_markets,
     fetch_order_books,
@@ -71,6 +72,8 @@ def prepare_alert_history(db: sqlite3.Connection) -> None:
             due_at REAL
         )
     """)
+    # One row per match whose goalless halftime was announced: it is announced once.
+    db.execute("CREATE TABLE IF NOT EXISTS halftime_alerted (slug TEXT PRIMARY KEY)")
     prepare_report_tables(db)
 
 
@@ -163,6 +166,40 @@ def books_incomplete(markets: dict, books: dict) -> bool:
     return sum(1 for token in markets if token in books) < len(markets) * MIN_BOOK_COVERAGE
 
 
+async def send_halftime_alerts(session, db: sqlite3.Connection, send_text, matches: dict[str, HalftimeMatch]) -> None:
+    """Announce each goalless halftime once. Claimed in SQLite before sending, like the Under alerts."""
+    for slug, match in matches.items():
+        if db.execute("SELECT 1 FROM halftime_alerted WHERE slug = ?", (slug,)).fetchone():
+            continue
+        if match.ladder:
+            try:
+                # Polymarket's score lags behind goals: a collapsed Under line proves a goal the score has not shown.
+                goals, _ = await goals_from_ladder(session, match.ladder)
+            except Exception as exc:
+                logger.warning("Could not double-check the halftime score of %s: %s", match.title, exc)
+            else:
+                if goals.low > 0:
+                    continue  # looked again on the next poll
+        with db:
+            if not db.execute("INSERT OR IGNORE INTO halftime_alerted VALUES (?)", (slug,)).rowcount:
+                continue
+        message = (
+            f"⏸ <b>HALFTIME 0-0</b>\n\n"
+            f"⚽ <b>{html.escape(clean_title(match.title))}</b>\n"
+            f"🏆 {html.escape(match.league)}\n"
+            f"🎯 Score: {html.escape(match.score)} · ⏱ {html.escape(match.elapsed)}\n"
+            f"🔗 https://polymarket.com/event/{html.escape(slug)}"
+        )
+        delivered = await send_text(message)
+        if delivered is False:
+            with db:
+                db.execute("DELETE FROM halftime_alerted WHERE slug = ?", (slug,))  # retry on the next poll
+        elif delivered:
+            logger.info("Halftime 0-0 alert sent for %s", match.title)
+        else:
+            logger.warning("Uncertain Telegram delivery for the halftime alert of %s. It will not be repeated.", match.title)
+
+
 async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send_text,
                     health: ApiHealth, now: datetime, auto_seller=None) -> None:
     """Fetch markets and books, send alerts and record the bids the daily report tracks.
@@ -170,8 +207,9 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
     A qualifying token is claimed in SQLite before delivery. An explicit failure
     releases the claim for retry; uncertain delivery retains it to avoid duplicates.
     """
+    halftime: dict[str, HalftimeMatch] = {}
     try:
-        markets, books = await fetch_market_books(session, config, health, now)
+        markets, books = await fetch_market_books(session, config, health, now, halftime)
     except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError) as exc:
         health.poll_failed(exc)
         return
@@ -186,6 +224,10 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
         auto_seller.note_markets(markets)  # so a position on a market that has not alerted yet is still covered
 
     logger.info("Polled %d live Under markets, received %d order books", len(markets), len(books))
+    try:
+        await send_halftime_alerts(session, db, send_text, halftime)
+    except Exception:  # a halftime problem must never stop the Under alerts of the same poll
+        logger.exception("Halftime alerts failed")
     for token, market in markets.items():
         if market.league not in config.active_leagues:
             continue
@@ -272,12 +314,15 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
     record_peak_bids(db, bids, now)
 
 
-async def fetch_market_books(session, config, health, now):
-    """Fetch complete market discovery and order books, or raise on failure."""
+async def fetch_market_books(session, config, health, now, halftime=None):
+    """Fetch complete market discovery and order books, or raise on failure.
+
+    A dict passed as halftime is filled with the goalless halftimes of the same scan.
+    """
     dependency = DEP_GAMMA
     try:
-        markets = await fetch_live_markets(session, config, now)
-        if config.active_leagues:
+        markets = await fetch_live_markets(session, config, now, halftime)
+        if config.active_leagues or (halftime is not None and config.halftime_leagues):
             health.ok(DEP_GAMMA, f"{len(markets)} live Under markets")
         dependency = DEP_BOOKS
         books = await fetch_order_books(session, list(markets))

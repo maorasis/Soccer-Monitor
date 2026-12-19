@@ -1,6 +1,7 @@
 """Shared discovery and market eligibility for alerts and on-demand diagnostics."""
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -36,6 +37,41 @@ class UnderMarket:
     ladder: tuple = ()
     # Kickoff as a unix time (0 when unknown): the shadow engine reads the pre-game prices up to it.
     kickoff: float = 0.0
+
+
+@dataclass(frozen=True)
+class HalftimeMatch:
+    """A live match at halftime with no goals, in a league whose 0-0 halftime alert is on."""
+    league: str
+    title: str
+    slug: str
+    score: str
+    elapsed: str
+    # (line, Under token) of the match's totals, to double-check the goalless score (Polymarket's score lags).
+    ladder: tuple = ()
+
+
+# Polymarket marks the break with period "HT" (and an empty elapsed), on the main event and on every sub-event of
+# the match; read from the live API: 1H/2H while playing, HT at halftime, VFT when finished.
+HALFTIME_PERIOD = "HT"
+# A real half-time break comes about an hour after kickoff (even with delays); an extra-time break labelled
+# the same way comes two hours after it, and is not a 0-0 halftime.
+HALFTIME_MAX_KICKOFF_AGE = timedelta(minutes=90)
+_GOALLESS = re.compile(r"\s*0\s*[-–:]\s*0\s*")
+
+
+def halftime_match(event: dict, parent: dict, league: str) -> HalftimeMatch | None:
+    """The goalless halftime an event shows, or None. Needs period "HT" and a 0-0 score, both
+    read from the event or else its main event."""
+    period = str(event.get("period") or parent.get("period") or "").strip().upper()
+    score = str(event.get("score") or parent.get("score") or "").strip()
+    if period != HALFTIME_PERIOD or not _GOALLESS.fullmatch(score):
+        return None
+    slug = parent.get("slug") or event.get("slug") or ""
+    if not slug:
+        return None
+    title = parent.get("title") or event.get("title") or ""
+    return HalftimeMatch(league, title, slug, score, "HT", under_ladder(event))
 
 
 def main_event(slug: str, events_by_slug: dict) -> dict:
@@ -142,9 +178,14 @@ def under_ladder(event: dict) -> tuple:
     return tuple(sorted(ladder.items()))
 
 
-async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> dict[str, UnderMarket]:
-    """Return eligible live Under markets keyed by token ID."""
-    if not config.active_leagues:
+async def fetch_live_markets(session, config: RuntimeConfig, now: datetime,
+                             halftime: dict | None = None) -> dict[str, UnderMarket]:
+    """Return eligible live Under markets keyed by token ID.
+
+    When a dict is given, it also receives the goalless halftimes of the leagues in
+    config.halftime_leagues, keyed by match slug, from the same scan.
+    """
+    if not config.active_leagues and not (halftime is not None and config.halftime_leagues):
         return {}
 
     now = now.astimezone(timezone.utc)
@@ -161,11 +202,19 @@ async def fetch_live_markets(session, config: RuntimeConfig, now: datetime) -> d
         reason, elapsed = event_live_status(event, main_event(event.get("slug") or "", events_by_slug), now)
         if reason:
             continue
+        parent = main_event(event.get("slug") or "", events_by_slug)
+        kickoff_time = datetime.fromisoformat(event["startTime"].replace("Z", "+00:00"))  # validated above
         league = event_league(event, config)
+        halftime_league = league or event_league(parent, config)
+        if halftime is not None and halftime_league in config.halftime_leagues:
+            match = None if now - kickoff_time > HALFTIME_MAX_KICKOFF_AGE else halftime_match(event, parent, halftime_league)
+            # A match's main event and its sub-events are one match: keep the one that has the totals ladder.
+            if match and (match.slug not in halftime or (match.ladder and not halftime[match.slug].ladder)):
+                halftime[match.slug] = match
         if league not in config.active_leagues:
             continue
         ladder = under_ladder(event)
-        kickoff = datetime.fromisoformat(event["startTime"].replace("Z", "+00:00")).timestamp()  # validated above
+        kickoff = kickoff_time.timestamp()
 
         for market in event.get("markets") or []:
             line, token, reason = under_market(market)

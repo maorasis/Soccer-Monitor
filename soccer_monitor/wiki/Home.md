@@ -47,9 +47,14 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | --- | --- |
 | ⚙️ **Edit Thresholds** | Change a limit (see below) |
 | 🏆 **Manage Leagues** | Tap a league to toggle ✅ / ❌. Disabling keeps its limits. |
+| ⏸ **Halftime 0-0 Alerts** | Pick the leagues (✅ / ❌, or **All leagues** / **None**) where you want a message when a match goes into halftime goalless. Off for every league by default; independent of Manage Leagues and of the Under limits. See below. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now, with the score and match minute. 🔄 **Refresh** reloads the current page. Never sends alerts. |
 | ⚙️ **Settings** | 📊 Status (leagues, schedule, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line (🥇🥈🥉 for the three best win rates), per league (with its country flag, best first: ranked by win rate weighted by how many alerts it rests on, so 100% from 2 alerts sits below 80% from 50) per match minute of the alert (0–30', 31–60', 61–75', 76'+, with the average profit per share) and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+
+## ⏸ Halftime 0-0 alerts
+
+For each league you switch on in **Halftime 0-0 Alerts**, the bot sends one message when a live match is at the break with a 0-0 score: title, league, score and a Polymarket link. Polymarket marks the break with `period: "HT"` (its `elapsed` is empty then; the other periods are `1H`, `2H` and `VFT`), on the match's main event and on every sub-event, so the bot counts them as one match. Each match is announced once (kept in the `halftime_alerted` table). It uses the same polling and monitoring hours as the Under alerts, and needs no Under market. Before sending, the bot double-checks the totals ladder (Polymarket's score lags behind goals): if a collapsed Under line proves a goal, the alert waits and is judged again on the next poll. A match whose score field is empty is not announced, nor one that kicked off over 90 minutes ago (an extra-time break is not a halftime).
 
 ## 🛡️ Auto Stop Loss
 
@@ -178,8 +183,8 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 
 **💾 State**
 
-- `config_state.json`: leagues, limits, cooldown, schedule, auto-sell switch and stop percent. Saved atomically. Not reloaded if edited by hand.
-- `live_under_alerts.sqlite3`: claimed alerts, rearms, `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, the peak bid and **low bid** after it, and the goals so far: see below), `stop_sales` (every Auto Stop Loss sale), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.**
+- `config_state.json`: leagues, halftime-alert leagues, limits, cooldown, schedule, auto-sell switch and stop percent. Saved atomically. Not reloaded if edited by hand.
+- `live_under_alerts.sqlite3`: claimed alerts, rearms, `halftime_alerted`, `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, the peak bid and **low bid** after it, and the goals so far: see below), `stop_sales` (every Auto Stop Loss sale), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.**
 
 **Goals so far in each alert.** Polymarket's score field updates too slowly to be trusted, so `alert_log` keeps it only as received (`score`) and takes the real count from the market: Under (n − 0.5) pays 0 from the n-th goal, so its price collapses to about zero (0.05¢; the bot treats 0.2¢ or less as lost, since a live line in a lopsided game can trade as low as 0.4¢). When an alert is sent the bot reads the order books of the match's whole-game totals ladder (one extra request, only at an alert) and stores `goals_low` (goals proven by collapsed lines), `goals_high` (the most the live lines allow; equal to `goals_low` when exact) and `ladder` (the JSON `{line: Under price}` it used, so the inference can be redone). A failed read leaves them empty and never blocks the alert. The logic is `goal_inference.py`; `scripts/reconstruct_goals.py` runs the same function on Polymarket's price history to rebuild the goals of older alerts (alerts before this column existed have none) and check them against the settled scores. Caveat: a cup tie's final score in Polymarket can include a penalty shootout, which the totals ignore.
 - `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and for the Auto Stop Loss `SOCCER_SELL_PRIVATE_KEY`, `SOCCER_SELL_WALLET_ADDRESS` (the key can sell everything in that wallet). 🔐 Never commit it.

@@ -91,7 +91,7 @@ class Menu:
 
     def status_text(self):
         paused = self.settings.paused
-        open_positions = self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ENTERING')
+        open_positions = self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ENTERING', 'ACCUMULATING')
         state = '⏸ <b>Paused</b>: no new buys. Open positions are still managed (sell orders, stops).' if paused \
             else '▶️ <b>Trading</b>'
         text = ['📊 <b>Status</b>', '', state, f'💵 Bet size: ${self.settings.stake:f}', self.hours_line(),
@@ -137,13 +137,13 @@ class Menu:
     def health_screen(self):
         newest = self.trader.newest_alert_ts() if self.trader else None
         failures = self.trader.failures if self.trader else 0
-        open_count = len(self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ENTERING'))
+        open_count = len(self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ENTERING', 'ACCUMULATING'))
         text = views.health_text(self.health, self.hours_line(), newest, self.now(), open_count, failures)
         return text, {'inline_keyboard': [[button('🔄 Refresh', 'menu_health')], back_row(*SETTINGS_BACK)]}
 
     def balance_screen(self):
         cash = self.trader.cash_or_none() if self.trader else None
-        active = self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ENTERING')
+        active = self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ENTERING', 'ACCUMULATING')
         now = self.clock()
         midnight = now.astimezone(report.ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
         net = lambda rows: sum((report.D(r['net_pnl_usdc']) for r in rows), report.D(0))

@@ -18,12 +18,13 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 
 import hours
 import rules
-from broker import Broker, OrderRejected, OutcomeUnknown, auth_failure, describe_failure, redact, transient
+from broker import Broker, Fill, OrderRejected, OutcomeUnknown, auth_failure, describe_failure, redact, transient
 from menu import Menu
 from notify import ErrorAlertHandler, Notifier
 from rules import Alert, D, MatchView
@@ -46,6 +47,15 @@ REPORT_HOUR = 9  # the daily report goes out from 09:00 Israel time
 MIN_ORDER_SHARES = D(5)  # Polymarket's minimum order size; fewer shares cannot be sold and wait for settlement
 LATE_FILL_CHECKS = 4  # wallet checks, LATE_FILL_SECONDS apart, after an order that reported no fill
 LATE_FILL_SECONDS = 2
+LATE_FILL_SETTLE_CHECKS = 4  # extra wallet checks until the balance stops growing (a delayed match lands in parts)
+# After the first fill the rest of the bet is bought as the book allows, never above the entry price cap.
+ACCUMULATE_SECONDS = 600  # stop topping up this long after the entry began
+ACCUMULATE_RETRY_SECONDS = 3  # between top-up attempts
+ACCUMULATE_DELAYED_SECONDS = 6  # wait after a top-up the exchange accepted without a fill, so it is not bought twice
+ACCUMULATE_MAX_REJECTIONS = 3
+SL_UNFILLED_ALERT_SECONDS = 180  # a stop loss that found no buyer for this long is reported
+SL_UNFILLED_GAP_SECONDS = 30  # attempts further apart than this are not one streak (the price left the window)
+MIN_TOPUP_USDC = D(1)  # Polymarket's minimum market order; a smaller remainder is not bought
 ORPHAN_WINDOW_SECONDS = 86400  # an entry closed as "not filled" is re-checked against the wallet for this long
 ORPHAN_CHECK_SECONDS = 600
 ENTERING_GIVE_UP_SECONDS = 300 # an unconfirmed entry is closed only after this long with no shares on the chain
@@ -85,16 +95,19 @@ def bought_message(alert, position, shares, usdc, entry_fee, entry):
     return '\n'.join(lines)
 
 
-def sold_message(position, exit_type, price, received, pnl, now):
+def sold_message(position, exit_type, price, received, pnl, now, note=None):
     held = int((now - (position['entry_ts'] or now)) // 60)
     icon = '✅' if pnl > 0 else '🔻'
     league = position['league'] or ''
-    return '\n'.join([
+    lines = [
         f'{icon} <b>Sold</b> · {EXIT_LABELS.get(exit_type, exit_type)}' + (f' · {html.escape(league)}' if league else ''),
         f'⚽ {html.escape(clean_title(position["title"]) or position["match_id"])} · Under {position["line"]:g}',
         f'📈 Bought {cents(position["entry_price"])} → sold {cents(price)}',
         f'🧾 ${D(position["usdc_invested"]):.2f} in → ${received:.2f} out',
-        f'💵 Net {dollars(pnl)} · held {held} min'])
+        f'💵 Net {dollars(pnl)} · held {held} min']
+    if note:
+        lines.append(f'ℹ️ {note}')
+    return '\n'.join(lines)
 
 
 class Trader:
@@ -112,6 +125,9 @@ class Trader:
         self.orphan_checked = {}
         self.gone_seen = set()
         self.tp_retry_at = {}
+        self.accumulate_at = {}
+        self.sl_unfilled = {}
+        self.accumulate_rejections = {}
         self.failing_since = None
         self.outage_notified = False
         self.report_retry_at = 0.0
@@ -265,8 +281,8 @@ class Trader:
             if late > 0:
                 logger.warning('Order reported no fill for %s but %s shares arrived; recording the entry', alert.match_id, late)
                 self.store.log_alert(alert, 'EXECUTED', check.best_ask, check.spread)
-                self.open_position(position_id, alert, late, late * check.best_ask, received=received,
-                                   price=check.best_ask, tick=book.tick)
+                self.after_first_fill(position_id, alert, late, late * check.best_ask, stake, received=received,
+                                      price=check.best_ask, tick=book.tick)
                 return
             if fill.order_id:  # accepted but not matched yet: reconcile keeps watching the wallet
                 self.store.log_alert(alert, 'EXECUTED_UNCONFIRMED', check.best_ask, check.spread)
@@ -277,7 +293,7 @@ class Trader:
             self.store.log_alert(alert, 'SKIP_NOT_FILLED', check.best_ask, check.spread)
             return
         self.store.log_alert(alert, 'EXECUTED', check.best_ask, check.spread)
-        self.open_position(position_id, alert, fill.shares, fill.usdc, received=received, tick=book.tick)
+        self.after_first_fill(position_id, alert, fill.shares, fill.usdc, stake, received=received, tick=book.tick)
 
     def late_shares(self, token):
         """Shares of the token in the wallet, checked for ~6 s after an order that reported no fill."""
@@ -289,10 +305,39 @@ class Trader:
                     raise
                 held = D(0)
             if held >= D('0.01'):
-                return held
+                return self.settled_shares(token, held)
             if attempt < LATE_FILL_CHECKS - 1:
                 self.sleep(LATE_FILL_SECONDS)
         return D(0)
+
+    def settled_shares(self, token, held):
+        """A delayed match can land in parts: wait until two checks in a row show the same balance."""
+        for _ in range(LATE_FILL_SETTLE_CHECKS):
+            self.sleep(LATE_FILL_SECONDS)
+            try:
+                again = self.broker.shares_held(token)
+            except Exception as exc:
+                if not transient(exc):
+                    raise
+                return held
+            if again <= held:
+                return held
+            held = again
+        return held
+
+    def after_first_fill(self, position_id, alert, shares, usdc, stake, received=None, price=None, tick=None):
+        """The first buy filled `usdc` of the `stake`. A real part is left to buy: keep the position ACCUMULATING and
+        top it up as the book allows; the take-profit and the Bought message wait for the whole position."""
+        if stake - usdc < MIN_TOPUP_USDC:
+            self.open_position(position_id, alert, shares, usdc, received=received, price=price, tick=tick)
+            return
+        entry = price if price is not None else usdc / shares
+        now = self.clock()
+        self.store.update_position(
+            position_id, status='ACCUMULATING', entry_price=entry, shares=shares, usdc_invested=usdc, entry_ts=now,
+            latency_ms=None if received is None else int((now - alert.ts) * 1000),
+            slippage_cents=(entry - alert.price) * 100, target_usdc=stake, cap_price=rules.max_entry_price(alert))
+        logger.info('%s bought $%s of $%s; buying the rest as the book allows', alert.match_id, usdc, stake)
 
     def open_position(self, position_id, alert, shares, usdc, received=None, price=None, tick=None):
         entry = price if price is not None else usdc / shares
@@ -380,39 +425,109 @@ class Trader:
         self.store.update_position(position['position_id'], shares=D(position['shares']) - shares, realized_usdc=realized)
         return self.store.position(position['position_id'])
 
-    def sold(self, position, fill, exit_type, taker):
+    def sold(self, position, fill, exit_type, taker, note=None):
         """A sell filled `fill.shares`: close the position when none are left, else bank it and carry on."""
         price = fill.usdc / fill.shares
         exit_fee = fee(fill.shares, price, self.fee_rate) if taker else D(0)
         if fill.shares + D('0.01') >= D(position['shares']):
-            self.finish(position, exit_type, price, fill.usdc, exit_fee)
+            self.finish(position, exit_type, price, fill.usdc, exit_fee, note=note)
         else:
             left = self.bank(position, fill.shares, fill.usdc, exit_fee)
             self.store.update_position(position['position_id'], tp_order_id=None)
             if D(left['shares']) < MIN_ORDER_SHARES:
                 self.park_dust(self.store.position(position['position_id']))
 
-    def finish(self, position, exit_type, price, proceeds, exit_fee, status=None):
+    def finish(self, position, exit_type, price, proceeds, exit_fee, status=None, note=None):
         pnl = (D(position['realized_usdc']) + proceeds - exit_fee - D(position['entry_fee_usdc'])
                - D(position['usdc_invested']))
         final = status or {'TP_95': 'TP_FILLED', 'TP_945': 'TP_FILLED', 'TP_98': 'TP_FILLED', 'SL_WINDOW': 'SL_FILLED',
                            'MANUAL': 'MANUAL_SOLD'}.get(exit_type, 'CLOSED')
         self.store.close_position(position['position_id'], final, exit_type, price, pnl, self.clock())
         self.notify.send(sold_message(position, exit_type, price, proceeds + D(position['realized_usdc']), pnl,
-                                      self.clock()))
+                                      self.clock(), note))
 
     def cycle_positions(self):
-        positions = self.store.positions('OPEN', 'HOLD_SETTLEMENT')
+        positions = self.store.positions('OPEN', 'HOLD_SETTLEMENT', 'ACCUMULATING')
         if not positions:
             return
         books = self.broker.books([p['token_id'] for p in positions])
         for position in positions:
             try:
-                self.watch(position, books.get(position['token_id']))
+                if position['status'] == 'ACCUMULATING':
+                    self.accumulate(position, books.get(position['token_id']))
+                else:
+                    self.watch(position, books.get(position['token_id']))
             except Exception as exc:
                 if not transient(exc):
                     raise
                 logger.warning('Position %s not checked (%s)', position['position_id'], type(exc).__name__)
+
+    def accumulate(self, position, book):
+        """Buy the rest of the bet while the book allows: settled (spread within 5c) and the ask within the entry cap.
+
+        The wallet is the truth: shares that arrived beyond what was recorded (a delayed match) are adopted first.
+        The position is completed when the bet is bought, the remainder is below the minimum order, the time is up,
+        or the exchange keeps refusing.
+        """
+        pid = position['position_id']
+        now = self.clock()
+        if now < self.accumulate_at.get(pid, 0):
+            return
+        shares, invested = D(position['shares']), D(position['usdc_invested'])
+        try:
+            held = self.broker.shares_held(position['token_id'])
+        except Exception as exc:
+            if not transient(exc):
+                raise
+            held = None
+        if held is not None and held > shares + D('0.01'):
+            invested += (held - shares) * D(position['entry_price'])
+            shares = held
+            self.store.update_position(pid, shares=shares, usdc_invested=invested)
+        remaining = D(position['target_usdc']) - invested
+        if remaining < MIN_TOPUP_USDC or now - position['created'] > ACCUMULATE_SECONDS:
+            self.complete_entry(pid, book)
+            return
+        if book is None:
+            return
+        check = rules.check_book_at(book, D(position['cap_price']))
+        if check.decision != 'OK':
+            return  # the book is still settling after a goal or the price ran away: wait
+        try:
+            fill = self.broker.buy_fak(position['token_id'], remaining, check.best_ask, book.tick)
+        except OrderRejected as exc:
+            self.accumulate_at[pid] = now + ACCUMULATE_RETRY_SECONDS
+            self.accumulate_rejections[pid] = self.accumulate_rejections.get(pid, 0) + 1
+            logger.warning('Top-up rejected for %s: %s', pid, exc.reason)
+            if self.accumulate_rejections[pid] >= ACCUMULATE_MAX_REJECTIONS:
+                self.complete_entry(pid, book)
+            return
+        except OutcomeUnknown:
+            self.accumulate_at[pid] = now + ACCUMULATE_DELAYED_SECONDS  # the wallet check above settles it
+            return
+        if fill.shares > 0:
+            self.store.update_position(pid, shares=shares + fill.shares, usdc_invested=invested + fill.usdc)
+            self.accumulate_at[pid] = now + ACCUMULATE_RETRY_SECONDS
+            if D(position['target_usdc']) - (invested + fill.usdc) < MIN_TOPUP_USDC:
+                self.complete_entry(pid, book)
+        else:
+            self.accumulate_at[pid] = now + (ACCUMULATE_DELAYED_SECONDS if fill.order_id else ACCUMULATE_RETRY_SECONDS)
+
+    def complete_entry(self, position_id, book):
+        """The position is as large as it will get: price it, place the take-profit and send the Bought message."""
+        position = self.store.position(position_id)
+        shares, invested = D(position['shares']), D(position['usdc_invested'])
+        entry = invested / shares
+        self.store.update_position(position_id, status='OPEN', entry_price=entry, entry_fee_usdc=fee(shares, entry, self.fee_rate),
+                                   slippage_cents=(entry - D(position['alert_price'])) * 100)
+        self.accumulate_at.pop(position_id, None)
+        self.accumulate_rejections.pop(position_id, None)
+        position = self.store.position(position_id)
+        self.place_take_profit(position, book.tick if book else None)
+        position = self.store.position(position_id)
+        alert = SimpleNamespace(league=position['league'] or '', title=position['title'] or '',
+                                price=D(position['alert_price']), line=position['line'])
+        self.notify.send(bought_message(alert, position, shares, invested, D(position['entry_fee_usdc']), entry))
 
     def watch(self, position, book):
         holding = position['status'] == 'HOLD_SETTLEMENT'
@@ -521,11 +636,52 @@ class Trader:
             return True
         fill = self.broker.sell_fak(position['token_id'], remaining, floor, book.tick)
         self.store.update_position(position['position_id'], tp_order_id=None)  # Re-armed next cycle if still open or held.
+        note = None
         if fill.shares <= 0:
-            logger.warning('%s sell for %s found no buyer', exit_type, position['position_id'])
-            return True
-        self.sold(position, fill, exit_type, taker=True)
+            # The exchange may report "nothing sold" and match a moment later: the wallet decides.
+            left = self.shares_left_after_sale(position['token_id'], remaining)
+            if left is None:
+                logger.warning('%s sell for %s found no buyer', exit_type, position['position_id'])
+                if exit_type == 'SL_WINDOW':
+                    self.report_unfilled_stop_loss(position, remaining, floor)
+                return True
+            sold_shares = remaining - left
+            price = max(floor, book.best_bid or floor)
+            fill = Fill(fill.order_id, sold_shares, sold_shares * price)
+            note = 'The exchange confirmed this sale late, so the price is an estimate; check Polymarket for the exact one.'
+        self.sl_unfilled.pop(position['position_id'], None)
+        self.sold(position, fill, exit_type, taker=True, note=note)
         return True
+
+    def report_unfilled_stop_loss(self, position, remaining, floor):
+        """Say so only when the stop loss has found no buyer for a long streak and the position is still open."""
+        pid, now = position['position_id'], self.clock()
+        first, last = self.sl_unfilled.get(pid, (now, now))
+        if now - last > SL_UNFILLED_GAP_SECONDS:
+            first = now
+        self.sl_unfilled[pid] = (first, now)
+        if now - first >= SL_UNFILLED_ALERT_SECONDS:
+            minutes = int((now - first) // 60)
+            self.notify.send(
+                f'⚠️ Stop loss not executed: {html.escape(clean_title(position["title"]) or position["match_id"])} U{position["line"]:g}\n'
+                f'The stop loss is due but nobody has bought at {cents(floor)} or more for {minutes} min, so '
+                f'{remaining:.2f} shares are still held. The bot keeps trying.',
+                key=('sl_unfilled', pid), every=600)
+
+    def shares_left_after_sale(self, token, expected):
+        """After a sell that reported no fill: the shares still held if the wallet shows the sale happened, else None."""
+        for attempt in range(LATE_FILL_CHECKS):
+            try:
+                held = self.broker.shares_held(token)
+            except Exception as exc:
+                if not transient(exc):
+                    raise
+                held = None
+            if held is not None and held < expected * D('0.99'):
+                return held
+            if attempt < LATE_FILL_CHECKS - 1:
+                self.sleep(LATE_FILL_SECONDS)
+        return None
 
     def sell_now(self, position_id):
         """The menu's Sell Now: sell a position at market. Returns (done, text) for the user."""

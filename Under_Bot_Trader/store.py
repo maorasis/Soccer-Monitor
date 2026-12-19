@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS positions (
     entry_price TEXT, shares TEXT, usdc_invested TEXT, entry_fee_usdc TEXT, entry_ts REAL,
     tp_order_id TEXT, tp_target_price TEXT,
     exit_type TEXT, exit_price TEXT, exit_ts REAL, net_pnl_usdc TEXT,
-    latency_ms INTEGER, slippage_cents TEXT, realized_usdc TEXT NOT NULL DEFAULT '0', created REAL NOT NULL);
+    latency_ms INTEGER, slippage_cents TEXT, realized_usdc TEXT NOT NULL DEFAULT '0', created REAL NOT NULL,
+    target_usdc TEXT, cap_price TEXT);
 CREATE TABLE IF NOT EXISTS alerts_log (
     id INTEGER PRIMARY KEY, ts REAL NOT NULL, alert_ts REAL, match_id TEXT, line REAL, alert_price TEXT,
     decision TEXT NOT NULL, best_ask TEXT, spread TEXT, title TEXT, league TEXT);
@@ -37,7 +38,7 @@ CREATE TABLE IF NOT EXISTS reports (day TEXT PRIMARY KEY);
 '''
 
 # Statuses that still hold shares or an order and need watching.
-ACTIVE = ('ENTERING', 'OPEN', 'HOLD_SETTLEMENT')
+ACTIVE = ('ENTERING', 'ACCUMULATING', 'OPEN', 'HOLD_SETTLEMENT')
 
 
 class Store:
@@ -45,7 +46,8 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        for table, column in (('positions', 'league'), ('alerts_log', 'title'), ('alerts_log', 'league')):
+        for table, column in (('positions', 'league'), ('positions', 'target_usdc'), ('positions', 'cap_price'),
+                              ('alerts_log', 'title'), ('alerts_log', 'league')):
             if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
                 with self.db:
                     self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')

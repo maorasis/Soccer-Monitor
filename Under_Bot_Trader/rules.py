@@ -201,10 +201,14 @@ class BookCheck:
 
 
 def check_book(book: Book, alert: Alert) -> BookCheck:
+    return check_book_at(book, max_entry_price(alert))
+
+
+def check_book_at(book: Book, cap: Decimal) -> BookCheck:
+    """The entry conditions on a book: settled (spread within 5c) and the best ask at or below `cap`."""
     ask, bid, spread = book.best_ask, book.best_bid, book.spread
     if spread is None or spread > SUSPENDED_SPREAD:
         return BookCheck('SUSPENDED', ask, bid, spread)
-    cap = max_entry_price(alert)
     if ask > cap:
         return BookCheck('SKIP_PRICE_MOVED', ask, bid, spread)
     return BookCheck('OK', ask, bid, spread)

@@ -16,7 +16,7 @@ D = Decimal
 ZONE = ZoneInfo('Asia/Jerusalem')
 STATS_DAYS = 7
 SEPARATOR = '━' * 16
-PENDING = ('ENTERING', 'OPEN', 'HOLD_SETTLEMENT')
+PENDING = ('ENTERING', 'ACCUMULATING', 'OPEN', 'HOLD_SETTLEMENT')
 
 
 def day_bounds(day: date, zone=ZONE):

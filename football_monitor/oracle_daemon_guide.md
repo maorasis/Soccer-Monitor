@@ -114,7 +114,7 @@ python3 -m venv venv
 Stop the service on the old server, then copy the files from your laptop:
 
 ```bash
-ssh <olduser>@<OLD_IP> sudo systemctl stop soccer_monitor
+ssh <olduser>@<OLD_IP> sudo systemctl stop football_monitor
 scp <olduser>@<OLD_IP>:~/soccer_monitor/football_monitor/{.env,config_state.json,live_under_alerts.sqlite3} .
 scp .env config_state.json live_under_alerts.sqlite3 ubuntu@<NEW_IP>:~/soccer_monitor/football_monitor/
 ```
@@ -131,22 +131,22 @@ Do this before starting the new one — two instances on the same Telegram token
 
 ```bash
 # on the OLD server
-sudo systemctl stop soccer_monitor
+sudo systemctl stop football_monitor
 ```
 
 ### 9. Install the services
 
 ```bash
-sudo cp /home/ubuntu/soccer_monitor/football_monitor/soccer_monitor.service /etc/systemd/system/
+sudo cp /home/ubuntu/soccer_monitor/football_monitor/football_monitor.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now soccer_monitor
-sudo systemctl status soccer_monitor
+sudo systemctl enable --now football_monitor
+sudo systemctl status football_monitor
 ```
 
 ### 10. Verify
 
 ```bash
-journalctl -u soccer_monitor -f -o short-iso        # 15-second polls appear during active hours
+journalctl -u football_monitor -f -o short-iso        # 15-second polls appear during active hours
 ```
 
 Send `/menu` to your Telegram bot and confirm it responds.
@@ -166,10 +166,10 @@ gcloud projects delete polymarket-dip-monitor
 ### Logs
 
 ```bash
-journalctl -u soccer_monitor -f                     # live stream (Ctrl+C to stop)
-journalctl -u soccer_monitor -n 100 --no-pager      # last 100 lines
-journalctl -u soccer_monitor -f -o short-iso        # with ISO timestamps
-journalctl -u soccer_monitor -e                     # jump to the end
+journalctl -u football_monitor -f                     # live stream (Ctrl+C to stop)
+journalctl -u football_monitor -n 100 --no-pager      # last 100 lines
+journalctl -u football_monitor -f -o short-iso        # with ISO timestamps
+journalctl -u football_monitor -e                     # jump to the end
 ```
 
 ### Update the code
@@ -177,21 +177,21 @@ journalctl -u soccer_monitor -e                     # jump to the end
 ```bash
 cd /home/ubuntu/soccer_monitor
 git pull --ff-only
-sudo install -m 644 football_monitor/soccer_monitor.service /etc/systemd/system/soccer_monitor.service
+sudo install -m 644 football_monitor/football_monitor.service /etc/systemd/system/football_monitor.service
 sudo systemctl daemon-reload
-sudo systemctl restart soccer_monitor
-journalctl -u soccer_monitor -f -n 20
+sudo systemctl restart football_monitor
+journalctl -u football_monitor -f -n 20
 ```
 
 ### Control the daemons
 
 ```bash
-sudo systemctl status  soccer_monitor
-sudo systemctl start   soccer_monitor
-sudo systemctl stop    soccer_monitor
-sudo systemctl restart soccer_monitor
-sudo systemctl enable  soccer_monitor    # launch on boot
-sudo systemctl disable soccer_monitor
+sudo systemctl status  football_monitor
+sudo systemctl start   football_monitor
+sudo systemctl stop    football_monitor
+sudo systemctl restart football_monitor
+sudo systemctl enable  football_monitor    # launch on boot
+sudo systemctl disable football_monitor
 ```
 
 ### Edit configuration
@@ -201,7 +201,7 @@ chat IDs:
 
 ```bash
 nano /home/ubuntu/soccer_monitor/football_monitor/.env
-sudo systemctl restart soccer_monitor
+sudo systemctl restart football_monitor
 ```
 
 ---
@@ -212,12 +212,12 @@ sudo systemctl restart soccer_monitor
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl restart soccer_monitor
+sudo systemctl restart football_monitor
 ```
 
 **Telegram HTTP 409 in the logs** — two instances are polling the same bot token. Stop the other one.
 
-**`systemctl stop` hangs for ~90s** — `soccer_monitor` doesn't act on SIGTERM, so systemd waits out
+**`systemctl stop` hangs for ~90s** — `football_monitor` doesn't act on SIGTERM, so systemd waits out
 its timeout and then force-kills it. The unit ends up `failed (Result: timeout)` rather than
 `inactive`. Expected; the process does die.
 
@@ -235,7 +235,7 @@ The checkout root is still `/home/ubuntu/soccer_monitor`; the soccer code now li
 3. Move the old root `.env`, `config_state.json`, and `live_under_alerts.sqlite3` into `football_monitor/`, preserving any SQLite journal or WAL sidecars. Do not overwrite existing destination state.
 4. Put the stock bot’s `SMA_TELEGRAM_*` and optional `SMA_ALERT_COOLDOWN_DAYS` settings in `sma_bot/.env`.
 5. Move the old root `sma_state.json` into `sma_bot/` if it exists, without overwriting existing destination state.
-6. Install `football_monitor/soccer_monitor.service` and `sma_bot/sma_crossover_bot.service` in `/etc/systemd/system/` for the services you use.
+6. Install `football_monitor/football_monitor.service` and `sma_bot/sma_crossover_bot.service` in `/etc/systemd/system/` for the services you use.
 7. Run `sudo systemctl daemon-reload`.
 8. Start the services you use and check their logs.
 

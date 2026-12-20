@@ -19,7 +19,7 @@ PY
 unset TOKEN KEY
 chmod 600 "$ENV"
 echo "Saved. Starting the bot (paused)..."
-sudo systemctl restart under_trader
+sudo systemctl restart automatic_trader
 sleep 8
-systemctl is-active under_trader
+systemctl is-active automatic_trader
 rm -f -- "$0"

@@ -14,7 +14,7 @@ before the sale a fresh book is read once more (the "last look"); if the price h
 cancelled and nothing is sold. There is no price floor: a bid that has collapsed after a goal is sold like
 any other.
 
-Logs (journalctl -u soccer_monitor, logger "AutoSell"): only what explains an outcome, never one line per check.
+Logs (journalctl -u football_monitor, logger "AutoSell"): only what explains an outcome, never one line per check.
 When it goes on or off duty; which positions it watches and which wallet positions it ignores (on change); a stop
 that arms and why it disarms; the last look; each order sent and what came back; what the wallet showed afterwards;
 every failure with its type, a redacted message and the file:line it came from, a repeating one logged once and

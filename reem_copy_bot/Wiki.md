@@ -169,7 +169,7 @@ uv run --frozen python copy_bot.py --live # go live
 | Problem | Fix |
 | --- | --- |
 | 🔇 No response | Process running? Credentials set? Right user, private chat? |
-| 📡 Repeated connection alerts | `journalctl -u reem_trading --since today \| grep -E "Read failed\|Temporary problem"`. If it's Polygon RPC, set `POLYGON_RPC_URL` to a dedicated provider. |
+| 📡 Repeated connection alerts | `journalctl -u reem_copy_bot --since today \| grep -E "Read failed\|Temporary problem"`. If it's Polygon RPC, set `POLYGON_RPC_URL` to a dedicated provider. |
 | ❓ No copied trade | Check Pause, the last check time and notifications. Pre-start activity isn't copied. |
 | 📤 Submitted, no fill | Submission isn't settlement. Check Polymarket. |
 | ▶️ Resume does nothing | `/resume` only shows the warning. Use `/resume confirm`, which won't work after a 🛑 error. |

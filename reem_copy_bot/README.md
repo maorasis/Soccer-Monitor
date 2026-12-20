@@ -64,7 +64,7 @@ Account checks that keep failing for a minute generate an outage alert, five-min
 
 The durable submission claim is written before sending an order. An ambiguous submission is never resent blindly, because that could place the trade twice: the bot first checks Reem's trades and open orders for it. Only when the lost send matches more than one order does the bot stop and report the operation number; then inspect Reem's open orders and trade history before reconciling that record. Do not delete the database to clear an error. Reconciliation of an ambiguous order currently requires manual inspection and assistance with the stored record.
 
-SIGINT/SIGTERM stops polling and, only when unpaused with reachable Telegram controls and no recorded trading error, attempts to cancel this bot's tracked resting SELL orders. A cancellation the exchange does not confirm is retried on later cycles and reported in Telegram. A crash or unreachable exchange may leave an order open; inspect the account if cancellation could not be confirmed. The supplied service restarts the process 30 seconds after an unexpected exit (at most 5 times in 15 minutes), for example when the network isn't ready after a reboot; this is safe because a send with an unknown outcome is looked up in Reem's history, never resent blindly. Mirrors the bot cancelled at shutdown are placed again after a restart. Runtime trading errors keep the process alive for status and review without placing more trades. A Telegram notice Telegram refuses is resent as plain text, or dropped, so it cannot block trading. Tied BUY/SELL source fills without chain order are copied BUY first. A 401/403 from the Polygon RPC provider (usually a quota limit) is a connection problem, not a credentials error. After changing `reem_trading.service`, copy it to `/etc/systemd/system/` and run `sudo systemctl daemon-reload`.
+SIGINT/SIGTERM stops polling and, only when unpaused with reachable Telegram controls and no recorded trading error, attempts to cancel this bot's tracked resting SELL orders. A cancellation the exchange does not confirm is retried on later cycles and reported in Telegram. A crash or unreachable exchange may leave an order open; inspect the account if cancellation could not be confirmed. The supplied service restarts the process 30 seconds after an unexpected exit (at most 5 times in 15 minutes), for example when the network isn't ready after a reboot; this is safe because a send with an unknown outcome is looked up in Reem's history, never resent blindly. Mirrors the bot cancelled at shutdown are placed again after a restart. Runtime trading errors keep the process alive for status and review without placing more trades. A Telegram notice Telegram refuses is resent as plain text, or dropped, so it cannot block trading. Tied BUY/SELL source fills without chain order are copied BUY first. A 401/403 from the Polygon RPC provider (usually a quota limit) is a connection problem, not a credentials error. After changing `reem_copy_bot.service`, copy it to `/etc/systemd/system/` and run `sudo systemctl daemon-reload`.
 
 Use a dedicated Reem account for this strategy. The bot tracks its own fills, but shares of the same outcome are fungible: mixing manual trading, transfers or redemptions into bot-managed positions can invalidate its inventory accounting.
 
@@ -85,10 +85,10 @@ The service assumes the checkout root is `/home/ubuntu/soccer_monitor` and the b
 3. Run `uv sync --frozen`.
 4. Configure `.env` with mode `600`.
 5. Run the default read-only check.
-6. Install `reem_trading.service` into `/etc/systemd/system/`.
+6. Install `reem_copy_bot.service` into `/etc/systemd/system/`.
 7. Run `sudo systemctl daemon-reload`.
 8. Run `sudo systemctl enable --now reem_copy_bot` only when real trading is intended.
-9. Inspect logs with `journalctl -u reem_trading -f`.
+9. Inspect logs with `journalctl -u reem_copy_bot -f`.
 
 Starting the service places real orders. No service installation or activation is performed by this repository change.
 

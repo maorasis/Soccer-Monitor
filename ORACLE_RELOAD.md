@@ -122,7 +122,7 @@ After this section succeeds, use section 3 for future updates. This procedure up
 8. Install the updated service files:
 
    ```bash
-   sudo install -m 644 football_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
+   sudo install -m 644 football_monitor/football_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
    ```
 
 9. Reload systemd, the Linux service manager:
@@ -146,7 +146,7 @@ After this section succeeds, use section 3 for future updates. This procedure up
 12. Read their recent logs:
 
     ```bash
-    journalctl -u soccer_monitor -u sma_crossover_bot -n 50 --no-pager
+    journalctl -u football_monitor -u sma_crossover_bot -n 50 --no-pager
     ```
 
 Keep the stash and private backup until the bots are working. This section does not restore older trading state or replace any `.env` file.
@@ -192,7 +192,7 @@ Use this section after the one-time procedure. Run each step separately; **stop 
 6. Install the service definitions:
 
    ```bash
-   sudo install -m 644 football_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
+   sudo install -m 644 football_monitor/football_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
    ```
 
 7. Reload systemd:
@@ -216,7 +216,7 @@ Use this section after the one-time procedure. Run each step separately; **stop 
 10. Read their recent logs:
 
     ```bash
-    journalctl -u soccer_monitor -u sma_crossover_bot -n 50 --no-pager
+    journalctl -u football_monitor -u sma_crossover_bot -n 50 --no-pager
     ```
 
 11. Send `/menu` to the soccer Telegram bot.
@@ -262,7 +262,7 @@ For an already installed Reem service:
 8. Install its service definition:
 
    ```bash
-   sudo install -m 644 reem_trading.service /etc/systemd/system/
+   sudo install -m 644 reem_copy_bot.service /etc/systemd/system/
    ```
 
 9. Reload systemd:
@@ -281,7 +281,7 @@ For an already installed Reem service:
 
     ```bash
     systemctl status reem_copy_bot --no-pager
-    journalctl -u reem_trading -n 50 --no-pager
+    journalctl -u reem_copy_bot -n 50 --no-pager
     ```
 
 12. Send `/status` and confirm it reports `PAUSED`.

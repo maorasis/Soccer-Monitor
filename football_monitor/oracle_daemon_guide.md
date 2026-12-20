@@ -99,8 +99,8 @@ sudo apt update && sudo apt upgrade -y
 sudo apt install -y python3-venv python3-pip git nano
 
 cd /home/ubuntu
-git clone git@github.com:maorasis/Soccer-Monitor.git football_monitor
-cd football_monitor
+git clone git@github.com:maorasis/Soccer-Monitor.git soccer_monitor
+cd soccer_monitor
 
 python3 -m venv venv
 ./venv/bin/pip install --upgrade pip
@@ -115,8 +115,8 @@ Stop the service on the old server, then copy the files from your laptop:
 
 ```bash
 ssh <olduser>@<OLD_IP> sudo systemctl stop football_monitor
-scp <olduser>@<OLD_IP>:~/football_monitor/football_monitor/{.env,config_state.json,live_under_alerts.sqlite3} .
-scp .env config_state.json live_under_alerts.sqlite3 ubuntu@<NEW_IP>:~/football_monitor/football_monitor/
+scp <olduser>@<OLD_IP>:~/soccer_monitor/football_monitor/{.env,config_state.json,live_under_alerts.sqlite3} .
+scp .env config_state.json live_under_alerts.sqlite3 ubuntu@<NEW_IP>:~/soccer_monitor/football_monitor/
 ```
 
 Starting fresh instead? Create `.env` by hand using `football_monitor/.env.example` as the key list:
@@ -137,7 +137,7 @@ sudo systemctl stop football_monitor
 ### 9. Install the services
 
 ```bash
-sudo cp /home/ubuntu/soccer_monitor/football_monitor/soccer_monitor.service /etc/systemd/system/
+sudo cp /home/ubuntu/soccer_monitor/football_monitor/football_monitor.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now football_monitor
 sudo systemctl status football_monitor
@@ -146,7 +146,7 @@ sudo systemctl status football_monitor
 ### 10. Verify
 
 ```bash
-journalctl -u soccer_monitor -f -o short-iso        # 15-second polls appear during active hours
+journalctl -u football_monitor -f -o short-iso        # 15-second polls appear during active hours
 ```
 
 Send `/menu` to your Telegram bot and confirm it responds.
@@ -166,10 +166,10 @@ gcloud projects delete polymarket-dip-monitor
 ### Logs
 
 ```bash
-journalctl -u soccer_monitor -f                     # live stream (Ctrl+C to stop)
-journalctl -u soccer_monitor -n 100 --no-pager      # last 100 lines
-journalctl -u soccer_monitor -f -o short-iso        # with ISO timestamps
-journalctl -u soccer_monitor -e                     # jump to the end
+journalctl -u football_monitor -f                     # live stream (Ctrl+C to stop)
+journalctl -u football_monitor -n 100 --no-pager      # last 100 lines
+journalctl -u football_monitor -f -o short-iso        # with ISO timestamps
+journalctl -u football_monitor -e                     # jump to the end
 ```
 
 ### Update the code
@@ -177,10 +177,10 @@ journalctl -u soccer_monitor -e                     # jump to the end
 ```bash
 cd /home/ubuntu/soccer_monitor
 git pull --ff-only
-sudo install -m 644 football_monitor/soccer_monitor.service /etc/systemd/system/soccer_monitor.service
+sudo install -m 644 football_monitor/football_monitor.service /etc/systemd/system/football_monitor.service
 sudo systemctl daemon-reload
 sudo systemctl restart football_monitor
-journalctl -u soccer_monitor -f -n 20
+journalctl -u football_monitor -f -n 20
 ```
 
 ### Control the daemons
@@ -235,7 +235,7 @@ The checkout root is still `/home/ubuntu/soccer_monitor`; the soccer code now li
 3. Move the old root `.env`, `config_state.json`, and `live_under_alerts.sqlite3` into `football_monitor/`, preserving any SQLite journal or WAL sidecars. Do not overwrite existing destination state.
 4. Put the stock bot’s `SMA_TELEGRAM_*` and optional `SMA_ALERT_COOLDOWN_DAYS` settings in `sma_bot/.env`.
 5. Move the old root `sma_state.json` into `sma_bot/` if it exists, without overwriting existing destination state.
-6. Install `football_monitor/soccer_monitor.service` and `sma_bot/sma_crossover_bot.service` in `/etc/systemd/system/` for the services you use.
+6. Install `football_monitor/football_monitor.service` and `sma_bot/sma_crossover_bot.service` in `/etc/systemd/system/` for the services you use.
 7. Run `sudo systemctl daemon-reload`.
 8. Start the services you use and check their logs.
 

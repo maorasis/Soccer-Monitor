@@ -20,11 +20,11 @@
 #   - installs the failure notices (scripts/systemd): a bot that systemd stops restarting
 #     sends a Telegram message, and a successful deploy sends a short one too, through the
 #     soccer bot (scripts/notify_telegram.sh, the only reader of football_monitor/.env);
-#   - under_trader (Automatic_Trader) is handled only if its service is installed and running
+#   - automatic_trader (Automatic_Trader) is handled only if its service is installed and running
 #     (deploy/install_on_server.sh) and only when its own code changed: its tests run on the
 #     new code, it is stopped (its resting sell orders stay on Polymarket and it picks up its
 #     positions from its database), then started on the new code after the pull. A stopped
-#     or not installed under_trader is never started by a deploy;
+#     or not installed automatic_trader is never started by a deploy;
 #   - never resets, cleans or stashes, and only reads Reem's pause flag.
 # Starts by switching to main's version of this script if it differs from the server copy.
 # Exit codes: 0 deployed (or already up to date), 2 stopped before any change,
@@ -39,7 +39,7 @@ SERVICES=(football_monitor)
 # (see main) and must never start or restart it. It stays listed so its unit file stays current.
 SMA_SERVICE=sma_crossover_bot
 REEM_SERVICE=reem_copy_bot
-UNDER_SERVICE=under_trader
+UNDER_SERVICE=automatic_trader
 # Files under Automatic_Trader/ that the running bot uses: changing only docs, tests or deploy files doesn't restart it.
 UNDER_CODE=(Automatic_Trader ':(exclude)Automatic_Trader/*.md' ':(exclude)Automatic_Trader/tests'
             ':(exclude)Automatic_Trader/deploy' ':(exclude)Automatic_Trader/.env.example' ':(exclude)Automatic_Trader/setup_telegram.py')
@@ -51,15 +51,19 @@ REEM_CODE=(reem_copy_bot ':(exclude)reem_copy_bot/*.md' ':(exclude)reem_copy_bot
 step() { printf '\n==> %s\n' "$*"; }
 stop() { echo "STOP: $2"; exit "$1"; }
 
-# The folders were renamed (soccer_monitor -> football_monitor, reem_trading -> reem_copy_bot,
-# Under_Bot_Trader -> Automatic_Trader). Until the first deploy of the renamed code has run, the
-# server checkout still has the old names: pick whichever exists in the checkout right now.
+# The folders and the systemd services were renamed (soccer_monitor -> football_monitor,
+# reem_trading -> reem_copy_bot, Under_Bot_Trader / under_trader -> Automatic_Trader / automatic_trader).
+# Until the first deploy of the renamed code has run, the server still has the old names:
+# bot_dir picks whichever folder exists in the checkout right now, service_name whichever
+# unit is installed.
 bot_dir() { if [ -d "$REPO/$1" ]; then echo "$1"; else echo "$2"; fi; }
+service_name() {
+    if [ -f "/etc/systemd/system/$1.service" ] || ! [ -f "/etc/systemd/system/$2.service" ]; then echo "$1"; else echo "$2"; fi
+}
 
 # One-time move after the first pull of the renamed code, idempotent (a no-op once the old
 # folders are gone). git moved the tracked files; what git doesn't track (.env, databases,
-# .venv, logs) is still in the old folders and is moved next to the code. The installed
-# systemd units that aren't reinstalled by a deploy get their folder paths updated.
+# .venv, logs) is still in the old folders and is moved next to the code.
 migrate_renamed_folders() {
     local pair old new entry moved=0
     for pair in soccer_monitor:football_monitor reem_trading:reem_copy_bot Under_Bot_Trader:Automatic_Trader; do
@@ -72,14 +76,37 @@ migrate_renamed_folders() {
         rm -rf "$old/__pycache__" 2>/dev/null || true
         rmdir "$old" 2>/dev/null || echo "WARNING: $old still has files that were not moved (they already exist in $new): check them by hand."
     done
-    local unit
-    for unit in soccer_monitor reem_trading under_trader; do
-        [ -f "/etc/systemd/system/$unit.service" ] || continue
-        sudo sed -i -e "s#$REPO/soccer_monitor#$REPO/football_monitor#g" -e "s#$REPO/reem_trading#$REPO/reem_copy_bot#g" \
-            -e "s#$REPO/Under_Bot_Trader#$REPO/Automatic_Trader#g" "/etc/systemd/system/$unit.service"
+    [ "$moved" = 0 ] || echo "Folder rename applied: untracked files moved to the new folders."
+}
+
+# One-time systemd rename, idempotent: the installed unit (and its failure-notice drop-in) is
+# moved to the new name with the folder paths updated, and enabled again only if the old one
+# was enabled. A service that is still running is left alone with a warning.
+migrate_renamed_services() {
+    local pair old new enabled dir=${SYSTEMD_DIR:-/etc/systemd/system}
+    for pair in soccer_monitor:football_monitor reem_trading:reem_copy_bot under_trader:automatic_trader; do
+        old=${pair%%:*} new=${pair##*:}
+        [ -f "$dir/$old.service" ] || continue
+        if systemctl is-active --quiet "$old"; then
+            echo "WARNING: $old is still running, so it was not renamed to $new. Stop it and deploy again."
+            continue
+        fi
+        enabled=$(systemctl is-enabled "$old" 2>/dev/null || true)
+        sudo systemctl disable "$old" 2>/dev/null || true
+        sudo sed -e "s#$REPO/soccer_monitor#$REPO/football_monitor#g" -e "s#$REPO/reem_trading#$REPO/reem_copy_bot#g" \
+            -e "s#$REPO/Under_Bot_Trader#$REPO/Automatic_Trader#g" "$dir/$old.service" | sudo tee "$dir/$new.service" >/dev/null
+        if [ -d "$dir/$old.service.d" ]; then
+            sudo mkdir -p "$dir/$new.service.d"
+            sudo cp "$dir/$old.service.d/"* "$dir/$new.service.d/" 2>/dev/null || true
+            sudo rm -rf "$dir/$old.service.d"
+        fi
+        sudo rm -f "$dir/$old.service"
+        sudo systemctl daemon-reload
+        sudo systemctl reset-failed "$old" 2>/dev/null || true
+        if [ "$enabled" = enabled ]; then sudo systemctl enable "$new" 2>/dev/null || true; fi
+        echo "Service renamed: $old -> $new ($enabled)"
     done
     sudo systemctl daemon-reload
-    [ "$moved" = 0 ] || echo "Folder rename applied: untracked files moved to the new folders."
 }
 
 # Reem's saved pause flag ("1" = paused), read-only. Empty if it can't be read.
@@ -132,6 +159,9 @@ install_failure_notices() {
 # reads stdin nor the self-update below can change what runs midway.
 main() {
     cd "$REPO"
+    SERVICES=("$(service_name football_monitor soccer_monitor)")
+    REEM_SERVICE=$(service_name reem_copy_bot reem_trading)
+    UNDER_SERVICE=$(service_name automatic_trader under_trader)
     git fetch --quiet origin main
 
     # Run main's version of this script, so a fix to it applies on the next deploy
@@ -190,10 +220,10 @@ main() {
     under=0
     if systemctl is-active --quiet "$UNDER_SERVICE"; then
         if git diff --quiet HEAD FETCH_HEAD -- "${UNDER_CODE[@]}"; then
-            echo "Under trader's code is unchanged: under_trader keeps running, untouched."
+            echo "Under trader's code is unchanged: automatic_trader keeps running, untouched."
         else
             under=1
-            echo "Under trader's code changed: under_trader will restart on it (open sell orders stay on Polymarket)."
+            echo "Under trader's code changed: automatic_trader will restart on it (open sell orders stay on Polymarket)."
         fi
     fi
 
@@ -258,10 +288,12 @@ main() {
         cp "$REPO/scripts/deploy_oracle.sh" "$SELF.new" && chmod 755 "$SELF.new" && mv "$SELF.new" "$SELF"
     fi
     migrate_renamed_folders
+    migrate_renamed_services
+    SERVICES=(football_monitor) REEM_SERVICE=reem_copy_bot UNDER_SERVICE=automatic_trader
     install_failure_notices
     reem_note=
     if [ "$reem" = 1 ]; then  # Reem first: it doesn't use the soccer environment, so it's back right away
-        sudo install -m 644 reem_copy_bot/reem_trading.service /etc/systemd/system/
+        sudo install -m 644 reem_copy_bot/reem_copy_bot.service /etc/systemd/system/
         sudo systemctl daemon-reload
         if [ "$reem_deps_changed" = 1 ] && ! (cd reem_copy_bot && "$uv" sync --frozen --quiet); then
             reem_note="Reem's dependency sync failed; it was started anyway. Check it in Telegram and the log."
@@ -279,7 +311,7 @@ main() {
     fi
     "$REPO/venv/bin/python" -m pip install -q -r requirements.txt \
         || stop 4 "dependency install failed. Soccer left stopped (ORACLE_RELOAD.md section 6)."
-    sudo install -m 644 football_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
+    sudo install -m 644 football_monitor/football_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
     sudo systemctl daemon-reload
 
     step "Start and verify"
@@ -296,7 +328,7 @@ main() {
         echo "$service: $state"
         [ "$state" = active ] || failed=1
     done
-    journal=(-u soccer_monitor)
+    journal=(-u "${SERVICES[0]}")
     [ "$reem" = 0 ] || journal+=(-u "$REEM_SERVICE")
     [ "$under" = 0 ] || journal+=(-u "$UNDER_SERVICE")
     sudo journalctl "${journal[@]}" --since "-3 min" --no-pager | tail -30

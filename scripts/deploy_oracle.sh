@@ -8,7 +8,7 @@
 # Same steps as ORACLE_RELOAD.md sections 3 and 4, plus checks so it can run unattended:
 #   - stops before any change if tracked files have local edits or the update is not a
 #     fast-forward;
-#   - football_monitor is always restarted on the new code. sma_crossover_bot is PAUSED until
+#   - soccer_monitor is always restarted on the new code. sma_crossover_bot is PAUSED until
 #     further notice: every deploy makes sure it is stopped and disabled (so it can't
 #     message or come back after a reboot) and never starts or restarts it (see SMA_SERVICE below);
 #   - reem_copy_bot, if running, is restarted only when its own code changed, and needs no
@@ -34,7 +34,7 @@ set -euo pipefail
 REPO=${DEPLOY_REPO:-/home/ubuntu/soccer_monitor}   # overridable only for a local dry run
 CHECK=${DEPLOY_CHECK:-/home/ubuntu/deploy-check}
 SELF=${DEPLOY_SELF:-/home/ubuntu/bin/soccer-deploy}
-SERVICES=(football_monitor)
+SERVICES=(soccer_monitor)
 # The SMA bot is paused by the owner until further notice: the deploy stops and disables it
 # (see main) and must never start or restart it. It stays listed so its unit file stays current.
 SMA_SERVICE=sma_crossover_bot
@@ -235,7 +235,7 @@ main() {
         fi
     fi
 
-    step "Stop ${SERVICES[*]} (football_monitor can take ~90 s)"
+    step "Stop ${SERVICES[*]} (soccer_monitor can take ~90 s)"
     sudo systemctl stop "${SERVICES[@]}"
     if [ "$reem" = 1 ]; then
         step "Stop $REEM_SERVICE ($reem_mode: open orders stay on Polymarket)"

@@ -73,7 +73,7 @@ After this section succeeds, use section 3 for future updates. This procedure up
 1. Stop both alert services:
 
    ```bash
-   sudo systemctl stop football_monitor sma_crossover_bot
+   sudo systemctl stop soccer_monitor sma_crossover_bot
    ```
 
 2. Create a private backup folder:
@@ -134,13 +134,13 @@ After this section succeeds, use section 3 for future updates. This procedure up
 10. Start both alert services:
 
     ```bash
-    sudo systemctl start football_monitor sma_crossover_bot
+    sudo systemctl start soccer_monitor sma_crossover_bot
     ```
 
 11. Check their status:
 
     ```bash
-    systemctl status football_monitor sma_crossover_bot --no-pager
+    systemctl status soccer_monitor sma_crossover_bot --no-pager
     ```
 
 12. Read their recent logs:
@@ -172,7 +172,7 @@ Use this section after the one-time procedure. Run each step separately; **stop 
 3. Stop both services:
 
    ```bash
-   sudo systemctl stop football_monitor sma_crossover_bot
+   sudo systemctl stop soccer_monitor sma_crossover_bot
    ```
 
    They share dependencies, so stop both before updating that environment.
@@ -204,13 +204,13 @@ Use this section after the one-time procedure. Run each step separately; **stop 
 8. Start both services:
 
    ```bash
-   sudo systemctl start football_monitor sma_crossover_bot
+   sudo systemctl start soccer_monitor sma_crossover_bot
    ```
 
 9. Check their status:
 
    ```bash
-   systemctl status football_monitor sma_crossover_bot --no-pager
+   systemctl status soccer_monitor sma_crossover_bot --no-pager
    ```
 
 10. Read their recent logs:

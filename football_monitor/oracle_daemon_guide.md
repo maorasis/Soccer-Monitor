@@ -99,8 +99,8 @@ sudo apt update && sudo apt upgrade -y
 sudo apt install -y python3-venv python3-pip git nano
 
 cd /home/ubuntu
-git clone git@github.com:maorasis/Soccer-Monitor.git football_monitor
-cd football_monitor
+git clone git@github.com:maorasis/Soccer-Monitor.git soccer_monitor
+cd soccer_monitor
 
 python3 -m venv venv
 ./venv/bin/pip install --upgrade pip
@@ -114,9 +114,9 @@ python3 -m venv venv
 Stop the service on the old server, then copy the files from your laptop:
 
 ```bash
-ssh <olduser>@<OLD_IP> sudo systemctl stop football_monitor
-scp <olduser>@<OLD_IP>:~/football_monitor/football_monitor/{.env,config_state.json,live_under_alerts.sqlite3} .
-scp .env config_state.json live_under_alerts.sqlite3 ubuntu@<NEW_IP>:~/football_monitor/football_monitor/
+ssh <olduser>@<OLD_IP> sudo systemctl stop soccer_monitor
+scp <olduser>@<OLD_IP>:~/soccer_monitor/football_monitor/{.env,config_state.json,live_under_alerts.sqlite3} .
+scp .env config_state.json live_under_alerts.sqlite3 ubuntu@<NEW_IP>:~/soccer_monitor/football_monitor/
 ```
 
 Starting fresh instead? Create `.env` by hand using `football_monitor/.env.example` as the key list:
@@ -131,7 +131,7 @@ Do this before starting the new one — two instances on the same Telegram token
 
 ```bash
 # on the OLD server
-sudo systemctl stop football_monitor
+sudo systemctl stop soccer_monitor
 ```
 
 ### 9. Install the services
@@ -139,8 +139,8 @@ sudo systemctl stop football_monitor
 ```bash
 sudo cp /home/ubuntu/soccer_monitor/football_monitor/soccer_monitor.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now football_monitor
-sudo systemctl status football_monitor
+sudo systemctl enable --now soccer_monitor
+sudo systemctl status soccer_monitor
 ```
 
 ### 10. Verify
@@ -179,19 +179,19 @@ cd /home/ubuntu/soccer_monitor
 git pull --ff-only
 sudo install -m 644 football_monitor/soccer_monitor.service /etc/systemd/system/soccer_monitor.service
 sudo systemctl daemon-reload
-sudo systemctl restart football_monitor
+sudo systemctl restart soccer_monitor
 journalctl -u soccer_monitor -f -n 20
 ```
 
 ### Control the daemons
 
 ```bash
-sudo systemctl status  football_monitor
-sudo systemctl start   football_monitor
-sudo systemctl stop    football_monitor
-sudo systemctl restart football_monitor
-sudo systemctl enable  football_monitor    # launch on boot
-sudo systemctl disable football_monitor
+sudo systemctl status  soccer_monitor
+sudo systemctl start   soccer_monitor
+sudo systemctl stop    soccer_monitor
+sudo systemctl restart soccer_monitor
+sudo systemctl enable  soccer_monitor    # launch on boot
+sudo systemctl disable soccer_monitor
 ```
 
 ### Edit configuration
@@ -201,7 +201,7 @@ chat IDs:
 
 ```bash
 nano /home/ubuntu/soccer_monitor/football_monitor/.env
-sudo systemctl restart football_monitor
+sudo systemctl restart soccer_monitor
 ```
 
 ---
@@ -212,12 +212,12 @@ sudo systemctl restart football_monitor
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl restart football_monitor
+sudo systemctl restart soccer_monitor
 ```
 
 **Telegram HTTP 409 in the logs** — two instances are polling the same bot token. Stop the other one.
 
-**`systemctl stop` hangs for ~90s** — `football_monitor` doesn't act on SIGTERM, so systemd waits out
+**`systemctl stop` hangs for ~90s** — `soccer_monitor` doesn't act on SIGTERM, so systemd waits out
 its timeout and then force-kills it. The unit ends up `failed (Result: timeout)` rather than
 `inactive`. Expected; the process does die.
 

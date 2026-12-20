@@ -8,11 +8,11 @@ A push updates GitHub; the Oracle server needs a pull and a service restart to r
 | Server | `151.145.94.231` |
 | SSH shortcut on your computer | `polymarket-new` |
 | Repository on Oracle | `/home/ubuntu/soccer_monitor` |
-| Soccer service | `soccer_monitor` |
+| Soccer service | `football_monitor` |
 | SMA service | `sma_crossover_bot` |
-| Reem service, once installed | `reem_trading` |
+| Reem service, once installed | `reem_copy_bot` |
 
-The soccer and SMA services use the root **`venv/`**. Reem uses **`reem_trading/.venv/`**.
+The soccer and SMA services use the root **`venv/`**. Reem uses **`reem_copy_bot/.venv/`**.
 The root `.venv/` that `uv` uses locally is different from the server's `venv/`.
 
 ## ⚡ Automatic deploy (soccer + SMA + Reem)
@@ -26,7 +26,7 @@ Section 3 as one command, without SSH from your computer: **Actions → Deploy t
 - 🔄 Each run first switches to `main`'s version of the deploy script, so fixes to it need no reinstall.
 - 🔁 Pull fails → the old code is restarted. Dependency install fails → services stay stopped (section 6).
 - 🔒 The workflow's key can run **only** `/home/ubuntu/bin/soccer-deploy` (a copy of [`scripts/deploy_oracle.sh`](scripts/deploy_oracle.sh), refreshed on each deploy). No shell, no port forwarding.
-- 📣 **Telegram notices** through the soccer bot ([`scripts/notify_telegram.sh`](scripts/notify_telegram.sh), the only reader of `soccer_monitor/.env`):
+- 📣 **Telegram notices** through the soccer bot ([`scripts/notify_telegram.sh`](scripts/notify_telegram.sh), the only reader of `football_monitor/.env`):
   - `✅ Deployed · soccer restarted · Reem …` after a successful deploy (Reem untouched, or restarted).
   - `🛑 <bot> stopped and is not restarting …` when soccer, SMA or Reem crashes 5 times within 15 minutes and systemd gives up. A planned stop or a deploy sends nothing. Each deploy installs this ([`scripts/systemd/`](scripts/systemd/)): a drop-in per bot and a notice unit, applied without restarting the bots.
   - Soccer and SMA used to restart forever after a crash; now, like Reem, they stop after 5 crashes in 15 minutes so the failure is reported. The next deploy starts them again, or on the server: `sudo systemctl reset-failed SERVICE && sudo systemctl start SERVICE`.
@@ -73,7 +73,7 @@ After this section succeeds, use section 3 for future updates. This procedure up
 1. Stop both alert services:
 
    ```bash
-   sudo systemctl stop soccer_monitor sma_crossover_bot
+   sudo systemctl stop football_monitor sma_crossover_bot
    ```
 
 2. Create a private backup folder:
@@ -86,7 +86,7 @@ After this section succeeds, use section 3 for future updates. This procedure up
 3. Back up the bot folders, including local credentials and stopped databases:
 
    ```bash
-   cp -a soccer_monitor sma_bot reem_trading "$reload_backup/"
+   cp -a football_monitor sma_bot reem_copy_bot "$reload_backup/"
    ```
 
    **Stop if the copy fails.** The backup contains secrets; keep it private and outside Git.
@@ -122,7 +122,7 @@ After this section succeeds, use section 3 for future updates. This procedure up
 8. Install the updated service files:
 
    ```bash
-   sudo install -m 644 soccer_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
+   sudo install -m 644 football_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
    ```
 
 9. Reload systemd, the Linux service manager:
@@ -134,13 +134,13 @@ After this section succeeds, use section 3 for future updates. This procedure up
 10. Start both alert services:
 
     ```bash
-    sudo systemctl start soccer_monitor sma_crossover_bot
+    sudo systemctl start football_monitor sma_crossover_bot
     ```
 
 11. Check their status:
 
     ```bash
-    systemctl status soccer_monitor sma_crossover_bot --no-pager
+    systemctl status football_monitor sma_crossover_bot --no-pager
     ```
 
 12. Read their recent logs:
@@ -172,7 +172,7 @@ Use this section after the one-time procedure. Run each step separately; **stop 
 3. Stop both services:
 
    ```bash
-   sudo systemctl stop soccer_monitor sma_crossover_bot
+   sudo systemctl stop football_monitor sma_crossover_bot
    ```
 
    They share dependencies, so stop both before updating that environment.
@@ -192,7 +192,7 @@ Use this section after the one-time procedure. Run each step separately; **stop 
 6. Install the service definitions:
 
    ```bash
-   sudo install -m 644 soccer_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
+   sudo install -m 644 football_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
    ```
 
 7. Reload systemd:
@@ -204,13 +204,13 @@ Use this section after the one-time procedure. Run each step separately; **stop 
 8. Start both services:
 
    ```bash
-   sudo systemctl start soccer_monitor sma_crossover_bot
+   sudo systemctl start football_monitor sma_crossover_bot
    ```
 
 9. Check their status:
 
    ```bash
-   systemctl status soccer_monitor sma_crossover_bot --no-pager
+   systemctl status football_monitor sma_crossover_bot --no-pager
    ```
 
 10. Read their recent logs:
@@ -225,7 +225,7 @@ Soccer polling follows its saved daily schedule. SMA scans follow their schedule
 
 ## 4. 🤖 Reem updates — only after its initial installation
 
-**Reem was not installed or running on Oracle when this guide was written.** Use [Reem's installation instructions](reem_trading/README.md#oracle-installation) for its first deployment. Copied buys enforce a 10% price cap and permanently skip an already-overpriced buy; see Reem's README for the execution rules.
+**Reem was not installed or running on Oracle when this guide was written.** Use [Reem's installation instructions](reem_copy_bot/README.md#oracle-installation) for its first deployment. Copied buys enforce a 10% price cap and permanently skip an already-overpriced buy; see Reem's README for the execution rules.
 
 For an already installed Reem service:
 
@@ -234,12 +234,12 @@ For an already installed Reem service:
 3. Stop the service:
 
    ```bash
-   sudo systemctl stop reem_trading
+   sudo systemctl stop reem_copy_bot
    ```
 
    Acknowledged pause prevents shutdown cancellations. Existing exchange orders can still fill. If you cannot get an acknowledgement, stopping an unpaused bot may cancel its tracked sell orders.
 
-4. Back up `reem_trading/.env` and `reem_trading/copy_state.sqlite3`, including any `-wal` and `-shm` sidecars, to a private folder while the service is stopped.
+4. Back up `reem_copy_bot/.env` and `reem_copy_bot/copy_state.sqlite3`, including any `-wal` and `-shm` sidecars, to a private folder while the service is stopped.
 5. Pull the new code using section 3's update procedure.
 
    If the same push changes Reem and the alert bots, pause and stop Reem **before** pulling any shared checkout changes.
@@ -247,7 +247,7 @@ For an already installed Reem service:
 6. Refresh Reem's separate environment:
 
    ```bash
-   cd /home/ubuntu/soccer_monitor/reem_trading
+   cd /home/ubuntu/soccer_monitor/reem_copy_bot
    uv sync --frozen
    ```
 
@@ -274,13 +274,13 @@ For an already installed Reem service:
 10. Start the service with its saved pause still active:
 
     ```bash
-    sudo systemctl start reem_trading
+    sudo systemctl start reem_copy_bot
     ```
 
 11. Check its status and logs:
 
     ```bash
-    systemctl status reem_trading --no-pager
+    systemctl status reem_copy_bot --no-pager
     journalctl -u reem_trading -n 50 --no-pager
     ```
 
@@ -294,13 +294,13 @@ Reem preserves its history and pause in SQLite. Never delete the database to cle
 
 | Local file | Why it matters |
 | --- | --- |
-| `soccer_monitor/.env` | Soccer credentials |
-| `soccer_monitor/config_state.json` | Leagues, limits and schedule |
-| `soccer_monitor/live_under_alerts.sqlite3` and sidecars | Sent alerts and scheduled rearms |
+| `football_monitor/.env` | Soccer credentials |
+| `football_monitor/config_state.json` | Leagues, limits and schedule |
+| `football_monitor/live_under_alerts.sqlite3` and sidecars | Sent alerts and scheduled rearms |
 | `sma_bot/.env` | SMA credentials |
 | `sma_bot/sma_state.json` | SMA alert history |
-| `reem_trading/.env` | Account keys and Telegram credentials |
-| `reem_trading/copy_state.sqlite3` and sidecars | Copied-trade history, order links and pause state |
+| `reem_copy_bot/.env` | Account keys and Telegram credentials |
+| `reem_copy_bot/copy_state.sqlite3` and sidecars | Copied-trade history, order links and pause state |
 
 These files are ignored by Git. Keep them in their bot folders. Do not overwrite them with `.env.example`, commit backups, or run two live Reem instances on different hosts.
 

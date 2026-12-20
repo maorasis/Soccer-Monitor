@@ -1,0 +1,20 @@
+[Unit]
+Description=Polymarket Live Soccer Under Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+
+# Paths match the Oracle Cloud Ubuntu image default user
+WorkingDirectory=/home/ubuntu/soccer_monitor/football_monitor
+ExecStart=/home/ubuntu/soccer_monitor/venv/bin/python live_under_monitor.py
+
+Restart=on-failure
+RestartSec=10
+Environment="PYTHONUNBUFFERED=1"
+
+[Install]
+WantedBy=multi-user.target

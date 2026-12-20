@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
       - name: Run tests
-        working-directory: soccer_monitor
+        working-directory: football_monitor
         run: uv run --frozen python -m unittest -v
 
   reem:
@@ -35,10 +35,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        working-directory: reem_trading
+        working-directory: reem_copy_bot
         run: uv sync --frozen
       - name: Run tests
-        working-directory: reem_trading
+        working-directory: reem_copy_bot
         run: uv run --frozen python -m unittest discover -s tests -v
 
   under:
@@ -50,8 +50,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        working-directory: Under_Bot_Trader
+        working-directory: Automatic_Trader
         run: uv sync --frozen
       - name: Run tests
-        working-directory: Under_Bot_Trader
+        working-directory: Automatic_Trader
         run: uv run --frozen python -m unittest discover -s tests -v

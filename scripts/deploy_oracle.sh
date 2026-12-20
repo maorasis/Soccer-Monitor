@@ -73,10 +73,26 @@ migrate_renamed_folders() {
             [ -e "$entry" ] || [ -L "$entry" ] || continue
             [ -e "$new/$(basename "$entry")" ] || { mv "$entry" "$new/"; moved=1; echo "Moved $entry -> $new/"; }
         done
-        rm -rf "$old/__pycache__" 2>/dev/null || true
-        rmdir "$old" 2>/dev/null || echo "WARNING: $old still has files that were not moved (they already exist in $new): check them by hand."
+        # What is left is only bytecode caches (the code itself was moved by git): drop them and the empty folders.
+        find "$old" -depth -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+        find "$old" -depth -type d -empty -delete 2>/dev/null || true
+        [ ! -d "$old" ] || echo "WARNING: $old still has files that were not moved (they already exist in $new): check them by hand."
     done
     [ "$moved" = 0 ] || echo "Folder rename applied: untracked files moved to the new folders."
+}
+
+# The .env files can name the old folders (Automatic_Trader's ALERTS_DB points at the soccer
+# bot's database). Rewrites those paths to the new folders; idempotent, so it runs every deploy.
+fix_env_paths() {
+    local env
+    for env in football_monitor/.env reem_copy_bot/.env Automatic_Trader/.env; do
+        [ -f "$env" ] || continue
+        if grep -q -E "$REPO/(soccer_monitor|reem_trading|Under_Bot_Trader)/" "$env"; then
+            sed -i -e "s#$REPO/soccer_monitor/#$REPO/football_monitor/#g" -e "s#$REPO/reem_trading/#$REPO/reem_copy_bot/#g" \
+                -e "s#$REPO/Under_Bot_Trader/#$REPO/Automatic_Trader/#g" "$env"
+            echo "Updated the old folder paths in $env"
+        fi
+    done
 }
 
 # One-time systemd rename, idempotent: the installed unit (and its failure-notice drop-in) is
@@ -288,6 +304,7 @@ main() {
         cp "$REPO/scripts/deploy_oracle.sh" "$SELF.new" && chmod 755 "$SELF.new" && mv "$SELF.new" "$SELF"
     fi
     migrate_renamed_folders
+    fix_env_paths
     migrate_renamed_services
     SERVICES=(football_monitor) REEM_SERVICE=reem_copy_bot UNDER_SERVICE=automatic_trader
     install_failure_notices

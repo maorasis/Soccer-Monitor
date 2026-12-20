@@ -8,10 +8,10 @@
 # Same steps as ORACLE_RELOAD.md sections 3 and 4, plus checks so it can run unattended:
 #   - stops before any change if tracked files have local edits or the update is not a
 #     fast-forward;
-#   - soccer_monitor is always restarted on the new code. sma_crossover_bot is PAUSED until
+#   - football_monitor is always restarted on the new code. sma_crossover_bot is PAUSED until
 #     further notice: every deploy makes sure it is stopped and disabled (so it can't
 #     message or come back after a reboot) and never starts or restarts it (see SMA_SERVICE below);
-#   - reem_trading, if running, is restarted only when its own code changed, and needs no
+#   - reem_copy_bot, if running, is restarted only when its own code changed, and needs no
 #     /pause: it gets SIGUSR1 ("restart for an upgrade"), finishes its cycle and exits
 #     without cancelling its open orders, which the new code keeps managing. It is stopped
 #     last and started first, so it is down only for the pull. Running code older than
@@ -19,8 +19,8 @@
 #   - runs the soccer (and Reem) tests on the new code before any bot is stopped;
 #   - installs the failure notices (scripts/systemd): a bot that systemd stops restarting
 #     sends a Telegram message, and a successful deploy sends a short one too, through the
-#     soccer bot (scripts/notify_telegram.sh, the only reader of soccer_monitor/.env);
-#   - under_trader (Under_Bot_Trader) is handled only if its service is installed and running
+#     soccer bot (scripts/notify_telegram.sh, the only reader of football_monitor/.env);
+#   - under_trader (Automatic_Trader) is handled only if its service is installed and running
 #     (deploy/install_on_server.sh) and only when its own code changed: its tests run on the
 #     new code, it is stopped (its resting sell orders stay on Polymarket and it picks up its
 #     positions from its database), then started on the new code after the pull. A stopped
@@ -34,26 +34,57 @@ set -euo pipefail
 REPO=${DEPLOY_REPO:-/home/ubuntu/soccer_monitor}   # overridable only for a local dry run
 CHECK=${DEPLOY_CHECK:-/home/ubuntu/deploy-check}
 SELF=${DEPLOY_SELF:-/home/ubuntu/bin/soccer-deploy}
-SERVICES=(soccer_monitor)
+SERVICES=(football_monitor)
 # The SMA bot is paused by the owner until further notice: the deploy stops and disables it
 # (see main) and must never start or restart it. It stays listed so its unit file stays current.
 SMA_SERVICE=sma_crossover_bot
-REEM_SERVICE=reem_trading
+REEM_SERVICE=reem_copy_bot
 UNDER_SERVICE=under_trader
-# Files under Under_Bot_Trader/ that the running bot uses: changing only docs, tests or deploy files doesn't restart it.
-UNDER_CODE=(Under_Bot_Trader ':(exclude)Under_Bot_Trader/*.md' ':(exclude)Under_Bot_Trader/tests'
-            ':(exclude)Under_Bot_Trader/deploy' ':(exclude)Under_Bot_Trader/.env.example' ':(exclude)Under_Bot_Trader/setup_telegram.py')
+# Files under Automatic_Trader/ that the running bot uses: changing only docs, tests or deploy files doesn't restart it.
+UNDER_CODE=(Automatic_Trader ':(exclude)Automatic_Trader/*.md' ':(exclude)Automatic_Trader/tests'
+            ':(exclude)Automatic_Trader/deploy' ':(exclude)Automatic_Trader/.env.example' ':(exclude)Automatic_Trader/setup_telegram.py')
 REEM_STOP_SECONDS=150   # the service allows 120 s (TimeoutStopSec)
-# Files under reem_trading/ that the running bot doesn't use: changing only these doesn't restart it.
-REEM_CODE=(reem_trading ':(exclude)reem_trading/*.md' ':(exclude)reem_trading/tests'
-           ':(exclude)reem_trading/scripts' ':(exclude)reem_trading/.env.example')
+# Files under reem_copy_bot/ that the running bot doesn't use: changing only these doesn't restart it.
+REEM_CODE=(reem_copy_bot ':(exclude)reem_copy_bot/*.md' ':(exclude)reem_copy_bot/tests'
+           ':(exclude)reem_copy_bot/scripts' ':(exclude)reem_copy_bot/.env.example')
 
 step() { printf '\n==> %s\n' "$*"; }
 stop() { echo "STOP: $2"; exit "$1"; }
 
+# The folders were renamed (soccer_monitor -> football_monitor, reem_trading -> reem_copy_bot,
+# Under_Bot_Trader -> Automatic_Trader). Until the first deploy of the renamed code has run, the
+# server checkout still has the old names: pick whichever exists in the checkout right now.
+bot_dir() { if [ -d "$REPO/$1" ]; then echo "$1"; else echo "$2"; fi; }
+
+# One-time move after the first pull of the renamed code, idempotent (a no-op once the old
+# folders are gone). git moved the tracked files; what git doesn't track (.env, databases,
+# .venv, logs) is still in the old folders and is moved next to the code. The installed
+# systemd units that aren't reinstalled by a deploy get their folder paths updated.
+migrate_renamed_folders() {
+    local pair old new entry moved=0
+    for pair in soccer_monitor:football_monitor reem_trading:reem_copy_bot Under_Bot_Trader:Automatic_Trader; do
+        old=${pair%%:*} new=${pair##*:}
+        [ -d "$old" ] && [ -d "$new" ] || continue
+        for entry in "$old"/* "$old"/.[!.]*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            [ -e "$new/$(basename "$entry")" ] || { mv "$entry" "$new/"; moved=1; echo "Moved $entry -> $new/"; }
+        done
+        rm -rf "$old/__pycache__" 2>/dev/null || true
+        rmdir "$old" 2>/dev/null || echo "WARNING: $old still has files that were not moved (they already exist in $new): check them by hand."
+    done
+    local unit
+    for unit in soccer_monitor reem_trading under_trader; do
+        [ -f "/etc/systemd/system/$unit.service" ] || continue
+        sudo sed -i -e "s#$REPO/soccer_monitor#$REPO/football_monitor#g" -e "s#$REPO/reem_trading#$REPO/reem_copy_bot#g" \
+            -e "s#$REPO/Under_Bot_Trader#$REPO/Automatic_Trader#g" "/etc/systemd/system/$unit.service"
+    done
+    sudo systemctl daemon-reload
+    [ "$moved" = 0 ] || echo "Folder rename applied: untracked files moved to the new folders."
+}
+
 # Reem's saved pause flag ("1" = paused), read-only. Empty if it can't be read.
 reem_paused() {
-    python3 - "$REPO/reem_trading/copy_state.sqlite3" <<'PY' 2>/dev/null || true
+    python3 - "$REPO/$(bot_dir reem_copy_bot reem_trading)/copy_state.sqlite3" <<'PY' 2>/dev/null || true
 import sqlite3, sys
 db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 row = db.execute("SELECT value FROM controls WHERE name = 'paused'").fetchone()
@@ -144,10 +175,10 @@ main() {
     reem=0 reem_mode=
     if systemctl is-active --quiet "$REEM_SERVICE"; then
         if git diff --quiet HEAD FETCH_HEAD -- "${REEM_CODE[@]}"; then
-            echo "Reem's code is unchanged: reem_trading keeps running, untouched."
-        elif grep -q SIGUSR1 reem_trading/copy_bot.py; then  # the running code (checkout = HEAD)
+            echo "Reem's code is unchanged: reem_copy_bot keeps running, untouched."
+        elif grep -q SIGUSR1 "$(bot_dir reem_copy_bot reem_trading)/copy_bot.py"; then  # the running code (checkout = HEAD)
             reem=1 reem_mode=signal
-            echo "Reem's code changed: reem_trading will restart on it, keeping its open orders (no /pause needed)."
+            echo "Reem's code changed: reem_copy_bot will restart on it, keeping its open orders (no /pause needed)."
         elif [ "$(reem_paused)" = 1 ]; then
             reem=1 reem_mode=paused
             echo "Reem's code changed and it is paused: it will restart on the new code, still paused."
@@ -177,34 +208,34 @@ main() {
         "$CHECK/.venv-test/bin/python" -m pip install -q -r "$CHECK/requirements.txt"
         python="$CHECK/.venv-test/bin/python"
     fi
-    (cd "$CHECK/soccer_monitor" && "$python" -m unittest 2>&1 | tail -4) || stop 3 "tests failed. Nothing was changed."
+    (cd "$CHECK/football_monitor" && "$python" -m unittest 2>&1 | tail -4) || stop 3 "tests failed. Nothing was changed."
     reem_deps_changed=0
     if [ "$reem" = 1 ]; then
-        git diff --quiet HEAD FETCH_HEAD -- reem_trading/pyproject.toml reem_trading/uv.lock || reem_deps_changed=1
+        git diff --quiet HEAD FETCH_HEAD -- reem_copy_bot/pyproject.toml reem_copy_bot/uv.lock || reem_deps_changed=1
         if [ "$reem_deps_changed" = 1 ]; then
             uv=$(find_uv) || stop 2 "Reem's dependencies changed but uv was not found. Nothing was changed."
             echo "Reem's dependencies changed: they will be synced with $uv."
         else
             echo "Reem tests (its dependencies are unchanged):"
-            (cd "$CHECK/reem_trading" && "$REPO/reem_trading/.venv/bin/python" -m unittest discover -s tests 2>&1 | tail -4) \
+            (cd "$CHECK/reem_copy_bot" && "$REPO/reem_copy_bot/.venv/bin/python" -m unittest discover -s tests 2>&1 | tail -4) \
                 || stop 3 "Reem tests failed. Nothing was changed."
         fi
     fi
 
     under_deps_changed=0
     if [ "$under" = 1 ]; then
-        git diff --quiet HEAD FETCH_HEAD -- Under_Bot_Trader/pyproject.toml Under_Bot_Trader/uv.lock || under_deps_changed=1
+        git diff --quiet HEAD FETCH_HEAD -- Automatic_Trader/pyproject.toml Automatic_Trader/uv.lock || under_deps_changed=1
         if [ "$under_deps_changed" = 1 ]; then
             uv=${uv:-$(find_uv)} || stop 2 "Under trader's dependencies changed but uv was not found. Nothing was changed."
             echo "Under trader's dependencies changed: they will be synced with $uv."
         else
             echo "Under trader tests (its dependencies are unchanged):"
-            (cd "$CHECK/Under_Bot_Trader" && "$REPO/Under_Bot_Trader/.venv/bin/python" -m unittest discover -s tests 2>&1 | tail -4) \
+            (cd "$CHECK/Automatic_Trader" && "$REPO/Automatic_Trader/.venv/bin/python" -m unittest discover -s tests 2>&1 | tail -4) \
                 || stop 3 "Under trader tests failed. Nothing was changed."
         fi
     fi
 
-    step "Stop ${SERVICES[*]} (soccer_monitor can take ~90 s)"
+    step "Stop ${SERVICES[*]} (football_monitor can take ~90 s)"
     sudo systemctl stop "${SERVICES[@]}"
     if [ "$reem" = 1 ]; then
         step "Stop $REEM_SERVICE ($reem_mode: open orders stay on Polymarket)"
@@ -226,12 +257,13 @@ main() {
     if [ -d "$(dirname "$SELF")" ] && [ -f scripts/deploy_oracle.sh ]; then  # refresh the copy the deploy key runs (atomic rename)
         cp "$REPO/scripts/deploy_oracle.sh" "$SELF.new" && chmod 755 "$SELF.new" && mv "$SELF.new" "$SELF"
     fi
+    migrate_renamed_folders
     install_failure_notices
     reem_note=
     if [ "$reem" = 1 ]; then  # Reem first: it doesn't use the soccer environment, so it's back right away
-        sudo install -m 644 reem_trading/reem_trading.service /etc/systemd/system/
+        sudo install -m 644 reem_copy_bot/reem_trading.service /etc/systemd/system/
         sudo systemctl daemon-reload
-        if [ "$reem_deps_changed" = 1 ] && ! (cd reem_trading && "$uv" sync --frozen --quiet); then
+        if [ "$reem_deps_changed" = 1 ] && ! (cd reem_copy_bot && "$uv" sync --frozen --quiet); then
             reem_note="Reem's dependency sync failed; it was started anyway. Check it in Telegram and the log."
         fi
         sudo systemctl reset-failed "$REEM_SERVICE" 2>/dev/null || true
@@ -239,7 +271,7 @@ main() {
     fi
     under_note=
     if [ "$under" = 1 ]; then
-        if [ "$under_deps_changed" = 1 ] && ! (cd Under_Bot_Trader && "$uv" sync --frozen --quiet); then
+        if [ "$under_deps_changed" = 1 ] && ! (cd Automatic_Trader && "$uv" sync --frozen --quiet); then
             under_note="Under trader's dependency sync failed; it was started anyway. Check it in Telegram and the log."
         fi
         sudo systemctl reset-failed "$UNDER_SERVICE" 2>/dev/null || true
@@ -247,7 +279,7 @@ main() {
     fi
     "$REPO/venv/bin/python" -m pip install -q -r requirements.txt \
         || stop 4 "dependency install failed. Soccer left stopped (ORACLE_RELOAD.md section 6)."
-    sudo install -m 644 soccer_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
+    sudo install -m 644 football_monitor/soccer_monitor.service sma_bot/sma_crossover_bot.service /etc/systemd/system/
     sudo systemctl daemon-reload
 
     step "Start and verify"

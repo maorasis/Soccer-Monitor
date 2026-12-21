@@ -312,8 +312,8 @@ def status(state, last_check, cash, equity, open_orders, waiting, error=None, co
 
 
 MENU = '\n\nUse the buttons below: 📊 Status · ⏸ Pause · ▶️ Resume'
-STARTED = '🤖 <b>Copy bot is online</b>\nSports bets are copied automatically; other bets wait for your OK.'
-STARTED_PAUSED = '🤖 <b>Copy bot is online</b>\n⏸ Still paused — press ▶️ Resume to start copying.'
+STARTED = '👩🏻‍🦱 <b>Copy bot is online</b>\nSports bets are copied automatically; other bets wait for your OK.'
+STARTED_PAUSED = '👩🏻‍🦱 <b>Copy bot is online</b>\n⏸ Still paused — press ▶️ Resume to start copying.'
 UPGRADED = '🔄 <b>Copy bot was upgraded</b>\nIt restarted and is back online, copying as before.'
 UPGRADED_PAUSED = '🔄 <b>Copy bot was upgraded</b>\nIt restarted and is back online.\n⏸ Still paused — press ▶️ Resume to start copying.'
 STOPPED ='😴 <b>Copy bot went offline</b>\nNothing is copied until it restarts. Open orders on Polymarket stay as they are.'

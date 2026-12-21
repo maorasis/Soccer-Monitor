@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from unittest import mock
 from collections import Counter
 from decimal import Decimal as D
 
@@ -102,6 +103,11 @@ class TraderTests(unittest.TestCase):
         self.now = NOW
         self.trader = Trader(self.store, self.broker, self.notes, self.alerts, sleep=lambda s: None, clock=lambda: self.now)
         self.trader.start_cursor()
+        # These tests are about what happens after an entry: no wait for a higher line, and the stop loss is on.
+        for name, value in (('WAIT_SECONDS', 0), ('STOP_LOSS_ENABLED', True)):
+            patcher = mock.patch.object(rules, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.alerts.close()
@@ -115,9 +121,12 @@ class TraderTests(unittest.TestCase):
                             ' VALUES (?,?,?,?,?,?,?,?)', (token, 'cond' + token, NOW if at is None else at, title, 'Premier League', line, ask, ''))
         self.broker.book.setdefault(token, make_book(round(ask - 0.01, 3), ask))
         self.trader.handle_alerts()
+        self.trader.process_pending()
 
     def decisions(self):
-        return [r['decision'] for r in self.store.db.execute('SELECT decision FROM alerts_log ORDER BY id')]
+        # The WAIT row of a U5.5 is bookkeeping; the tests here look at what became of each alert.
+        return [r['decision'] for r in self.store.db.execute(
+            "SELECT decision FROM alerts_log WHERE decision != 'WAIT_HIGHER_LINE' ORDER BY id")]
 
     def test_existing_alert_history_is_not_traded_on_first_start(self):
         self.alerts.execute("INSERT INTO alert_log VALUES (1,'old','c',?,?,'L',5.5,0.84,'')", (NOW, TITLE))
@@ -155,13 +164,12 @@ class TraderTests(unittest.TestCase):
         self.assertEqual(self.broker.calls, [])
         self.assertEqual(self.decisions(), ['REJECT_PRICE', 'REJECT_BLACKLIST'])
 
-    def test_fast_second_line_blacklists_the_match(self):
+    def test_a_fast_second_line_is_no_longer_blacklisted(self):
         self.alert(5.5, 0.80, at=NOW - 120)  # below the U5.5 range: rejected but recorded
         self.alert(6.5, 0.88, at=NOW)
-        self.assertEqual(self.decisions(), ['REJECT_PRICE', 'REJECT_DELTA_T'])
+        self.assertEqual(self.decisions(), ['REJECT_PRICE', 'EXECUTED'])
         self.alert(7.5, 0.88, at=NOW + 1)
-        self.assertEqual(self.decisions()[-1], 'REJECT_BLACKLIST')
-        self.assertEqual(self.broker.calls, [])
+        self.assertEqual(self.decisions()[-1], 'REJECT_ALREADY_TRADED')  # still one position per match
 
     def test_alerts_of_the_same_poll_do_not_count_as_a_fast_sequence(self):
         self.alert(5.5, 0.80, at=NOW)
@@ -182,6 +190,7 @@ class TraderTests(unittest.TestCase):
         self.broker.book['tok5.5'] = make_book(0.85, 0.87)
         self.alerts.execute("INSERT INTO alert_log (token_id,condition_id,sent_at,title,league,line,ask,elapsed) VALUES ('tok5.5','c',?,?,'Premier League',5.5,0.84,'')", (NOW, TITLE))
         self.trader.handle_alerts()
+        self.trader.process_pending()
         self.assertEqual(self.decisions(), ['SKIP_PRICE_MOVED'])
         self.assertEqual(self.store.match(rules.match_id_from_title(TITLE)), (None, 0))
 
@@ -191,6 +200,7 @@ class TraderTests(unittest.TestCase):
         self.broker.book['tok5.5'] = parse_book({'bids': [], 'asks': [{'price': '0.84', 'size': '500'}], 'tick_size': '0.01'})
         self.alerts.execute("INSERT INTO alert_log (token_id,condition_id,sent_at,title,league,line,ask,elapsed) VALUES ('tok5.5','c',?,?,'Premier League',5.5,0.84,'')", (NOW, TITLE))
         self.trader.handle_alerts()
+        self.trader.process_pending()
         self.assertEqual(waits, [3] * 9)  # 10 reads, 9 waits in between
         self.assertEqual(self.decisions(), ['SKIP_MARKET_SUSPENDED'])
 
@@ -348,7 +358,8 @@ class TraderTests(unittest.TestCase):
         self.alert(4.5, 0.84, at=NOW + 1)
         self.alert(5.5, 0.84, at=NOW + 2, token='again', title='X vs. Y')
         self.alert(5.5, 0.84, at=NOW + 3, token='again', title='X vs. Y')
-        self.assertEqual(self.broker.reads['cash'], 1)  # only the one alert that passed every other rule
+        # Only the one alert that passed every other rule reads the balance: once when it arrives, once when its wait ends.
+        self.assertEqual(self.broker.reads['cash'], 2)
         self.assertEqual(self.broker.reads['books'], 1)
 
     def test_an_entry_reads_the_book_once_and_reuses_its_tick_for_the_take_profit(self):
@@ -620,11 +631,11 @@ class TraderTests(unittest.TestCase):
         real = self.trader.enter
         calls = []
 
-        def broken(alert):
+        def broken(alert, waited=False):
             calls.append(alert.token_id)
             if len(calls) == 1:
                 raise ValueError('boom')
-            real(alert)
+            real(alert, waited)
         self.trader.enter = broken
         for token, title in (('a', TITLE), ('b', 'Arsenal vs. Chelsea')):
             self.alerts.execute('INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask, elapsed)'
@@ -632,6 +643,7 @@ class TraderTests(unittest.TestCase):
             self.broker.book[token] = make_book(0.83, 0.84)
         with self.assertLogs('UnderBot', 'ERROR'):
             self.trader.handle_alerts()
+            self.trader.process_pending()
         self.assertEqual(calls, ['a', 'b'])
         self.assertEqual(self.store.open_count(), 1)
         self.assertEqual(int(self.store.get('cursor')), 2)
@@ -642,7 +654,8 @@ class TraderTests(unittest.TestCase):
                                 ' VALUES (?,?,?,?,?,?,?,?)', ('t', 'c', NOW, TITLE, 'Premier League', 5.5, 0.84, ''))
         self.broker.book['t'] = make_book(0.83, 0.84)
         self.trader.handle_alerts()
-        self.assertEqual(self.decisions(), ['EXECUTED', 'REJECT_REPEAT'])
+        self.trader.process_pending()
+        self.assertEqual(self.decisions(), ['REJECT_REPEAT', 'EXECUTED'])  # the repeat is judged at once, the buy after the wait
 
     def test_refused_credentials_pause_new_trades_and_say_so(self):
         class Refused(Exception):

@@ -19,11 +19,16 @@ LINE_RANGES = {
     7.5: (D('0.830'), D('0.910')),
     8.5: (D('0.830'), D('0.910')),
 }
-# Rule 2: blacklist triggers.
+# Rule 2: blacklist trigger. (The rapid-velocity rule was removed: a higher line following the U5.5 is the very
+# signal the wait below looks for.)
 EARLY_COLLAPSE_LINE = 5.5
 EARLY_COLLAPSE_MAX_PRICE = D('0.770')
-RAPID_VELOCITY_MIN_LINE = 6.5
-MIN_GAP_SECONDS = 360
+# A passing U5.5 alert is not bought at once: the bot waits WAIT_SECONDS for a higher line (U6.5 and up) of the same
+# match to show up, which then replaces it. If none did, the U5.5 is bought only if its live ask is still inside
+# WAIT_ENTRY_RANGE.
+WAIT_LINE = 5.5
+WAIT_SECONDS = 600
+WAIT_ENTRY_RANGE = (D('0.825'), D('0.860'))
 # Rule 3: sizing and exposure.
 DEFAULT_STAKE = D(100)  # USDC per trade; changeable from the menu
 MIN_STAKE = D(5)
@@ -42,7 +47,9 @@ TP_HIGH_ENTRY_ABOVE = D('0.885')
 HOLD_SELL_PRICE = D('0.980')
 SETTLEMENT_HOLD_SECONDS = 3600
 SETTLEMENT_HOLD_MIN_BID = D('0.850')
-# Section 8: protected stop-loss window, as fractions of the entry price.
+# Section 8: protected stop-loss window, as fractions of the entry price. The stop loss is switched off: in 3 weeks of
+# alerts it sold more positions that went on to win than to lose. Set True to bring it back.
+STOP_LOSS_ENABLED = False
 SL_UPPER_FACTOR = D('0.55')
 SL_FLOOR_FACTOR = D('0.35')
 SL_MAX_SPREAD = D('0.05')
@@ -96,17 +103,18 @@ class MatchView:
     """What the gate needs to know about a match: alerts before this one, plus the stored flags."""
     blacklist_reason: str | None
     positions_opened: int
-    previous_alert_ts: float | None  # the latest alert strictly earlier than this one
 
 
-def blacklist_trigger(alert: Alert, previous_ts: float | None) -> str | None:
-    """Rule 2. A repeat is not a new price move, so it never triggers the velocity rule."""
+def blacklist_trigger(alert: Alert) -> str | None:
+    """Rule 2: a U5.5 alert at 77c or less (the market expects many goals) blacklists the match."""
     if alert.line == EARLY_COLLAPSE_LINE and alert.price <= EARLY_COLLAPSE_MAX_PRICE:
         return 'EARLY_COLLAPSE'
-    if (alert.line >= RAPID_VELOCITY_MIN_LINE and not alert.is_repeat and previous_ts is not None
-            and alert.ts - previous_ts < MIN_GAP_SECONDS):
-        return 'RAPID_VELOCITY'
     return None
+
+
+def needs_wait(alert: Alert) -> bool:
+    """A U5.5 alert waits for a higher line before it is bought; U6.5 and up are bought at once."""
+    return alert.line == WAIT_LINE
 
 
 def gate(alert: Alert, match: MatchView, trigger: str | None, open_positions: int, free_usdc: Decimal,
@@ -127,8 +135,6 @@ def gate(alert: Alert, match: MatchView, trigger: str | None, open_positions: in
         return 'REJECT_PRICE'
     if match.blacklist_reason:
         return 'REJECT_BLACKLIST'
-    if trigger == 'RAPID_VELOCITY':
-        return 'REJECT_DELTA_T'
     if trigger:
         return 'REJECT_BLACKLIST'
     if match.positions_opened >= 1:
@@ -204,12 +210,13 @@ def check_book(book: Book, alert: Alert) -> BookCheck:
     return check_book_at(book, max_entry_price(alert))
 
 
-def check_book_at(book: Book, cap: Decimal) -> BookCheck:
-    """The entry conditions on a book: settled (spread within 5c) and the best ask at or below `cap`."""
+def check_book_at(book: Book, cap: Decimal, floor: Decimal | None = None) -> BookCheck:
+    """The entry conditions on a book: settled (spread within 5c) and the best ask at or below `cap` (and, when a
+    `floor` is given, at or above it)."""
     ask, bid, spread = book.best_ask, book.best_bid, book.spread
     if spread is None or spread > SUSPENDED_SPREAD:
         return BookCheck('SUSPENDED', ask, bid, spread)
-    if ask > cap:
+    if ask > cap or (floor is not None and ask < floor):
         return BookCheck('SKIP_PRICE_MOVED', ask, bid, spread)
     return BookCheck('OK', ask, bid, spread)
 

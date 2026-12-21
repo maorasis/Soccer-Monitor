@@ -113,6 +113,20 @@ class RecordAlertTests(unittest.TestCase):
         self.assertEqual(row[:3], ("2-1", 4, 4))
         self.assertEqual(json.loads(row[3]), {"2.5": 0.001, "4.5": 0.4})
 
+    def test_the_match_minute_comes_from_the_clock_or_else_from_the_kickoff(self):
+        kickoff = self.now.timestamp() - 17 * 60
+        timed = UnderMarket("Premier League", 5.5, "A vs. B", "s", "", "c", elapsed="55'")
+        untimed = UnderMarket("Premier League", 6.5, "A vs. B", "s", "", "c", kickoff=kickoff)
+        unknown = UnderMarket("Premier League", 7.5, "A vs. B", "s", "", "c")
+        with closing(sqlite3.connect(":memory:")) as db:
+            prepare_report_tables(db)
+            for token, market in (("t1", timed), ("t2", untimed), ("t3", unknown)):
+                record_alert(db, token, market, 0.8, self.now)
+            minutes = [row[0] for row in db.execute("SELECT match_minute FROM alert_log ORDER BY id")]
+        self.assertEqual(minutes[0], 55.0)
+        self.assertAlmostEqual(minutes[1], 17.0)
+        self.assertIsNone(minutes[2])
+
     def test_goals_stay_empty_when_the_ladder_could_not_be_read(self):
         with closing(sqlite3.connect(":memory:")) as db:
             prepare_report_tables(db)

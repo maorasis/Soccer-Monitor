@@ -1,6 +1,6 @@
 # 🤖 Under Bot Trader
 
-Trades live soccer **Under** markets on Polymarket automatically: buys a dip, rests a sell at 95¢, cuts the loss in a protected window, otherwise holds, selling at 98¢ at the latest.
+Trades live soccer **Under** markets on Polymarket automatically: buys a dip (a U5.5 first waits 10 minutes for a higher line), rests a sell at 95¢, otherwise holds, selling at 98¢ at the latest. There is no stop loss.
 
 - 💸 **Places real orders** with real money, **$100 per trade by default** ([changeable](#-control-panel)). There is **no dry-run mode**: with credentials in `.env`, it trades.
 - 📣 It trades the alerts of the [⚽ soccer bot](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/wiki/Home.md). That bot does not trade.
@@ -10,15 +10,14 @@ Trades live soccer **Under** markets on Polymarket automatically: buys a dip, re
 
 1. The soccer bot sends an alert: a live Under market whose lowest ask fell to its limit.
 2. This bot sees the alert (it reads the soccer bot's alert database, read only, every second) and applies the [rules](#-rules).
-3. If the alert passes, it checks the order book, then **buys the bet size** (default $100) of the Under.
-4. It immediately rests a **sell at 95¢**. Then it watches the position until it is sold, stopped out or settled.
+3. If the alert passes: a **U6.5, U7.5 or U8.5** checks the order book and **buys the bet size** (default $100) at once. A **U5.5 waits 10 minutes** first (see [The U5.5 wait](#-the-u55-wait)).
+4. It immediately rests a **sell at 95¢**. Then it watches the position until it is sold or settled.
 
 | Outcome | Result on a $100 bet |
 | --- | --- |
 | 🎯 Sell fills at 95¢ / 94.5¢ | about +$4 to +$15 (the cheaper the entry, the more) |
 | ✅ Under wins at settlement | about +$10 to +$21 |
-| 🛡️ Stop loss | about −$45 to −$55 (fees not included) |
-| ❌ Under loses, no stop | about −$100 |
+| ❌ Under loses | about −$100 (there is no stop loss) |
 
 - ⏱️ On the first start it **skips every alert that already exists**. It never trades history.
 - 🔁 A **rearmed** alert (same market again) is a repeat: recorded, never traded.
@@ -45,7 +44,7 @@ Every alert is first **written to its match's history, even if it is rejected**.
 | 🏆 Market | The league is enabled in the menu | `REJECT_LEAGUE` |
 | 📊 Line | Only U5.5, U6.5, U7.5, U8.5 | `REJECT_LINE` |
 | 💰 Price | Inside the range above | `REJECT_PRICE` |
-| ⛔ Blacklist | The match is blacklisted (below) | `REJECT_BLACKLIST` / `REJECT_DELTA_T` |
+| ⛔ Blacklist | The match is blacklisted (below) | `REJECT_BLACKLIST` |
 | 1️⃣ One shot | **One** position per match, ever. No second entry and no averaging down; only the first entry is topped up to the bet size (see Trade lifecycle) | `REJECT_ALREADY_TRADED` |
 | 🧮 Portfolio | At most **10** open positions and at least the **bet size** in USDC free | `REJECT_PORTFOLIO` |
 | 🕒 Freshness | Alert not older than 90 s | `REJECT_STALE` |
@@ -55,9 +54,18 @@ Every alert is first **written to its match's history, even if it is rejected**.
 **⛔ A match is blacklisted forever when:**
 
 - 💥 **Early collapse:** a U5.5 alert at **77¢ or less** (the market expects many goals).
-- ⚡ **Rapid velocity:** a U6.5, U7.5 or U8.5 alert **less than 6 minutes (360 s)** after an earlier alert of the same match.
-  - Alerts from the same poll share a timestamp and do not count as "earlier".
-  - A repeat never triggers this.
+- ⚡ The old **rapid-velocity** rule (a higher line within 6 minutes of an earlier alert) was **removed**: a higher line right after the U5.5 is exactly what the wait below looks for. `REJECT_DELTA_T` only appears in old rows.
+
+### ⏳ The U5.5 wait
+
+Research on 3 weeks of alerts: when a U6.5 or higher line alerted within an hour of a U5.5, the U5.5 won only 65% of the time; when none did, it won 89%. So a passing U5.5 is **not bought at once**:
+
+1. It is logged `WAIT_HIGHER_LINE` and waits **10 minutes** from its alert (saved in the database, so a restart keeps the wait). The match's one position is **not** used up.
+2. A **U6.5 / U7.5 / U8.5** of the match that passes the rules meanwhile is bought at once, and the U5.5 is dropped when its time comes (`SKIP_SUPERSEDED`).
+3. After the 10 minutes the rules are checked again (paused, trading hours, blacklist, USDC and positions, one per match). Then the **live** book is read: it buys only if the best ask is **82.5¢ to 86¢** and the spread is 5¢ or less, otherwise `SKIP_PRICE_MOVED` and the match stays free. The top-up cap of such a position is 86¢.
+4. A wait found more than 5 minutes overdue (the bot was down) is dropped as `REJECT_STALE`. A U5.5 rearmed at 77¢ or less during the wait blacklists the match, so it is not bought.
+
+U6.5 and up are bought at once, as before.
 
 ### 📖 Order-book check
 
@@ -66,9 +74,9 @@ Before buying, the Under token's book must pass:
 | Check | Rule | If not |
 | --- | --- | --- |
 | ⏸️ Suspended | Empty side, or spread over 5¢ (goal or VAR). Re-read every 3 s, 10 reads in all. A failed read (network) counts as one of the 10 and is retried the same way | `SKIP_MARKET_SUSPENDED` (`SKIP_BOOK_UNAVAILABLE` if the book never loaded) |
-| 🏃 Price moved | Best ask ≤ the lower of **alert + 1¢** and the line's range top | `SKIP_PRICE_MOVED` |
+| 🏃 Price moved | Best ask ≤ the lower of **alert + 1¢** and the line's range top (U5.5 after its wait: **82.5¢ to 86¢**) | `SKIP_PRICE_MOVED` |
 
-A skipped trade leaves the match free for a later alert.
+A skipped trade leaves the match free for a later alert. (A waited U5.5 uses the live-ask range above instead of "alert + 1¢".)
 
 ## 💼 Trade lifecycle
 
@@ -88,14 +96,7 @@ A skipped trade leaves the match free for a later alert.
 
 Prices are rounded up to the market's tick. If the market is already at the target and post-only would cross, it sells immediately at 95¢ instead.
 
-**3. 🛡️ Stop loss.** Checked every 2 s. It sells when **all** hold:
-
-- The best bid is between **35% and 55% of the entry price** (entry 85¢ → 29.8¢ to 46.8¢).
-- Spread ≤ 5¢ and at least 20 shares on the best bid (the market has settled after the goal).
-
-Then it **cancels the take-profit and waits for the cancel to be confirmed**, and only then sells with FAK at `max(best bid − 1¢, 35% of entry)`.
-
-- 🧊 A bid **below** 35% of entry is **not sold**: the loss is already large and prices tend to recover. It waits.
+**3. 🛡️ Stop loss: switched off.** In 3 weeks of alerts it sold more positions that went on to win than to lose, so a position is now held to the 95¢ sell, the 98¢ hold or settlement. The code is still there: `rules.STOP_LOSS_ENABLED = True` brings it back (window: best bid between 35% and 55% of the entry price, spread ≤ 5¢, at least 20 shares on the bid; it cancels the take-profit, waits for the cancel to be confirmed, then sells with FAK at `max(best bid − 1¢, 35% of entry)`).
 
 **4. ⏳ Settlement hold:** 60 minutes after entry, if the best bid is **85¢ or more**, the 95¢ sell is cancelled and a **sell at 98¢** rests instead, so the shares are held for up to 98¢ and not to the end of the match. If the market is already at 98¢ or more, it sells at once. A refused 98¢ order is retried every 30 s (the shares are held meanwhile); if the match resolves first, the order is cancelled and the result is booked. Below 85¢ the sell stays at 95¢.
 
@@ -139,7 +140,7 @@ Send `/menu` (or `/start`) to the bot. Only the configured chat can use it. One 
 | 🔌 **Health** | Whether each connection worked, and when. See [below](#-health) |
 | 🔔 **Send Test Notification** | Sends a test message to the admin chat and tells you whether it arrived |
 
-- ⏸ **Pause only stops new buys.** Open positions keep being managed: take-profit orders, stop loss, settlement hold. Pausing never leaves a position unprotected. An alert that arrives while paused is recorded but does not use up its match's one shot.
+- ⏸ **Pause only stops new buys.** Open positions keep being managed: take-profit orders, settlement hold. Pausing never leaves a position unprotected. An alert that arrives while paused is recorded but does not use up its match's one shot.
 - 💵 A new bet size applies to the **next** buys. It also sets the minimum USDC balance.
 - 🏆 Disabling a market affects new buys only. Alerts of a disabled league are logged as `REJECT_LEAGUE`.
 - 🕒 Outside the trading hours new buys are skipped (`REJECT_HOURS`); open positions are still managed, as when paused.
@@ -221,7 +222,7 @@ Thu 10 Dec · 3 trades · 1✅ 1❌ 1⏳ · −$38.80
 | --- | --- |
 | ✅ | Won: the sell order filled (🎯 price, minutes after the buy) or the Under won at settlement (🏁) |
 | ❌ | The Under lost at settlement |
-| 🛡️ | Sold by the stop loss |
+| 🛡️ | Sold by the stop loss (only while it is switched on) |
 | 🚪 | Sold manually with Sell Now |
 | ⏳ | Not finished yet (open or holding to settlement) |
 
@@ -296,7 +297,7 @@ Chain reads, failure classification and cancel handling are copied from [`reem_c
 
 **💾 State**
 
-- `under_state.sqlite3`: pause, bet size and markets (`meta`), the menu's Telegram offset, `positions`, per-match history and blacklist, `alerts_log` (every decision), `trades_log` (every closed trade), the alert cursor, sent reports.
+- `under_state.sqlite3`: pause, bet size and markets (`meta`), the menu's Telegram offset, `positions`, per-match history and blacklist, `pending_entries` (U5.5 alerts waiting for a higher line), `alerts_log` (every decision, with the match minute `elapsed` when Polymarket showed it), `trades_log` (every closed trade), the alert cursor, sent reports.
 - `.env`: `UNDER_WALLET_ADDRESS`, `UNDER_PRIVATE_KEY`, `UNDER_TELEGRAM_BOT_TOKEN`, `UNDER_TELEGRAM_CHAT_ID`, `ALERTS_DB`, `POLYGON_RPC_URL`, `FEE_RATE`.
 - Errors sent to Telegram and logs have URLs and secrets removed (as in `reem_copy_bot`).
 - A bad alert (unexpected error) is logged and reported, and the alerts behind it are still handled. A repeated token is detected when the alert is handled, so two alerts on one token in one batch cannot both buy.
@@ -323,7 +324,7 @@ Chain reads, failure classification and cancel handling are copied from [`reem_c
 
 - Alerts come from the soccer database, not from reading Telegram text. The market is not searched in Gamma: the alert already holds the Under token.
 - Prices and positions are polled over HTTP, as `reem_copy_bot` does, not over WebSockets.
-- Added: the 90 s freshness rule, and "alerts of the same poll are not earlier" for the velocity rule.
+- Added: the 90 s freshness rule.
 - Not built: automatic `redeemPositions` and the wallet setup. The menu uses plain Bot API calls over `httpx` (like `reem_copy_bot/operator_ui.py`), not aiogram, because this bot is not async.
 - `.env` `UNDER_TELEGRAM_CHAT_ID` must be the numeric id of the chat that may use the menu.
 

@@ -28,6 +28,7 @@ counts once in the stats. The bottom of the report gives the win rates of the la
 """
 
 import asyncio
+import re
 import html
 import json
 import logging
@@ -115,6 +116,10 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     if "ladder" not in columns:
         # JSON {line: Under price} the goals were inferred from, kept so the inference can be redone later.
         db.execute("ALTER TABLE alert_log ADD COLUMN ladder TEXT")
+    if "match_minute" not in columns:
+        # Minute of the match when the alert was sent: Polymarket's clock when it showed one, else the time since the
+        # kickoff. Unlike elapsed it is filled for almost every new alert. NULL for older alerts.
+        db.execute("ALTER TABLE alert_log ADD COLUMN match_minute REAL")
     # One row per match announced at a goalless halftime: the Over 0.5 price then, and later its result.
     db.execute("""
         CREATE TABLE IF NOT EXISTS halftime_log (
@@ -133,6 +138,16 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     db.execute("CREATE TABLE IF NOT EXISTS daily_reports (day TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
 
 
+def match_minute(market, sent_at: datetime) -> float | None:
+    """Minute of the match at `sent_at`: Polymarket's clock when it shows one, else the time since kickoff."""
+    found = re.match(r"\s*(\d+)", market.elapsed or "")
+    if found:
+        return float(found.group(1))
+    if market.kickoff:
+        return max((sent_at.timestamp() - market.kickoff) / 60, 0.0)
+    return None
+
+
 def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at: datetime,
                  goals=None, ladder_prices: dict | None = None) -> None:
     """Log one delivered (or possibly delivered) alert for the daily report.
@@ -143,12 +158,13 @@ def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at
     with db:
         db.execute("""
             INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask, elapsed,
-                                   score, goals_low, goals_high, ladder)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   score, goals_low, goals_high, ladder, match_minute)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (token, market.condition_id, sent_at.timestamp(), market.title, market.league, market.line, ask,
               market.elapsed or None, market.score or None,
               goals.low if goals else None, goals.high if goals else None,
-              json.dumps({str(line): price for line, price in ladder_prices.items()}) if ladder_prices else None))
+              json.dumps({str(line): price for line, price in ladder_prices.items()}) if ladder_prices else None,
+              match_minute(market, sent_at)))
 
 
 def record_halftime(db: sqlite3.Connection, match, ask: float | None, bid: float | None, sent_at: datetime) -> None:

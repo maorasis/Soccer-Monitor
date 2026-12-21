@@ -2,6 +2,7 @@
 import sqlite3
 import time
 import unittest
+from unittest import mock
 from decimal import Decimal as D
 
 import rules
@@ -22,6 +23,11 @@ class Base(unittest.TestCase):
         self.now = NOW
         self.trader = Trader(self.store, self.broker, self.notes, self.alerts, sleep=lambda s: None, clock=lambda: self.now)
         self.trader.start_cursor()
+        # These tests are about what happens after an entry: no wait for a higher line, and the stop loss is on.
+        for name, value in (('WAIT_SECONDS', 0), ('STOP_LOSS_ENABLED', True)):
+            patcher = mock.patch.object(rules, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.default_buy = FakeBroker.buy_fak.__get__(self.broker)
 
     def tearDown(self):
@@ -34,6 +40,7 @@ class Base(unittest.TestCase):
                             ' VALUES (?,?,?,?,?,?,?,?)', (token, 'cond' + token, NOW, title, 'Premier League', line, ask, ''))
         self.broker.book.setdefault(token, make_book(round(ask - 0.01, 3), ask))
         self.trader.handle_alerts()
+        self.trader.process_pending()
 
     def first_buy_is(self, usdc):
         """The first buy fills only `usdc`; later buys behave like the normal fake."""
@@ -71,7 +78,7 @@ class AccumulateTests(Base):
         position = self.start_accumulating(30)
         self.assertEqual(position['status'], 'ACCUMULATING')
         self.assertEqual(D(position['target_usdc']), D(100))
-        self.assertEqual(D(position['cap_price']), D('0.85'))
+        self.assertEqual(D(position['cap_price']), D('0.86'))  # a waited U5.5 may be bought up to 86c
         self.assertEqual(self.tps(), [])
         self.assertEqual(self.notes.sent, [])
         self.assertEqual(self.store.open_count(), 1)  # it still uses its portfolio slot and the match's one shot

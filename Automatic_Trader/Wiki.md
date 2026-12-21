@@ -1,4 +1,4 @@
-# 🤖 Under Bot Trader
+# 🤖 Automatic Trader
 
 Trades live soccer **Under** markets on Polymarket automatically: buys a dip (a U5.5 first waits 10 minutes for a higher line), rests a sell at 95¢, otherwise holds, selling at 98¢ at the latest. There is no stop loss.
 

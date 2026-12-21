@@ -8,8 +8,7 @@ Full rules, files and operations: [Wiki.md](Wiki.md).
 
 | Part | Status |
 | --- | --- |
-| 1. Decision engine, order lifecycle, state, daily report, `/menu` control panel | Built and unit-tested (no live order has been sent) |
-| 2. Polymarket wallet connection | Not built yet |
+| Decision engine, order lifecycle, state, daily report, `/menu` control panel, Polymarket wallet connection | Built, unit-tested and live on the Oracle server |
 
 ```powershell
 uv sync

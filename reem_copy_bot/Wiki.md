@@ -1,4 +1,4 @@
-# 🤖 Reem Trading Bot
+# 👩🏻‍🦱 Reem Trading Bot
 
 Copies one Polymarket account (the **source**) into Reem's account: new buys, completed sells and resting sell orders.
 
@@ -117,7 +117,7 @@ Source sells everything       →  Reem sells everything the bot manages
 | ⚠️ **Polymarket refused** | Buy → skipped. Sell → retried ~3 min, then you're asked to sell manually. |
 | 🔌 **Connection hiccup** | The order was checked: it either went through or will be retried |
 | 🛑 **Copying stopped** | Credentials refused, or an order can't be matched. The host must review it. |
-| 🤖 **Online** / 🔄 **Upgraded** | One message per restart |
+| 👩🏻‍🦱 **Online** / 🔄 **Upgraded** | One message per restart |
 | 😴 **Went offline** | Unexpected stop only. Planned stops send nothing. |
 | 📡 **Connection lost** → ✅ **restored** | After 1 minute of Polymarket failures or 3 minutes without Telegram, with a reminder every ~5 min |
 
@@ -155,7 +155,7 @@ uv run --frozen python copy_bot.py --live # go live
 
 - 🔑 `.env` needs the source's order-reading credentials, Reem's signing credentials, `REEM_TELEGRAM_BOT_TOKEN` and `REEM_TELEGRAM_USER_ID`.
 - 🧪 The read-only check **doesn't** test Telegram, signing or live trading.
-- 🤖 Use a dedicated bot and a dedicated trading account (manual trades confuse share tracking).
+- 👩🏻‍🦱 Use a dedicated bot and a dedicated trading account (manual trades confuse share tracking).
 - 🔐 Never share keys or tokens in chat, Git or this wiki.
 
 **💾 State:** `copy_state.sqlite3` holds trades, orders, the Pause state and queued notices. A lock prevents two instances.

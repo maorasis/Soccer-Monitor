@@ -2,7 +2,7 @@
 
 Copies one source account into Reem's account. Default execution is a read-only connection check; real trading requires `--live`.
 
-See the [🤖 user wiki](Wiki.md) for Telegram controls, examples, and troubleshooting.
+See the [👩🏻‍🦱 user wiki](Wiki.md) for Telegram controls, examples, and troubleshooting.
 
 ## Trading rules
 

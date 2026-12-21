@@ -54,33 +54,24 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 
 ## ⏸ Halftime 0-0 alerts
 
-For each league you switch on in **Halftime 0-0 Alerts**, the bot sends one message when a live match is at the break with a 0-0 score: title, league, score and a Polymarket link. Polymarket marks the break with `period: "HT"` (its `elapsed` is empty then; the other periods are `1H`, `2H` and `VFT`), on the match's main event and on every sub-event, so the bot counts them as one match. Each match is announced once (kept in the `halftime_alerted` table). It uses the same polling and monitoring hours as the Under alerts, and needs no Under market. Before sending, the bot double-checks the totals ladder (Polymarket's score lags behind goals): if a collapsed Under line proves a goal, the alert waits and is judged again on the next poll. A match whose score field is empty is not announced, nor one that kicked off over 90 minutes ago (an extra-time break is not a halftime).
+For each league you switch on in **Halftime 0-0 Alerts**, the bot sends one message per match that reaches the break at 0-0 (title, league, link, and the Over 0.5 ask and bid). Same polling and hours as the Under alerts; no Under market needed. If a collapsed Under line proves a goal Polymarket's score has not shown yet, the alert waits for the next poll.
 
-**Logged and reported.** Each announced match is also logged (`halftime_log`) with the match name, league, time and the **Over 0.5** ask and bid at that moment (read from the match's whole-game O/U 0.5 market; the alert shows them too). A match with no readable book is logged without a price (`n/a`). Its result comes from Polymarket like the Under results (checked hourly and before the daily report): ✅ if a goal came after the break (Over 0.5 paid 100¢), ❌ if it stayed 0-0, ⏳ until the match is settled. Profit per share is `100¢ − ask` on a ✅ and `−ask` on a ❌.
+Each match is logged (`halftime_log`) and settled like the Under results: ✅ if a goal came after the break (Over 0.5 paid 100¢), ❌ if it stayed 0-0. Profit per share: `100¢ − ask` on ✅, `−ask` on ❌.
 
-- **Daily report:** its own block, apart from the Under alerts and just above the 7-day summary, grouped by league then match: `19:00 · Over 0.5 @ 62¢ → ✅ +38¢`, with the day's hit rate and average profit. A day with only 0-0 halftimes (no Under alerts) still gets a report.
-- **7-day review (bottom of the daily report):** below the Under win rates, the Over 0.5 hit rate of the last 7 days' 0-0 halftimes: overall with the average profit, by league (best first) and by Over 0.5 price (`<55¢`, `55–65¢`, `65¢+`). Pending matches are left out and only counted; earlier days still unresolved are looked up before sending. Shown once at least one halftime in the week is decided.
-- **All-Time Statistics:** a closing section with the Over 0.5 hit rate and average profit, the same by league (ranked like the Under leagues, by hit rate weighted by sample size) and by Over 0.5 price (<55¢, 55–65¢, 65¢+); pending matches are counted apart.
+It appears as a block in the daily report, a 7-day review (by league and Over 0.5 price) and in All-Time Statistics.
 
 ## 🛡️ Auto Stop Loss
 
-Sells **real shares** by itself when a position you hold falls too far. It exists to take the hoping out of a bet that is going wrong.
+Sells **real shares** by itself when a soccer Under position you hold falls too far.
 
-- 🔐 **Setup (once):** put `SOCCER_SELL_PRIVATE_KEY` and `SOCCER_SELL_WALLET_ADDRESS` in `football_monitor/.env` and restart the bot. Use a wallet **separate from the Under trader's**, the one you buy from by hand. Without both, the menu says it is not available and nothing can be sold. The key stays on the server; the bot never prints or sends it.
-- ▶️ **Off by default.** Settings → **Auto Stop Loss** → **Turn on** asks for a second tap to confirm (a position already down that far is sold right away). **Turn off** is one tap.
-- 📉 **The rule:** a position is sold when its **best bid is at or below the entry price minus the stop percent**. Entry 85¢ at 33% → sells when the bid reaches 57¢ or lower. The entry price is the wallet's **average buy price** for that token.
-- ✏️ **Percent:** Settings → Auto Stop Loss → **Percent**. A number from **20 to 60**, at most one decimal (`33`, `33%`, `27.5`). **Default 33** (about a third). It applies to positions that are already open.
-- ⚽ **Only soccer Under markets.** Of the wallet's positions, only tokens this bot alerted on in the last 48 hours, or that are among the live Under markets it is polling, are ever touched. Everything else in the wallet is left alone.
-- 🧊 **No price floor:** a bid that has collapsed after a goal is sold like any other.
-- 🛟 **Guards, so a bad book cannot fire a sale:** the book needs a bid **and** an ask, a spread of at most 5¢, a best bid of at least 20 shares (or the whole position if smaller), and the trigger must hold **without a break for 10 seconds**. One check outside the range (or a book that is not a market) restarts the 10 seconds, so a momentary touch never sells. Books are read every 3 s, **every second while a stop is counting down**; the wallet is re-read every 20 s. Right before the sale a **fresh book is read once more**: if the price has come back, nothing is cancelled and nothing is sold. While a book is suspended after a goal, the stop waits for it to settle.
-- 🧾 **How it sells:** cancels the wallet's resting orders on that token (a resting sell would lock the shares; a resting buy would add to a position being cut), then one fill-or-kill market sell no lower than the best bid minus 5¢. A partial fill is finished on the next attempt (at most one attempt per token every 30 s). A position under **5 shares** cannot be sold (Polymarket's minimum order) and is only reported.
-- 📩 **Telegram messages:** 🛡️ *Auto stop loss is on* (when it goes on duty: after switching on or a restart, with how many positions it watches) · 🚪 **Early sale** (the bid and trigger, entry → sold price, shares, result before fees) · 🛑 could not sell (the reason, repeated at most every 10 min) · ⚠️ no fill seen · 🧩 position too small · 🛑 **NOT protecting you** (the checks stopped for 60 s, or the wallet could not be read for 2 min; repeated every 30 min) and ✅ when it is checking again. Three warnings for a stop that looks on but is not protecting: ⚠️ **may be watching the wrong wallet** (the wallet has never held a position, open or closed; repeated every 6 h) · ⚠️ **does NOT cover** a soccer total in the wallet that never alerted and is not live (once per position every 6 h) · 🚨 **problem in the stop logic** (an independent check over every open Under in the wallet, watched or not: if its best bid sits at or under its stop for 90 s and it is still held, whatever the reason: a guard on the book, a sale that keeps failing, or a market the stop does not cover; it says which one and repeats every 10 min).
-- 🔎 **A sale with no reply is checked against the wallet.** If a sell reports no fill, or gets no answer within 25 s, the bot reads the wallet three times, 3 s apart. Shares gone means it **was** sold: reported as an early sale with the price marked estimated (the bid). Shares still there means it tries again after 30 s. A second sale is never sent while the first is unsettled.
-- 🧪 **Simulation** (Settings → Auto Stop Loss): replays the recorded alerts at 20–60% (every 5, plus the current one) and shows, for each percent, how many stops it would have fired, the average profit per share and the difference from holding to the end. It uses each alert's lowest bid, assumes a stop sells at its trigger price (a little generous: the real sale is at the bid, after the dwell) and only counts finished alerts that have a lowest bid. Only the highest and lowest bid are stored, not which came first, so an alert that dipped to the trigger and also reached the 92–95¢ window is shown as a range (cautious … generous, marked `+n?`). Fewer than 30 alerts get a warning.
-- 📊 **Stop History** (Settings → Auto Stop Loss): every stop sale is stored. The screen lists the latest and, for markets with a final result, compares each with **holding to the end**: how much the stop saved on bets that lost, what it cost on bets that went on to win, and the net. A **📅 Last 7 days** line sums up the latest week on its own.
-- 🛑 **Limits:** it protects against a falling bid, not against the bot or Polymarket being down. If the bot is stopped or cannot read the wallet, no stop runs. It does not place buys and does not redeem winnings.
-- 🪵 **Log:** `journalctl -u football_monitor | grep AutoSell`. It records only what explains an outcome, and nothing while all is quiet: going on or off duty; the positions it watches and the wallet positions it ignores (when that changes); a stop arming and the reason it disarmed (spread, thin bid, price back); the last look; each sell sent and what came back (shares, money, order id); what the wallet showed after an unfilled sell; every failure as `Type: message at file.py:line` (key-like text hidden, no traceback); a repeating failure once, then every 5 minutes, then when it recovers.
-- 🔁 **Same wallet as the Under trader?** Don't. Both would act on the same shares.
+- 🔐 **Setup (once):** `SOCCER_SELL_PRIVATE_KEY` and `SOCCER_SELL_WALLET_ADDRESS` in `football_monitor/.env`, then restart. Use a wallet separate from the Under trader's. Without them nothing can be sold.
+- ▶️ **Off by default.** Settings → **Auto Stop Loss** → **Turn on** (second tap to confirm) / **Turn off**.
+- 📉 **Rule:** sells when the best bid is at or below the wallet's average buy price minus the **Percent** (20–60, default 33). Entry 85¢ at 33% → sells at 57¢ or lower.
+- ⚽ **Scope:** only Under markets this bot alerted on (last 48 h) or is polling live. Other positions are never touched.
+- 🛟 **Safety:** the trigger must hold 10 seconds on a healthy book (bid and ask, spread ≤5¢, enough size) and is re-checked right before the sale. Sale is a single market order; a sale with no reply is checked against the wallet.
+- 📩 **Telegram:** a message when it goes on duty, on each early sale, and when it cannot sell or is not protecting you.
+- 🧪📊 **Simulation** and **Stop History** (same menu): replay the recorded alerts at 20–60%, and compare each past stop sale with holding to the end.
+- 🛑 **Limits:** no protection while the bot is down or the wallet unreadable; no buys, no redeeming. Don't share the wallet with the Under trader. Log: `journalctl -u football_monitor | grep AutoSell`.
 
 ## 🎯 Alert limits
 
@@ -114,48 +105,34 @@ Tap the blue **🔁 Rearm in 15 min** button on an alert to get **one** follow-u
 
 ## 🗓 Daily report
 
-At **09:00**, a summary of yesterday's alerts. No alerts, no report.
-
-**📋 Layout:** alerts grouped by league → match. **One line per market**: time, line, ask, result.
-
-- 🔁 **Rearmed market:** still one line, with the first alert's time and ask, and no mark. Counts once in the stats.
-
-**🏁 Results:**
+At **09:00**, a summary of yesterday's alerts (no alerts, no report), grouped by league → match, **one line per market** (a rearmed market stays one line, counted once).
 
 | Mark | Meaning |
 | --- | --- |
 | ✅ | Win: the Under won, **or** the bid reached the 92–95¢ sell window |
 | ❌ | Loss: the Under lost and never reached 92¢ |
-| ⏳ | Pending: no result yet |
-| 🎯 N¢ (+M min) | Best possible sell price in the 92–95¢ window, and minutes from the alert until the bid reached it |
-| ✗ | A pending alert that hasn't reached 92¢ yet |
-| ⏱67' | The match minute when the alert was sent (left out when Polymarket showed none) |
-
-*Examples:*
+| ⏳ | Pending (`✗` = not at 92¢ yet) |
+| 🎯 N¢ (+M min) | Best sell price in the 92–95¢ window and minutes until it was reached |
+| ⏱67' | Match minute of the alert (left out when unknown) |
 
 ```text
-18:42 ⏱67' U5.5 @ 81¢ → ✅ +13¢ · 🎯 94¢ (+18 min)   went Over, but could sell at 94¢ → win
-20:05 U6.5 @ 85¢ → ✅ +15¢                      Under won
+18:42 ⏱67' U5.5 @ 81¢ → ✅ +13¢ · 🎯 94¢ (+18 min)   went Over, sold at 94¢ → win
 21:10 U5.5 @ 80¢ → ❌ -80¢                      went Over, never reached 92¢
-22:30 U7.5 @ 84¢ → ⏳ · ✗                       still pending
-19:05 U6.5 @ 85¢ → ✅ +8¢ · 🎯 93¢ (+35 min)   rearmed, alerted twice → still one line
 ```
 
-- 💰 **The ¢ after the result:** Under won = 100¢ − ask, sale at 🎯 = 🎯 − ask, loss = −ask. There's no daily P&L total.
-- 📊 **Bottom of the report:** 7-day win rate overall, then each Under line (🥇🥈🥉 on the three best win rates, same ties and rules as All-Time Statistics) and each alerted price range (<84¢ / 84–87¢ / 88¢+) on its own row.
+- 💰 Profit per share: Under won = 100¢ − ask, sale at 🎯 = 🎯 − ask, loss = −ask. No daily total.
+- 📊 Bottom: 7-day win rate overall, per Under line (🥇🥈🥉 for the best three) and per price range (<84¢ / 84–87¢ / 88¢+).
 - ⚠️ Bids are checked every 10 s, so a very short spike can be missed.
-- 🔄 Results (WON / LOST) are looked up **every hour** for alerts of the last 30 days that have none yet, and again when **All-Time Statistics** is opened, so a finished match is not "pending" until the next report. The daily report still tries too.
+- 🔄 Results are looked up every hour for alerts of the last 30 days, and when **All-Time Statistics** opens.
 
 ## 📐 Under probability model (shadow mode)
 
-A statistical engine that says whether an alert is a real edge. **It only logs: nothing is sent and no order is placed.**
+A statistical engine that checks whether an alert is a real edge. **It only logs: nothing is sent and no order is placed.**
 
-- **Model** (`goals_model.py`): the pre-game expected total is a Gamma prior on the scoring rate (strength `a`); goals seen so far update it (posterior rate `(a+G)/(b+t)`); the remaining goals are negative binomial (dispersion `r`), with Poisson computed as a benchmark.
-- **Engine** (`under_engine.py`): `evaluate(...)` returns ENTER (edge at least 5 points), WATCH (positive edge below it) or SKIP, with a quarter-Kelly size capped at 5% of the bankroll. It never raises. `format_message` builds the Telegram text (marked `UNPROVEN SEGMENT` until a segment is proven).
-- **Config**: every number is in `under_model.json` (a, r, 93 minutes, threshold, Kelly fraction, cap, fee, spread, `shadow_mode`). A missing or broken file gives the defaults.
-- **Shadow log** (`under_shadow.py`): after each alert a background task reads the pre-game total from the ladder's kickoff prices, evaluates, and writes one row to `shadow_evaluations` (inputs, fair values, edge, decision, the message that would have been sent). Join it to `alert_log` on `token_id` and `alert_sent_at = sent_at` for the outcome. A failure is only logged.
-- **Fit** (offline): `scripts/build_match_dataset.py` builds the per-match table (pre-game total, dated goals, final total) and `scripts/fit_goals_model.py` fits `r` by maximum likelihood and `a` by replay log loss, with a time-based train/test split. First fit on 347 tracked-league matches (23.11 to 17.12.2026): the log loss kept falling as `a` grew (flat from about 128), so the data prefer the pre-game total over in-game updating, and `r` came out near 40, close to Poisson. The defaults of the build prompt (`a=8`, `r=6`) scored worse on the newer matches (0.3474 against 0.3412). Goal times are dated by the latest minute they can have happened (5-minute resolution in most matches). No league has 300 matches, so the model is pooled.
-- **Not proven yet**: the edge itself. It needs the alerts logged from now on, tested out of sample.
+- **Model and engine** (`goals_model.py`, `under_engine.py`): pre-game expected total as a Gamma prior, updated by goals seen so far; returns ENTER (edge ≥ 5 points), WATCH or SKIP with a quarter-Kelly size. All numbers are in `under_model.json`.
+- **Shadow log** (`under_shadow.py`): after each alert, one row in `shadow_evaluations` (inputs, fair values, edge, decision). Join to `alert_log` on `token_id` and `alert_sent_at = sent_at`.
+- **Fit** (offline, `scripts/build_match_dataset.py`, `scripts/fit_goals_model.py`): on 347 matches the data preferred the pre-game total over in-game updating, and the goal count is close to Poisson.
+- **Not proven yet:** the edge itself; it needs the alerts logged from now on, tested out of sample.
 
 ## 🧰 Troubleshooting
 
@@ -192,11 +169,12 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 - `config_state.json`: leagues, halftime-alert leagues, limits, cooldown, schedule, auto-sell switch and stop percent. Saved atomically. Not reloaded if edited by hand.
 - `live_under_alerts.sqlite3`: claimed alerts, rearms, `halftime_alerted` (matches already announced), `halftime_log` (their Over 0.5 price and result), `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, the peak bid and **low bid** after it, and the goals so far: see below), `stop_sales` (every Auto Stop Loss sale), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.**
 
-**Goals so far in each alert.** Polymarket's score field updates too slowly to be trusted, so `alert_log` keeps it only as received (`score`) and takes the real count from the market: Under (n − 0.5) pays 0 from the n-th goal, so its price collapses to about zero (0.05¢; the bot treats 0.2¢ or less as lost, since a live line in a lopsided game can trade as low as 0.4¢). When an alert is sent the bot reads the order books of the match's whole-game totals ladder (one extra request, only at an alert) and stores `goals_low` (goals proven by collapsed lines), `goals_high` (the most the live lines allow; equal to `goals_low` when exact) and `ladder` (the JSON `{line: Under price}` it used, so the inference can be redone). A failed read leaves them empty and never blocks the alert. The logic is `goal_inference.py`; `scripts/reconstruct_goals.py` runs the same function on Polymarket's price history to rebuild the goals of older alerts (alerts before this column existed have none) and check them against the settled scores. Caveat: a cup tie's final score in Polymarket can include a penalty shootout, which the totals ignore.
+**Goals so far in each alert.** Polymarket's score lags, so the real count comes from the totals ladder: Under (n − 0.5) collapses to about zero from the n-th goal (0.2¢ or less counts as lost). At each alert the bot reads the ladder once and stores `goals_low`, `goals_high` (equal when exact) and `ladder`. A failed read leaves them empty and never blocks the alert. Logic in `goal_inference.py`; `scripts/reconstruct_goals.py` rebuilds older alerts. A cup tie's final score may include a shootout, which the totals ignore.
 
-**Match minute.** `alert_log.match_minute` is the minute of the match when the alert was sent: Polymarket's clock (`elapsed`) when it showed one, else the time since kickoff. `elapsed` itself is empty for about a third of alerts; `match_minute` is only empty when neither is known. The Automatic Trader's U5.5 wait and later research use it.
+**Match minute.** `alert_log.match_minute`: Polymarket's clock when shown, else time since kickoff. The Automatic Trader's U5.5 wait uses it.
 
-**Research columns in `alert_log`** (all empty for alerts sent before they existed): `kickoff` (Polymarket's kickoff time, unix seconds); `bid`, `bid_size`, `ask_size` (the order book top when the alert was sent: best bid and the shares at the best bid and the best ask, so the spread is `ask − bid`); `final_score` and `final_goals` (the final score, e.g. `2-1`, and its goal total, filled in with the outcome by the daily refresh; empty when Polymarket shows no final score for the match).
+**Research columns in `alert_log`** (empty for older alerts): `kickoff`; `bid`, `bid_size`, `ask_size` (order book top at the alert); `final_score`, `final_goals` (filled in with the outcome).
+
 - `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and for the Auto Stop Loss `SOCCER_SELL_PRIVATE_KEY`, `SOCCER_SELL_WALLET_ADDRESS` (the key can sell everything in that wallet). 🔐 Never commit it.
 - ⚠️ No locking: **never run two daemons** with the same config or bot token.
 

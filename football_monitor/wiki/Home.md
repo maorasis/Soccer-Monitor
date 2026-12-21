@@ -54,13 +54,11 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 
 ## ⏸ Halftime 0-0 alerts
 
-For each league you switch on in **Halftime 0-0 Alerts**, the bot sends one message when a live match is at the break with a 0-0 score: title, league, score and a Polymarket link. Polymarket marks the break with `period: "HT"` (its `elapsed` is empty then; the other periods are `1H`, `2H` and `VFT`), on the match's main event and on every sub-event, so the bot counts them as one match. Each match is announced once (kept in the `halftime_alerted` table). It uses the same polling and monitoring hours as the Under alerts, and needs no Under market. Before sending, the bot double-checks the totals ladder (Polymarket's score lags behind goals): if a collapsed Under line proves a goal, the alert waits and is judged again on the next poll. A match whose score field is empty is not announced, nor one that kicked off over 90 minutes ago (an extra-time break is not a halftime).
+For each league you switch on in **Halftime 0-0 Alerts**, the bot sends one message per match that reaches the break at 0-0 (title, league, link, and the Over 0.5 ask and bid). Same polling and hours as the Under alerts; no Under market needed. If a collapsed Under line proves a goal Polymarket's score has not shown yet, the alert waits for the next poll.
 
-**Logged and reported.** Each announced match is also logged (`halftime_log`) with the match name, league, time and the **Over 0.5** ask and bid at that moment (read from the match's whole-game O/U 0.5 market; the alert shows them too). A match with no readable book is logged without a price (`n/a`). Its result comes from Polymarket like the Under results (checked hourly and before the daily report): ✅ if a goal came after the break (Over 0.5 paid 100¢), ❌ if it stayed 0-0, ⏳ until the match is settled. Profit per share is `100¢ − ask` on a ✅ and `−ask` on a ❌.
+Each match is logged (`halftime_log`) and settled like the Under results: ✅ if a goal came after the break (Over 0.5 paid 100¢), ❌ if it stayed 0-0. Profit per share: `100¢ − ask` on ✅, `−ask` on ❌.
 
-- **Daily report:** its own block, apart from the Under alerts and just above the 7-day summary, grouped by league then match: `19:00 · Over 0.5 @ 62¢ → ✅ +38¢`, with the day's hit rate and average profit. A day with only 0-0 halftimes (no Under alerts) still gets a report.
-- **7-day review (bottom of the daily report):** below the Under win rates, the Over 0.5 hit rate of the last 7 days' 0-0 halftimes: overall with the average profit, by league (best first) and by Over 0.5 price (`<55¢`, `55–65¢`, `65¢+`). Pending matches are left out and only counted; earlier days still unresolved are looked up before sending. Shown once at least one halftime in the week is decided.
-- **All-Time Statistics:** a closing section with the Over 0.5 hit rate and average profit, the same by league (ranked like the Under leagues, by hit rate weighted by sample size) and by Over 0.5 price (<55¢, 55–65¢, 65¢+); pending matches are counted apart.
+It appears as a block in the daily report, a 7-day review (by league and Over 0.5 price) and in All-Time Statistics.
 
 ## 🛡️ Auto Stop Loss
 

@@ -6,8 +6,8 @@ and is assumed to sell at that trigger price, which is a little generous: the re
 which can be lower, after a short wait (DWELL_SECONDS) that is not modelled.
 
 Only the highest and lowest bid are stored, not which came first. When a market both dipped below the
-trigger and reached the sell window, the order is unknown: the first case assumes the dip came after the
-window (the position was already sold), the second that the stop fired first. Those rows are shown as a range.
+trigger and reached the sell window, the order is unknown. The message uses the cautious case (the stop
+fired first); `simulate` still returns both cases (cautious, generous).
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _range(low: float, high: float) -> str:
 
 def simulate(markets: list[dict], percent: float) -> dict:
     """Totals over the usable markets for one stop percent, in price units per share summed over markets."""
-    stops = ambiguous = 0
+    stops = ambiguous = won_anyway = 0
     low_net = high_net = low_vs = high_vs = 0.0  # cautious / generous case
     for m in markets:
         hold = hold_payoff(m)
@@ -39,6 +39,8 @@ def simulate(markets: list[dict], percent: float) -> dict:
         reached_window = target_sell_price(m["peak_bid"]) is not None
         cautious = trigger if fired else hold        # the stop fired first
         generous = hold if reached_window else cautious  # the dip came after the window: already sold
+        if fired and m["outcome"] == "won":
+            won_anyway += 1
         if fired and not reached_window:
             stops += 1
         elif fired:
@@ -48,38 +50,42 @@ def simulate(markets: list[dict], percent: float) -> dict:
         low_vs += cautious - hold
         high_vs += generous - hold
     n = len(markets)
-    return {"percent": percent, "stops": stops, "ambiguous": ambiguous,
+    return {"percent": percent, "stops": stops, "ambiguous": ambiguous, "won_anyway": won_anyway,
             "net": (low_net / n, high_net / n), "vs_hold": (low_vs / n, high_vs / n)}
 
 
 def stop_simulation_text(db: sqlite3.Connection, current_percent: float) -> str:
-    """The stop-loss simulation as an HTML message: one block per tested percent, the current one marked."""
+    """The stop-loss simulation as an HTML message: one line per tested percent, the current one marked."""
     markets = [m for m in load_markets(db)
                if m["outcome"] in ("won", "lost") and m["low_bid"] is not None and m["ask"] is not None]
-    lines = ["🧪 <b>Stop loss simulation</b>", ""]
+    lines = ["🧪 <b>Stop loss simulation</b>"]
     if not markets:
-        return "\n".join(lines + ["No finished alert with a recorded lowest bid yet, so there is nothing to replay."])
+        return "\n".join(lines + ["", "No finished alert with a recorded lowest bid yet, so there is nothing to replay."])
     hold_net = sum(hold_payoff(m) - m["ask"] for m in markets) / len(markets)
     lines.append(f"{len(markets)} finished alerts · without a stop: <b>{_cents(hold_net)}¢</b> per share")
     if len(markets) < MIN_SAMPLE:
         lines.append(f"⚠️ Fewer than {MIN_SAMPLE} alerts: treat this as a hint, not a result.")
-    lines.append("")
     percents = sorted(set(STEPS) | {round(current_percent, 1)})
     results = [simulate(markets, p) for p in percents]
+    lines += ["", "<pre>"]
+    lines.append("Stop   Sold early  Won anyway  Result    vs no stop")
     for r in results:
-        mark = " ⭐ now" if abs(r["percent"] - current_percent) < 1e-9 else ""
-        extra = f" (+{r['ambiguous']}?)" if r["ambiguous"] else ""
-        lines.append(f"<b>{r['percent']:g}%</b>{mark} · {r['stops']} stop{'s' if r['stops'] != 1 else ''}{extra}")
-        lines.append(f"   net {_range(*r['net'])}¢ · vs hold {_range(*r['vs_hold'])}¢")
+        sold = r["stops"] + r["ambiguous"]
+        diff = r["vs_hold"][0]
+        if diff > 5e-5:
+            verdict = f"✅ {_cents(diff, False)}¢ better"
+        elif diff < -5e-5:
+            verdict = f"❌ {_cents(-diff, False)}¢ worse"
+        else:
+            verdict = "same"
+        percent = f"{r['percent']:g}%" + (" ⭐" if abs(r["percent"] - current_percent) < 1e-9 else "")
+        lines.append(percent.ljust(7) + str(sold).ljust(12) + f"{r['won_anyway']} of {sold}".ljust(12)
+                     + f"{_cents(r['net'][0])}¢".ljust(10) + verdict)
+    lines.append("</pre>")
     best = max(results, key=lambda r: r["vs_hold"][0])
-    lines.append("")
     if best["vs_hold"][0] > 0:
-        lines.append(f"Best in the cautious case: <b>{best['percent']:g}%</b>, {_cents(best['vs_hold'][0])}¢ per share better than holding.")
+        lines.append(f"Verdict: <b>{best['percent']:g}%</b> beats holding by {_cents(best['vs_hold'][0], False)}¢ per share.")
     else:
-        lines.append("In the cautious case no tested percent beats holding to the end.")
-    lines += ["",
-              "<i>net = average profit per share; vs hold = difference from not using a stop (cents). "
-              "A stop is assumed to sell at its trigger price, which is generous. "
-              "(+n?) = alerts that dipped to the trigger and also reached the sell window: the order is unknown, "
-              "so those rows show a range, cautious … generous.</i>"]
+        lines.append(f"Verdict: no stop beats holding. The least harmful is <b>{best['percent']:g}%</b>.")
+    lines.append("<i>Won anyway = positions the stop sold that would have won. Assumes the stop sells at its trigger price (generous).</i>")
     return "\n".join(lines)

@@ -50,8 +50,16 @@ class SimulationTests(unittest.TestCase):
         text = stop_simulation_text(db, 33)
         self.assertIn("2 finished alerts", text)
         self.assertIn("Fewer than 30", text)
-        self.assertIn("33%</b> ⭐ now", text)
-        self.assertIn("25%", text)
+        self.assertIn("33% ⭐", text)
+        self.assertIn("Verdict:", text)
+        self.assertIn("Won anyway", text)
+
+    def test_a_stop_that_sold_a_future_winner_is_counted_and_marked_worse(self):
+        db = db_with([("a", .80, "won", None, .50, None)])
+        text = stop_simulation_text(db, 33)
+        self.assertIn("1 of 1", text)
+        self.assertIn("❌", text)
+        self.assertIn("no stop beats holding", text)
 
     def test_markets_without_a_result_or_a_low_bid_are_left_out(self):
         db = db_with([("a", .80, None, None, .40, None), ("b", .80, "won", None, None, None)])

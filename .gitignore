@@ -13,3 +13,6 @@ sma_state.json
 config_state.json
 live_under_alerts.sqlite3*
 under_state.sqlite3*
+
+# Local research scripts
+football_monitor/scripts/under65_report.py

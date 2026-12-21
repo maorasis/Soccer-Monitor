@@ -1,8 +1,9 @@
 """Under dip-trading bot: reads football_monitor's alerts, decides with rules.py, trades through broker.py.
 
 Flow per alert: record it in the match history -> gate (line, price, blacklist, one-shot, exposure) -> read the
-Under book and validate it -> FAK buy -> resting post-only sell at 95c. Open positions are then watched every
-cycle for the take-profit fill, the protected stop-loss window, the 60-minute settlement hold and resolution.
+Under book and validate it -> FAK buy -> resting post-only sell at 95c. A U5.5 alert first waits 10 minutes for a
+higher line of the match (which then replaces it); U6.5 and up are bought at once. Open positions are then watched
+every cycle for the take-profit fill, the 60-minute settlement hold and resolution (the stop loss is switched off).
 """
 from __future__ import annotations
 
@@ -63,6 +64,7 @@ TP_RETRY_SECONDS = 30  # a refused take-profit is tried again after this long, n
 TP_BALANCE_GRACE_SECONDS = 120  # "not enough balance" this soon after a buy is the exchange lagging the chain
 OUTCOME_CHECK_SECONDS = 180  # how often one position's resolution is looked up
 REPORT_RETRY_SECONDS = 300
+PENDING_GRACE_SECONDS = 300  # a waiting U5.5 found this long past its time (bot was down) is dropped, not bought
 OUTAGE_ALERT_SECONDS = 60
 OUTAGE_REMINDER_SECONDS = 300
 
@@ -188,26 +190,70 @@ class Trader:
     def handle_alert(self, alert):
         # Evaluated here, not when the batch was read: two alerts on one token in a batch must not both look new.
         alert = dataclasses.replace(alert, is_repeat=self.store.token_seen(alert.token_id))
-        prior_reason, opened = self.store.match(alert.match_id)
-        previous = self.store.previous_alert_ts(alert.match_id, alert.ts)
-        trigger = rules.blacklist_trigger(alert, previous)
+        trigger = rules.blacklist_trigger(alert)
         self.store.add_alert(alert)  # Rule 0: always, before any filter.
         if trigger:
             self.store.blacklist(alert.match_id, trigger)
-        view, open_count = MatchView(prior_reason, opened, previous), self.store.open_count()
-        # The balance is an on-chain read: only an alert that passes every other rule pays for it.
-        stake, leagues, paused = self.settings.stake, self.settings.leagues, self.settings.paused
-        open_now = hours.is_open(self.settings.hours, datetime.fromtimestamp(self.clock(), timezone.utc))
-        decision = rules.gate(alert, view, trigger, open_count, stake, self.clock(), stake, leagues, paused, open_now)
-        if decision == 'PASS':
-            free = self.cash_or_none()
-            decision = rules.gate(alert, view, trigger, open_count, free if free is not None else D(0), self.clock(),
-                                  stake, leagues, paused, open_now)
+        decision = self.decide(alert, trigger, self.clock())
         if decision != 'PASS':
             self.store.log_alert(alert, decision)
             logger.info('%s %s U%g @ %s -> %s', alert.match_id, alert.league, alert.line, alert.price, decision)
             return
+        if rules.needs_wait(alert):
+            self.store.add_pending(alert, alert.ts + rules.WAIT_SECONDS)
+            self.store.log_alert(alert, 'WAIT_HIGHER_LINE')
+            logger.info('%s U%g @ %s waits %d s for a higher line', alert.match_id, alert.line, alert.price,
+                        rules.WAIT_SECONDS)
+            return
         self.enter(alert)
+
+    def decide(self, alert, trigger, now):
+        """The gate on the match's current state: 'PASS' or the REJECT_* name."""
+        prior_reason, opened = self.store.match(alert.match_id)
+        view, open_count = MatchView(prior_reason, opened), self.store.open_count()
+        # The balance is an on-chain read: only an alert that passes every other rule pays for it.
+        stake, leagues, paused = self.settings.stake, self.settings.leagues, self.settings.paused
+        open_now = hours.is_open(self.settings.hours, datetime.fromtimestamp(self.clock(), timezone.utc))
+        decision = rules.gate(alert, view, trigger, open_count, stake, now, stake, leagues, paused, open_now)
+        if decision == 'PASS':
+            free = self.cash_or_none()
+            decision = rules.gate(alert, view, trigger, open_count, free if free is not None else D(0), now,
+                                  stake, leagues, paused, open_now)
+        return decision
+
+    def process_pending(self):
+        """Decide the U5.5 alerts whose wait is over: buy at the live ask if it is still in range, else skip."""
+        for row in self.store.pending_due(self.clock()):
+            alert = Alert(row_id=row['row_id'], token_id=row['token_id'], condition_id=row['condition_id'] or '',
+                          ts=row['alert_ts'], title=row['title'] or '', league=row['league'] or '', line=float(row['line']),
+                          price=D(row['price']), elapsed=row['elapsed'] or '', match_id=row['match_id'], is_repeat=False)
+            try:
+                self.finish_wait(alert, row['due_ts'])
+            except Exception as exc:
+                if self.credentials_refused(exc):
+                    continue
+                if transient(exc):
+                    logger.warning('Waiting alert %s not decided (%s); retrying', alert.row_id, type(exc).__name__)
+                    continue
+                logger.error('Waiting alert %s (%s U%g) failed: %s', alert.row_id, alert.match_id, alert.line,
+                             describe_failure(exc), exc_info=True)
+                self.store.drop_pending(alert.row_id)
+
+    def finish_wait(self, alert, due_ts):
+        if self.clock() - due_ts > PENDING_GRACE_SECONDS:  # the bot was down through the wait: too late to trade it
+            decision = 'REJECT_STALE'
+        else:
+            # now=alert.ts: the 90 s freshness rule is for new alerts, this one is old by design.
+            decision = self.decide(alert, None, alert.ts)
+        if decision == 'REJECT_ALREADY_TRADED':
+            decision = 'SKIP_SUPERSEDED'  # a higher line of the match was bought meanwhile
+        if decision != 'PASS':
+            self.store.drop_pending(alert.row_id)
+            self.store.log_alert(alert, decision)
+            logger.info('%s U%g wait over -> %s', alert.match_id, alert.line, decision)
+            return
+        self.store.drop_pending(alert.row_id)  # before the order: a crash must not buy it twice
+        self.enter(alert, waited=True)
 
     def cash_or_none(self):
         try:
@@ -217,8 +263,10 @@ class Trader:
             return None
 
     # ---- entry --------------------------------------------------------------------------------------------
-    def read_book(self, alert):
-        """Validated Under book, retrying a suspended (goal / VAR) book every 3 seconds, up to 10 reads."""
+    def read_book(self, alert, waited=False):
+        """Validated Under book, retrying a suspended (goal / VAR) book every 3 seconds, up to 10 reads.
+
+        A waited U5.5 is checked against rules.WAIT_ENTRY_RANGE instead of the alert price."""
         check = None
         for attempt in range(rules.SUSPENDED_RETRIES):
             try:
@@ -231,18 +279,20 @@ class Trader:
                 if attempt == rules.SUSPENDED_RETRIES - 1:
                     raise
             if book is not None:
-                check = rules.check_book(book, alert)
+                check = (rules.check_book_at(book, rules.WAIT_ENTRY_RANGE[1], rules.WAIT_ENTRY_RANGE[0]) if waited
+                         else rules.check_book(book, alert))
                 if check.decision != 'SUSPENDED':
                     return book, check
             if attempt < rules.SUSPENDED_RETRIES - 1:
                 self.sleep(rules.SUSPENDED_RETRY_SECONDS)
         return None, check
 
-    def enter(self, alert):
+    def enter(self, alert, waited=False):
         received = self.clock()
+        cap = rules.WAIT_ENTRY_RANGE[1] if waited else rules.max_entry_price(alert)
         try:
             stake = self.settings.stake
-            book, check = self.read_book(alert)
+            book, check = self.read_book(alert, waited)
         except Exception as exc:
             if not transient(exc):
                 raise
@@ -282,7 +332,7 @@ class Trader:
                 logger.warning('Order reported no fill for %s but %s shares arrived; recording the entry', alert.match_id, late)
                 self.store.log_alert(alert, 'EXECUTED', check.best_ask, check.spread)
                 self.after_first_fill(position_id, alert, late, late * check.best_ask, stake, received=received,
-                                      price=check.best_ask, tick=book.tick)
+                                      price=check.best_ask, tick=book.tick, cap=cap)
                 return
             if fill.order_id:  # accepted but not matched yet: reconcile keeps watching the wallet
                 self.store.log_alert(alert, 'EXECUTED_UNCONFIRMED', check.best_ask, check.spread)
@@ -293,7 +343,7 @@ class Trader:
             self.store.log_alert(alert, 'SKIP_NOT_FILLED', check.best_ask, check.spread)
             return
         self.store.log_alert(alert, 'EXECUTED', check.best_ask, check.spread)
-        self.after_first_fill(position_id, alert, fill.shares, fill.usdc, stake, received=received, tick=book.tick)
+        self.after_first_fill(position_id, alert, fill.shares, fill.usdc, stake, received=received, tick=book.tick, cap=cap)
 
     def late_shares(self, token):
         """Shares of the token in the wallet, checked for ~6 s after an order that reported no fill."""
@@ -325,7 +375,7 @@ class Trader:
             held = again
         return held
 
-    def after_first_fill(self, position_id, alert, shares, usdc, stake, received=None, price=None, tick=None):
+    def after_first_fill(self, position_id, alert, shares, usdc, stake, received=None, price=None, tick=None, cap=None):
         """The first buy filled `usdc` of the `stake`. A real part is left to buy: keep the position ACCUMULATING and
         top it up as the book allows; the take-profit and the Bought message wait for the whole position."""
         if stake - usdc < MIN_TOPUP_USDC:
@@ -336,7 +386,8 @@ class Trader:
         self.store.update_position(
             position_id, status='ACCUMULATING', entry_price=entry, shares=shares, usdc_invested=usdc, entry_ts=now,
             latency_ms=None if received is None else int((now - alert.ts) * 1000),
-            slippage_cents=(entry - alert.price) * 100, target_usdc=stake, cap_price=rules.max_entry_price(alert))
+            slippage_cents=(entry - alert.price) * 100, target_usdc=stake,
+            cap_price=cap if cap is not None else rules.max_entry_price(alert))
         logger.info('%s bought $%s of $%s; buying the rest as the book allows', alert.match_id, usdc, stake)
 
     def open_position(self, position_id, alert, shares, usdc, received=None, price=None, tick=None):
@@ -563,7 +614,7 @@ class Trader:
         if holding or book is None:
             return  # a held position only waits for its sell order or the result
         entry = D(position['entry_price'])
-        if rules.stop_loss_due(book, entry):
+        if rules.STOP_LOSS_ENABLED and rules.stop_loss_due(book, entry):
             self.stop_loss(position, book)
         elif rules.settlement_hold_due(book, self.clock() - position['entry_ts']):
             self.start_hold(position, book)
@@ -819,6 +870,7 @@ class Trader:
 
     def run_once(self):
         self.handle_alerts()
+        self.process_pending()
         if self.clock() >= self.next_positions:
             self.next_positions = self.clock() + POSITION_CYCLE_SECONDS
             self.cycle_positions()

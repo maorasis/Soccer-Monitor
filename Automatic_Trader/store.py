@@ -35,6 +35,10 @@ CREATE TABLE IF NOT EXISTS trades_log (
     execution_latency_ms INTEGER, slippage_cents TEXT, shares TEXT, entry_fee_usdc TEXT, exit_type TEXT,
     exit_price TEXT, hold_duration_sec REAL, net_pnl_usdc TEXT, closed_ts REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS reports (day TEXT PRIMARY KEY);
+-- U5.5 alerts that passed the rules and wait for a higher line (rules.WAIT_SECONDS) before they are bought.
+CREATE TABLE IF NOT EXISTS pending_entries (
+    row_id INTEGER PRIMARY KEY, match_id TEXT NOT NULL, token_id TEXT NOT NULL, condition_id TEXT, alert_ts REAL NOT NULL,
+    title TEXT, league TEXT, line REAL NOT NULL, price TEXT NOT NULL, elapsed TEXT, due_ts REAL NOT NULL);
 '''
 
 # Statuses that still hold shares or an order and need watching.
@@ -47,7 +51,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         for table, column in (('positions', 'league'), ('positions', 'target_usdc'), ('positions', 'cap_price'),
-                              ('alerts_log', 'title'), ('alerts_log', 'league')):
+                              ('alerts_log', 'title'), ('alerts_log', 'league'), ('alerts_log', 'elapsed')):
             if column not in {r[1] for r in self.db.execute(f'PRAGMA table_info({table})')}:
                 with self.db:
                     self.db.execute(f'ALTER TABLE {table} ADD COLUMN {column} TEXT')
@@ -95,10 +99,6 @@ class Store:
     def token_seen(self, token_id):
         return self.db.execute('SELECT 1 FROM match_alerts WHERE token_id=?', (token_id,)).fetchone() is not None
 
-    def previous_alert_ts(self, match_id, ts):
-        row = self.db.execute('SELECT MAX(ts) AS t FROM match_alerts WHERE match_id=? AND ts<?', (match_id, ts)).fetchone()
-        return row['t']
-
     def add_alert(self, alert):
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO match_alerts (match_id,token_id,line,price,ts,source_row) VALUES (?,?,?,?,?,?)',
@@ -106,11 +106,30 @@ class Store:
 
     def log_alert(self, alert, decision, best_ask=None, spread=None):
         with self.db:
-            self.db.execute('''INSERT INTO alerts_log (ts,alert_ts,match_id,line,alert_price,decision,best_ask,spread,title,league)
-                               VALUES (?,?,?,?,?,?,?,?,?,?)''',
+            self.db.execute('''INSERT INTO alerts_log (ts,alert_ts,match_id,line,alert_price,decision,best_ask,spread,title,league,elapsed)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
                             (time.time(), alert.ts, alert.match_id, alert.line, str(alert.price), decision,
                              None if best_ask is None else str(best_ask), None if spread is None else str(spread),
-                             alert.title, alert.league))
+                             alert.title, alert.league, getattr(alert, 'elapsed', None) or None))
+
+    # alerts waiting for a higher line
+    def add_pending(self, alert, due_ts):
+        with self.db:
+            self.db.execute('''INSERT OR IGNORE INTO pending_entries
+                               (row_id,match_id,token_id,condition_id,alert_ts,title,league,line,price,elapsed,due_ts)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                            (alert.row_id, alert.match_id, alert.token_id, alert.condition_id, alert.ts, alert.title,
+                             alert.league, alert.line, str(alert.price), alert.elapsed, due_ts))
+
+    def pending_due(self, now):
+        return self.db.execute('SELECT * FROM pending_entries WHERE due_ts<=? ORDER BY due_ts', (now,)).fetchall()
+
+    def has_pending(self, match_id):
+        return self.db.execute('SELECT 1 FROM pending_entries WHERE match_id=?', (match_id,)).fetchone() is not None
+
+    def drop_pending(self, row_id):
+        with self.db:
+            self.db.execute('DELETE FROM pending_entries WHERE row_id=?', (row_id,))
 
     def recent_decisions(self, count=15):
         return self.db.execute('SELECT * FROM alerts_log ORDER BY id DESC LIMIT ?', (count,)).fetchall()

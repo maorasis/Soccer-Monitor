@@ -113,6 +113,32 @@ class RecordAlertTests(unittest.TestCase):
         self.assertEqual(row[:3], ("2-1", 4, 4))
         self.assertEqual(json.loads(row[3]), {"2.5": 0.001, "4.5": 0.4})
 
+    def test_the_match_minute_comes_from_the_clock_or_else_from_the_kickoff(self):
+        kickoff = self.now.timestamp() - 17 * 60
+        timed = UnderMarket("Premier League", 5.5, "A vs. B", "s", "", "c", elapsed="55'")
+        untimed = UnderMarket("Premier League", 6.5, "A vs. B", "s", "", "c", kickoff=kickoff)
+        unknown = UnderMarket("Premier League", 7.5, "A vs. B", "s", "", "c")
+        with closing(sqlite3.connect(":memory:")) as db:
+            prepare_report_tables(db)
+            for token, market in (("t1", timed), ("t2", untimed), ("t3", unknown)):
+                record_alert(db, token, market, 0.8, self.now)
+            minutes = [row[0] for row in db.execute("SELECT match_minute FROM alert_log ORDER BY id")]
+        self.assertEqual(minutes[0], 55.0)
+        self.assertAlmostEqual(minutes[1], 17.0)
+        self.assertIsNone(minutes[2])
+
+    def test_kickoff_and_the_top_of_the_book_are_recorded(self):
+        market = UnderMarket("Premier League", 5.5, "A vs. B", "s", "", "c", kickoff=1_700_000_000.0)
+        book = {"bids": [{"price": "0.83", "size": "40"}, {"price": "0.80", "size": "900"}, {"price": "bad", "size": "1"}],
+                "asks": [{"price": "0.85", "size": "12"}, {"price": "0.86", "size": "300"}]}
+        with closing(sqlite3.connect(":memory:")) as db:
+            prepare_report_tables(db)
+            record_alert(db, "tok", market, 0.85, self.now, book=book)
+            record_alert(db, "none", market, 0.85, self.now)
+            rows = db.execute("SELECT kickoff, bid, bid_size, ask_size FROM alert_log ORDER BY id").fetchall()
+        self.assertEqual(rows[0], (1_700_000_000.0, 0.83, 40.0, 12.0))
+        self.assertEqual(rows[1], (1_700_000_000.0, None, None, None))
+
     def test_goals_stay_empty_when_the_ladder_could_not_be_read(self):
         with closing(sqlite3.connect(":memory:")) as db:
             prepare_report_tables(db)

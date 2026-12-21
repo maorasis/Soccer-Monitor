@@ -67,7 +67,7 @@ class DecisionScreenTests(unittest.TestCase):
         self.assertIn('U5.5 @ 86¢ · A vs. B', text)
         self.assertIn('Alert price outside the allowed range', text)
         self.assertIn('(ask 88¢)', text)
-        self.assertLess(text.index('already moved'), text.index('outside the allowed range'), 'newest first')
+        self.assertLess(text.index('moved out of'), text.index('outside the allowed range'), 'newest first')
 
 
 class HealthTests(unittest.TestCase):

@@ -14,7 +14,7 @@ def book(bids, asks, tick='0.01'):
                        'asks': [{'price': p, 'size': s} for p, s in asks], 'tick_size': tick})
 
 
-FRESH = MatchView(None, 0, None)
+FRESH = MatchView(None, 0)
 
 
 class MatchIdTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class MatchIdTests(unittest.TestCase):
 
 class GateTests(unittest.TestCase):
     def decide(self, a, match=FRESH, open_positions=0, cash='500', now=1010.0):
-        return rules.gate(a, match, rules.blacklist_trigger(a, match.previous_alert_ts), open_positions, D(cash), now)
+        return rules.gate(a, match, rules.blacklist_trigger(a), open_positions, D(cash), now)
 
     def test_price_ranges_per_line(self):
         cases = [(5.5, '0.825', 'PASS'), (5.5, '0.850', 'PASS'), (5.5, '0.824', 'REJECT_PRICE'), (5.5, '0.851', 'REJECT_PRICE'),
@@ -45,20 +45,28 @@ class GateTests(unittest.TestCase):
 
     def test_early_collapse_blacklists_and_blocks_later_lines(self):
         collapse = alert(5.5, '0.770')
-        self.assertEqual(rules.blacklist_trigger(collapse, None), 'EARLY_COLLAPSE')
-        self.assertIsNone(rules.blacklist_trigger(alert(5.5, '0.771'), None))
-        self.assertEqual(self.decide(alert(6.5, '0.88'), MatchView('EARLY_COLLAPSE', 0, None)), 'REJECT_BLACKLIST')
+        self.assertEqual(rules.blacklist_trigger(collapse), 'EARLY_COLLAPSE')
+        self.assertIsNone(rules.blacklist_trigger(alert(5.5, '0.771')))
+        self.assertEqual(self.decide(alert(6.5, '0.88'), MatchView('EARLY_COLLAPSE', 0)), 'REJECT_BLACKLIST')
 
-    def test_rapid_goal_velocity_needs_a_gap_of_six_minutes(self):
-        fast = alert(6.5, '0.88', ts=1000 + 359)
-        slow = alert(6.5, '0.88', ts=1000 + 360)
-        self.assertEqual(self.decide(fast, MatchView(None, 0, 1000.0), now=1400), 'REJECT_DELTA_T')
-        self.assertEqual(self.decide(slow, MatchView(None, 0, 1000.0), now=1400), 'PASS')
-        self.assertIsNone(rules.blacklist_trigger(alert(5.5, '0.84', ts=1100), 1000.0), 'U5.5 has no velocity rule')
-        self.assertIsNone(rules.blacklist_trigger(alert(6.5, '0.88', ts=1100, repeat=True), 1000.0))
+    def test_there_is_no_rapid_velocity_rule_any_more(self):
+        # A higher line right after an earlier alert is the signal the U5.5 wait looks for, not a reason to skip it.
+        fast = alert(6.5, '0.88', ts=1000 + 60)
+        self.assertIsNone(rules.blacklist_trigger(fast))
+        self.assertEqual(self.decide(fast, now=1100), 'PASS')
+
+    def test_only_a_u55_alert_waits_for_a_higher_line(self):
+        self.assertTrue(rules.needs_wait(alert(5.5)))
+        for line in (6.5, 7.5, 8.5):
+            self.assertFalse(rules.needs_wait(alert(line, '0.88')))
+        self.assertEqual(rules.WAIT_SECONDS, 600)
+        self.assertEqual(rules.WAIT_ENTRY_RANGE, (D('0.825'), D('0.860')))
+
+    def test_the_stop_loss_is_switched_off(self):
+        self.assertFalse(rules.STOP_LOSS_ENABLED)
 
     def test_one_position_per_match_and_portfolio_limits(self):
-        self.assertEqual(self.decide(alert(), MatchView(None, 1, None)), 'REJECT_ALREADY_TRADED')
+        self.assertEqual(self.decide(alert(), MatchView(None, 1)), 'REJECT_ALREADY_TRADED')
         self.assertEqual(self.decide(alert(), open_positions=10), 'REJECT_PORTFOLIO')
         self.assertEqual(self.decide(alert(), cash='99.99'), 'REJECT_PORTFOLIO')
         self.assertEqual(self.decide(alert(), open_positions=9, cash='100'), 'PASS')
@@ -85,6 +93,13 @@ class BookTests(unittest.TestCase):
         # U5.5 never pays more than 85c even when the alert was at the top of the range.
         self.assertEqual(rules.max_entry_price(alert(5.5, '0.85')), D('0.850'))
         self.assertEqual(rules.max_entry_price(alert(6.5, '0.90')), D('0.910'))
+
+    def test_a_waited_entry_needs_the_ask_inside_a_floor_and_a_cap(self):
+        low, high = rules.WAIT_ENTRY_RANGE
+        for ask, expected in (('0.824', 'SKIP_PRICE_MOVED'), ('0.825', 'OK'), ('0.860', 'OK'), ('0.870', 'SKIP_PRICE_MOVED')):
+            with self.subTest(ask=ask):
+                bk = book([(str(D(ask) - D('0.01')), 500)], [(ask, 500)])
+                self.assertEqual(rules.check_book_at(bk, high, low).decision, expected)
 
     def test_there_is_no_depth_requirement(self):
         thin = book([('0.83', 500)], [('0.84', 1)])

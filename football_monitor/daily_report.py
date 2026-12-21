@@ -28,6 +28,7 @@ counts once in the stats. The bottom of the report gives the win rates of the la
 """
 
 import asyncio
+import re
 import html
 import json
 import logging
@@ -44,6 +45,7 @@ from config_manager import SUPPORTED_LEAGUES
 logger = logging.getLogger("DailyReport")
 
 CLOB_MARKET_URL = "https://clob.polymarket.com/markets/{}"
+GAMMA_MARKET_URL = "https://gamma-api.polymarket.com/markets?condition_ids={}&closed=true"
 REPORT_TIME = time(9, 0)
 # If outcomes cannot be fetched, keep retrying until this local time, then send the
 # report with those alerts marked as pending rather than not at all.
@@ -115,6 +117,24 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     if "ladder" not in columns:
         # JSON {line: Under price} the goals were inferred from, kept so the inference can be redone later.
         db.execute("ALTER TABLE alert_log ADD COLUMN ladder TEXT")
+    if "match_minute" not in columns:
+        # Minute of the match when the alert was sent: Polymarket's clock when it showed one, else the time since the
+        # kickoff. Unlike elapsed it is filled for almost every new alert. NULL for older alerts.
+        db.execute("ALTER TABLE alert_log ADD COLUMN match_minute REAL")
+    if "kickoff" not in columns:
+        # Kickoff time (unix seconds) of the match as Polymarket lists it, so the minute can always be recomputed.
+        db.execute("ALTER TABLE alert_log ADD COLUMN kickoff REAL")
+    if "bid" not in columns:
+        # The market's order book top when the alert was sent: best bid and the shares at the best bid and best ask
+        # (ask is the alert price). NULL when no book was passed, and for older alerts.
+        db.execute("ALTER TABLE alert_log ADD COLUMN bid REAL")
+        db.execute("ALTER TABLE alert_log ADD COLUMN bid_size REAL")
+        db.execute("ALTER TABLE alert_log ADD COLUMN ask_size REAL")
+    if "final_score" not in columns:
+        # The final score ("2-1") and its goal total, filled in when the outcome is. NULL until then, and when
+        # Polymarket shows no final score for the match.
+        db.execute("ALTER TABLE alert_log ADD COLUMN final_score TEXT")
+        db.execute("ALTER TABLE alert_log ADD COLUMN final_goals INTEGER")
     # One row per match announced at a goalless halftime: the Over 0.5 price then, and later its result.
     db.execute("""
         CREATE TABLE IF NOT EXISTS halftime_log (
@@ -133,22 +153,53 @@ def prepare_report_tables(db: sqlite3.Connection) -> None:
     db.execute("CREATE TABLE IF NOT EXISTS daily_reports (day TEXT PRIMARY KEY, sent_at REAL NOT NULL)")
 
 
+def match_minute(market, sent_at: datetime) -> float | None:
+    """Minute of the match at `sent_at`: Polymarket's clock when it shows one, else the time since kickoff."""
+    found = re.match(r"\s*(\d+)", market.elapsed or "")
+    if found:
+        return float(found.group(1))
+    if market.kickoff:
+        return max((sent_at.timestamp() - market.kickoff) / 60, 0.0)
+    return None
+
+
+def book_top(book: dict | None) -> tuple[float | None, float | None, float | None]:
+    """(best bid, shares at the best bid, shares at the best ask) of an order book; None for what it does not have."""
+    def best(levels, pick):
+        valid = []
+        for level in levels or []:
+            try:
+                price, size = float(level["price"]), float(level["size"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 < price <= 1 and size > 0:
+                valid.append((price, size))
+        return pick(valid, key=lambda level: level[0]) if valid else None
+    if not book:
+        return None, None, None
+    bid, ask = best(book.get("bids"), max), best(book.get("asks"), min)
+    return (bid[0] if bid else None, bid[1] if bid else None, ask[1] if ask else None)
+
+
 def record_alert(db: sqlite3.Connection, token: str, market, ask: float, sent_at: datetime,
-                 goals=None, ladder_prices: dict | None = None) -> None:
+                 goals=None, ladder_prices: dict | None = None, book: dict | None = None) -> None:
     """Log one delivered (or possibly delivered) alert for the daily report.
 
     goals is the goal_inference.GoalEstimate of the match at that moment and ladder_prices the
-    {line: Under price} behind it; both are None when the ladder could not be read.
+    {line: Under price} behind it; both are None when the ladder could not be read. book is the market's
+    order book, of which the best bid and the sizes at the top are kept.
     """
+    bid, bid_size, ask_size = book_top(book)
     with db:
         db.execute("""
             INSERT INTO alert_log (token_id, condition_id, sent_at, title, league, line, ask, elapsed,
-                                   score, goals_low, goals_high, ladder)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   score, goals_low, goals_high, ladder, match_minute, kickoff, bid, bid_size, ask_size)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (token, market.condition_id, sent_at.timestamp(), market.title, market.league, market.line, ask,
               market.elapsed or None, market.score or None,
               goals.low if goals else None, goals.high if goals else None,
-              json.dumps({str(line): price for line, price in ladder_prices.items()}) if ladder_prices else None))
+              json.dumps({str(line): price for line, price in ladder_prices.items()}) if ladder_prices else None,
+              match_minute(market, sent_at), market.kickoff or None, bid, bid_size, ask_size))
 
 
 def record_halftime(db: sqlite3.Connection, match, ask: float | None, bid: float | None, sent_at: datetime) -> None:
@@ -274,6 +325,18 @@ async def fetch_outcome(session, condition_id: str, token: str) -> str | None:
     return WON if ours.get("winner") is True else LOST
 
 
+async def fetch_final_score(session, condition_id: str) -> tuple[str, int] | None:
+    """("2-1", 3) for a finished match, or None when Polymarket shows no final score (never raises on a bad shape)."""
+    async with session.get(GAMMA_MARKET_URL.format(condition_id)) as response:
+        response.raise_for_status()
+        markets = await response.json()
+    event = ((markets or [{}])[0].get("events") or [{}])[0]
+    found = re.fullmatch(r"\s*(\d{1,2})\s*[-–:]\s*(\d{1,2})\s*", str(event.get("score") or ""))
+    if not found or event.get("ended") is not True:
+        return None
+    return f"{found.group(1)}-{found.group(2)}", int(found.group(1)) + int(found.group(2))
+
+
 async def resolve_outcomes(session, db: sqlite3.Connection, alerts: list[dict]) -> bool:
     """Fill in outcomes of unresolved alerts. Return False if any lookup failed."""
     complete = True
@@ -295,6 +358,15 @@ async def resolve_outcomes(session, db: sqlite3.Connection, alerts: list[dict]) 
                 # Every row of the token, so rearm follow-ups stop being tracked too.
                 db.execute("UPDATE alert_log SET outcome = ? WHERE token_id = ? AND outcome IS NULL",
                            (alert["outcome"], alert["token_id"]))
+            try:  # best effort: the final score is research data, never a reason to lose or delay the outcome
+                final = await fetch_final_score(session, alert["condition_id"])
+            except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError, IndexError) as exc:
+                logger.warning("Could not fetch the final score of %s: %s", alert["title"], type(exc).__name__)
+                final = None
+            if final is not None:
+                with db:
+                    db.execute("UPDATE alert_log SET final_score = ?, final_goals = ? "
+                               "WHERE token_id = ? AND final_score IS NULL", (*final, alert["token_id"]))
     return complete
 
 

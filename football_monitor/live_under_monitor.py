@@ -307,7 +307,7 @@ async def poll_once(session, config: RuntimeConfig, db: sqlite3.Connection, send
                     goals, ladder_prices = await goals_from_ladder(session, market.ladder)
                 except Exception as exc:  # the alert is already sent: never lose its log row over this
                     logger.warning("Could not infer the goals for %s: %s", market.title, exc)
-            record_alert(db, token, market, price, now, goals, ladder_prices)
+            record_alert(db, token, market, price, now, goals, ladder_prices, books.get(token))
             start_shadow_evaluation(session, db, token, market, price, now, goals)
         if delivered:
             logger.info("Alert sent for %s, Under %g at %g¢", market.title, market.line, price * 100)

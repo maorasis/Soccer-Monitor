@@ -74,10 +74,35 @@ class OutcomeRefreshTests(unittest.TestCase):
         async def outcome(session, condition, token):
             return "lost" if token == "a" else None
         with patch.object(daily_report, "fetch_outcome", side_effect=outcome), \
+                patch.object(daily_report, "fetch_final_score", AsyncMock(return_value=("2-1", 3))), \
                 patch.object(daily_report, "datetime", wraps=datetime) as clock:
             clock.now.return_value = NOW
             self.assertTrue(asyncio.run(refresh_outcomes(None, db)))
         self.assertEqual(dict(db.execute("SELECT token_id, outcome FROM alert_log")), {"a": "lost", "b": None})
+        # The final score is stored with the result, and only for the market that resolved.
+        self.assertEqual(dict((t, (s, g)) for t, s, g in db.execute("SELECT token_id, final_score, final_goals FROM alert_log")),
+                         {"a": ("2-1", 3), "b": (None, None)})
+
+    def test_the_final_score_is_read_from_a_finished_event_only(self):
+        def session(event):
+            class Reply:
+                async def __aenter__(self_inner):
+                    return self_inner
+
+                async def __aexit__(self_inner, *exc):
+                    return False
+
+                def raise_for_status(self_inner):
+                    pass
+
+                async def json(self_inner):
+                    return [{"events": [event]}]
+            return SimpleNamespace(get=lambda url: Reply())
+        fetch = daily_report.fetch_final_score
+        self.assertEqual(asyncio.run(fetch(session({"score": "3-2", "ended": True}), "c")), ("3-2", 5))
+        self.assertIsNone(asyncio.run(fetch(session({"score": "1-0", "ended": False}), "c")))  # still being played
+        self.assertIsNone(asyncio.run(fetch(session({"score": None, "ended": True}), "c")))
+        self.assertIsNone(asyncio.run(fetch(session({}), "c")))
 
     def test_opening_all_time_statistics_refreshes_results_first(self):
         db = alert_db([("a", "L", 5.5, .8, "won", None, 1)])

@@ -4,7 +4,7 @@ Trades live soccer **Under** markets on Polymarket automatically: buys a dip (a 
 
 - 💸 **Places real orders** with real money, **$100 per trade by default** ([changeable](#-control-panel)). There is **no dry-run mode**: with credentials in `.env`, it trades.
 - 📣 It trades the alerts of the [⚽ soccer bot](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/wiki/Home.md). That bot does not trade.
-- 🚧 **Status:** the decision engine and order lifecycle are built and unit-tested, but **no live order has been sent yet**. The wallet setup is not built (part 2). The control panel below is built and tested offline; it needs a Telegram bot token to run.
+- 🟢 **Status:** live. It runs as the `automatic_trader` service on the Oracle server (see [Running](#-running)) and has placed real orders. Automatic redeeming of winnings is not built.
 
 ## 👀 How it works
 
@@ -51,14 +51,11 @@ Every alert is first **written to its match's history, even if it is rejected**.
 | ⏸ Paused | Trading is paused in the menu | `REJECT_PAUSED` |
 | 🕒 Hours | Outside the trading hours set in the menu (none set = any hour) | `REJECT_HOURS` |
 
-**⛔ A match is blacklisted forever when:**
-
-- 💥 **Early collapse:** a U5.5 alert at **77¢ or less** (the market expects many goals).
-- ⚡ The old **rapid-velocity** rule (a higher line within 6 minutes of an earlier alert) was **removed**: a higher line right after the U5.5 is exactly what the wait below looks for. `REJECT_DELTA_T` only appears in old rows.
+**⛔ A match is blacklisted forever when** a U5.5 alert comes at **77¢ or less** (early collapse: the market expects many goals). This is the only blacklist reason.
 
 ### ⏳ The U5.5 wait
 
-Research on 3 weeks of alerts: when a U6.5 or higher line alerted within an hour of a U5.5, the U5.5 won only 65% of the time; when none did, it won 89%. So a passing U5.5 is **not bought at once**:
+Research on 3 weeks of alerts (114 matches whose first in-range alert was a U5.5): when a U6.5 or higher line alerted within an hour, the U5.5 won only 66% of the time and the match ended with 5.1 goals on average; when none did, it won 89% (3.7 goals). This holds at every match minute. So a passing U5.5 is **not bought at once**:
 
 1. It is logged `WAIT_HIGHER_LINE` and waits **10 minutes** from its alert (saved in the database, so a restart keeps the wait). The match's one position is **not** used up.
 2. A **U6.5 / U7.5 / U8.5** of the match that passes the rules meanwhile is bought at once, and the U5.5 is dropped when its time comes (`SKIP_SUPERSEDED`).
@@ -85,7 +82,7 @@ A skipped trade leaves the match free for a later alert. (A waited U5.5 uses the
 - 🧱 **Buy what the book allows, then the rest.** After a goal the book reorganises, and for a moment the spread, price and depth do not all hold together. A partial first fill is therefore not final: the position stays `ACCUMULATING` and every 3 s the bot reads the book. Whenever it is settled (spread ≤ 5¢) and the best ask is within the entry cap (alert + 1¢, never above the line's range top), it buys the **remaining** amount with another FAK. It stops when the bet is bought, the remainder is under **$1**, **10 minutes** have passed, or the exchange refused 3 times.
 - 👛 The wallet is the truth: shares that arrive beyond what was recorded (a delayed match) are added. After a buy the exchange accepted without a fill, the bot waits 6 s before the next one, so nothing is bought twice.
 - ⏱️ When the response says nothing filled but shares show up in the wallet, the bot waits until two checks in a row show the same balance before recording it.
-- 📣 The 🟢 Bought message and the 95¢ sell order come once the position is complete (average price, all shares). While it accumulates there is no stop loss and no sell order, for at most 10 minutes.
+- 📣 The 🟢 Bought message and the 95¢ sell order come once the position is complete (average price, all shares). While it accumulates there is no sell order, for at most 10 minutes.
 
 **2. Take profit:** a resting **post-only** sell (no taker fee).
 
@@ -102,7 +99,7 @@ Prices are rounded up to the market's tick. If the market is already at the targ
 
 **5. 🏁 Resolution:** each open position is looked up on Polymarket every 3 minutes. The result is booked and the slot freed.
 
-- 🧩 **Dust:** fewer than **5 shares** (Polymarket's minimum order) cannot be sold. After a partial take-profit fill or partial stop-loss sale leaves fewer, the rest is held to settlement (`HOLD_SETTLEMENT`) with a message; no sell is attempted.
+- 🧩 **Dust:** fewer than **5 shares** (Polymarket's minimum order) cannot be sold. After a partial take-profit fill or a partial sale leaves fewer, the rest is held to settlement (`HOLD_SETTLEMENT`) with a message; no sell is attempted.
 - 💰 **Redeeming winnings is not automated.** Redeem winning shares on Polymarket yourself; the bot sends no message about it.
 
 **6. 🧾 Safety net (once a minute):**
@@ -206,7 +203,7 @@ Sent automatically from **09:00 Israel time** for the previous Israel day, and o
 🏆 Europa League 🇪🇺
 ⚽ RSC Anderlecht vs. TSG 1899 Hoffenheim
 20:14 U5.5 @ 84¢ → ✅ +$12.40 · 🎯 95¢ (+18 min)
-21:14 U6.5 @ 88¢ → 🛡️ −$51.20 · stop 39¢ (+30 min)
+21:14 U6.5 @ 88¢ → ❌ −$100.30
 22:14 U7.5 @ 86¢ → ⏳
 
 1 won · 1 lost · 1 pending
@@ -222,7 +219,6 @@ Thu 10 Dec · 3 trades · 1✅ 1❌ 1⏳ · −$38.80
 | --- | --- |
 | ✅ | Won: the sell order filled (🎯 price, minutes after the buy) or the Under won at settlement (🏁) |
 | ❌ | The Under lost at settlement |
-| 🛡️ | Sold by the stop loss (only while it is switched on) |
 | 🚪 | Sold manually with Sell Now |
 | ⏳ | Not finished yet (open or holding to settlement) |
 
@@ -235,8 +231,8 @@ Thu 10 Dec · 3 trades · 1✅ 1❌ 1⏳ · −$38.80
 | Message | When |
 | --- | --- |
 | 🟢 **Bought** | A buy filled: league, match, line, alert price vs filled price and difference, shares, cost and estimated fee, the sell order's price, seconds from the alert |
-| ✅ / 🔻 **Sold** | A position ended (🎯 take profit, 🛡️ stop loss, 🏁 settled): bought price → sold price, money in and out, **net** result, minutes held |
-| ⚠️ **Stop loss not executed** | The stop loss is due but nobody has bought at its price for **3 minutes in a row** and the shares are still held. At most once per 10 min; the bot keeps trying. A sale the exchange confirms late is checked against the wallet and booked as a normal Sold message with an estimated price |
+| ✅ / 🔻 **Sold** | A position ended (🎯 take profit, 🏁 settled, 🚪 manual): bought price → sold price, money in and out, **net** result, minutes held |
+| ⚠️ **Stop loss not executed** | Only with the stop loss switched on: it is due but nobody has bought at its price for **3 minutes in a row** and the shares are still held. At most once per 10 min; the bot keeps trying. A sale the exchange confirms late is checked against the wallet and booked as a normal Sold message with an estimated price |
 | ⏳ Holding | The 60-minute hold started: a sell at 98¢ now rests |
 | ⚠️ / 🛑 Problems | Entry rejected, sell order not placed, low USDC, an entry never confirmed, a sell order that could not be cancelled at settlement, any ERROR in the log (once per 15 min per place in the code) |
 | 🛑 / ✅ Outage | Cycles failing for 60 s (reminder every 5 min), then "working again" |
@@ -304,7 +300,7 @@ Chain reads, failure classification and cancel handling are copied from [`reem_c
 - A button pressed twice within 0.7 s runs once. The daily report is marked sent only after Telegram accepted it, and is retried every 5 minutes otherwise.
 - The soccer bot's database is opened **read only**. This bot never writes to it.
 
-**🔄 Position states:** `ENTERING` → `OPEN` → `TP_FILLED` / `SL_FILLED` / `HOLD_SETTLEMENT` → `SETTLED_WIN` / `SETTLED_LOSS`. A position is saved as `ENTERING` **before** the order is sent, so a crash between the two is recovered from the chain balance.
+**🔄 Position states:** `ENTERING` → `OPEN` → `TP_FILLED` / `HOLD_SETTLEMENT` (`SL_FILLED` only with the stop loss on) → `SETTLED_WIN` / `SETTLED_LOSS`. A position is saved as `ENTERING` **before** the order is sent, so a crash between the two is recovered from the chain balance.
 
 **🛑 Take-profit refused ("not enough balance / allowance"):** a refused sell is retried every 30 s (not every cycle) and logged as a warning, so it is one Telegram message, not two. For a balance refusal the bot checks the wallet: within 2 minutes of the buy it waits quietly (the exchange can lag the chain); fewer shares than recorded → the position is resized to what is held; no shares after 2 minutes (sold or moved outside the bot) → the position is closed in the bot with one message to check the wallet.
 
@@ -325,13 +321,13 @@ Chain reads, failure classification and cancel handling are copied from [`reem_c
 - Alerts come from the soccer database, not from reading Telegram text. The market is not searched in Gamma: the alert already holds the Under token.
 - Prices and positions are polled over HTTP, as `reem_copy_bot` does, not over WebSockets.
 - Added: the 90 s freshness rule.
-- Not built: automatic `redeemPositions` and the wallet setup. The menu uses plain Bot API calls over `httpx` (like `reem_copy_bot/operator_ui.py`), not aiogram, because this bot is not async.
+- Changed after the first weeks of live data: a U5.5 waits 10 minutes for a higher line, the rapid-velocity blacklist was removed (a higher line soon after the U5.5 is the signal the wait uses), and the stop loss is switched off.
+- Not built: automatic `redeemPositions`. The menu uses plain Bot API calls over `httpx` (like `reem_copy_bot/operator_ui.py`), not aiogram, because this bot is not async.
 - `.env` `UNDER_TELEGRAM_CHAT_ID` must be the numeric id of the chat that may use the menu.
 
 **🧪 Tests and CI**
 
 - From `Automatic_Trader/`, run `uv run python -m unittest discover -s tests`. Tests run offline, with a fake broker. CI runs them on every push and PR. Some tests count network calls, so a new call that is not needed fails them.
-- 🚀 There is no Oracle deployment for this bot yet. The deploy workflow does not restart it.
 
 📝 **Keep this page current:** any change to the rules, thresholds, order behavior, messages or files changes this page in the **same commit** (`CLAUDE.md` makes the wikis the source of truth).
 

@@ -4,6 +4,8 @@ Copies one Polymarket account (the **source**) into Reem's account: new buys, co
 
 > ⚠️ **Live trading hasn't been validated against real accounts yet.** The default run is a read-only check that places no trades.
 
+> 😴 **The bot is dormant.** It is switched off by its owner: it copies nothing, sends nothing and answers no button, **Resume** included. Open bets and orders stay on Polymarket and are not managed by the bot, so a sale by the source is **not** mirrored. See [Sleep and wake](#-sleep-and-wake).
+
 ## 📱 Controls
 
 Open the bot's **private chat** → `/start`. Three buttons appear:
@@ -163,6 +165,17 @@ uv run --frozen python copy_bot.py --live # go live
 - 🚚 **Moving servers:** stop the old instance → copy the database **with its sidecar files** → run only one live instance.
 - 🔁 **Restart:** keeps pending activity and the Pause state. A normal unpaused stop tries to cancel the copied sell orders. Check Polymarket after a crash.
 - 🚀 **Deploys need no Pause:** the deploy restarts Reem only when its code changed. It sends `SIGUSR1`: Reem finishes its check, exits **keeping its open orders**, and restarts on the new code (🔄 **Upgraded**). Down only for the pull.
+
+## 😴 Sleep and wake
+
+The switch is `DORMANT` in [`copy_bot.py`](copy_bot.py). Telegram cannot change it.
+
+| | What happens |
+| --- | --- |
+| `DORMANT = True` | `copy_bot.py` exits at once, however it is started. Every deploy stops and disables `reem_copy_bot` |
+| `DORMANT = False` | The first deploy enables and starts `reem_copy_bot` again |
+
+**To wake it:** set `DORMANT = False`, merge to `main`, deploy. The code, `.env` and the database are kept, so it wakes in its saved state. Before `/resume confirm`, remember that it catches up on source activity missed since it stopped. Telegram keeps button presses for up to 24 hours, so check `/status` after waking: a Resume pressed in the last day is applied on start.
 
 ## 🧰 Troubleshooting
 

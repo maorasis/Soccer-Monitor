@@ -21,6 +21,7 @@ Section 3 as one command, without SSH from your computer: **Actions → Deploy t
 
 - 🧪 Tests the new code **before** stopping the bots. Fails → nothing changes.
 - 🛑 Stops before any change if tracked files on the server have local edits or `main` isn't a fast-forward. Untracked files (like a manual backup) are listed and left alone.
+- 😴 **Reem is dormant** while `copy_bot.py` says `DORMANT = True`: every deploy stops and disables `reem_copy_bot`. [Sleep and wake](reem_copy_bot/Wiki.md#-sleep-and-wake). The next point applies once it is awake.
 - 🤖 **Reem needs no `/pause`.** Its code unchanged → it isn't touched. Changed → it gets `SIGUSR1` ("restart for an upgrade"): finishes its check, exits **keeping its open orders**, and is started on the new code right after the pull, still copying. If it doesn't exit within 150 s it's stopped normally (the orders are still kept).
   - Exception, once: a running Reem older than this feature can't keep its orders on exit. Then a paused Reem is restarted **still paused** (send `/resume confirm` after), and an unpaused one stops the deploy (exit 2) until you send `/pause`.
 - 🔄 Each run first switches to `main`'s version of the deploy script, so fixes to it need no reinstall.

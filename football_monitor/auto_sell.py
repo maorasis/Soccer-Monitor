@@ -265,6 +265,58 @@ class PolymarketBroker:
         """Cancels the wallet's resting orders on the token; returns how many were cancelled."""
         return len(self.client.cancel_market_orders(asset_id=token).canceled)
 
+    def limit_sell(self, token: str, shares: float, price: Decimal) -> tuple[str, str]:
+        """A resting sell at `price` (it fills at once when the bid is already there): (order id, status)."""
+        whole = Decimal(str(shares)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        try:
+            signed = self.client.create_limit_order(asset_id=token, price=str(price), size=str(whole), side="SELL")
+        except Exception as exc:  # nothing was sent yet
+            raise SellRejected(rejection(exc) or type(exc).__name__) from exc
+        try:
+            response = self.client.post_order(signed)
+        except Exception as exc:
+            reason = rejection(exc)
+            if reason is None:
+                raise OutcomeUnknown(type(exc).__name__) from exc
+            raise SellRejected(reason) from exc
+        if not response.ok:
+            raise SellRejected(f"{response.code}: {getattr(response, 'message', '')}".strip(": "))
+        return str(response.order_id), str(getattr(response, "status", "") or "")
+
+    def open_sells(self, token: str) -> list[tuple[str, Decimal, Decimal]]:
+        """(order id, price, shares not yet filled) of the wallet's resting sell orders on the token."""
+        orders = None
+        if getattr(self.client, "wallet_type", "") == "DEPOSIT_WALLET":  # also the ones placed on the website
+            try:
+                orders = list(self.client.list_wallet_open_orders(asset_id=token).iter_items())
+            except Exception as exc:
+                logger.warning("Wallet-wide open orders not read: %s", describe(exc))
+        if orders is None:
+            orders = self.client.list_open_orders().iter_items()
+        return [(str(order.id), Decimal(order.price), Decimal(order.original_size) - Decimal(order.size_matched))
+                for order in orders if str(order.asset_id) == token and str(order.side).upper() == "SELL"]
+
+    def cancel_sells(self, order_ids: list[str]) -> tuple[int, int]:
+        """Cancels exactly these orders: (cancelled, refused)."""
+        response = self.client.cancel_orders(order_ids=order_ids)
+        return len(response.canceled), len(response.not_canceled)
+
+    def order_state(self, order_id: str) -> tuple[str, float | None]:
+        """("live", "filled" or "gone", shares matched); gone with None when the exchange no longer knows the order."""
+        from polymarket.errors import RequestRejectedError
+        try:
+            order = self.client.get_order(order_id=order_id)
+        except RequestRejectedError as exc:
+            if exc.status == 404:
+                return "gone", None
+            raise
+        status, matched = str(order.status).upper(), float(order.size_matched)
+        if status.endswith("MATCHED") and not status.endswith("UNMATCHED"):
+            return "filled", matched
+        if "CANCEL" in status or status.endswith(("UNMATCHED", "EXPIRED", "INVALID")):
+            return "gone", matched
+        return "live", matched
+
     def sell(self, token: str, shares: float, floor: Decimal, tick: float) -> Sale:
         from polymarket.errors import InsufficientLiquidityError
         whole = Decimal(str(shares)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)

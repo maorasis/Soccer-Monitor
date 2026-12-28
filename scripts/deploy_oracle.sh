@@ -11,6 +11,9 @@
 #   - football_monitor is always restarted on the new code. sma_crossover_bot is PAUSED until
 #     further notice: every deploy makes sure it is stopped and disabled (so it can't
 #     message or come back after a reboot) and never starts or restarts it (see SMA_SERVICE below);
+#   - reem_copy_bot is DORMANT while reem_copy_bot/copy_bot.py on main says DORMANT = True:
+#     every deploy makes sure it is stopped and disabled. The first deploy of DORMANT = False
+#     enables and starts it again;
 #   - reem_copy_bot, if running, is restarted only when its own code changed, and needs no
 #     /pause: it gets SIGUSR1 ("restart for an upgrade"), finishes its cycle and exits
 #     without cancelling its open orders, which the new code keeps managing. It is stopped
@@ -125,6 +128,9 @@ migrate_renamed_services() {
     sudo systemctl daemon-reload
 }
 
+# Reem's bot is put to sleep in its code: is this revision's copy_bot.py marked dormant?
+reem_dormant() { git grep -q '^DORMANT = True' "$1" -- reem_copy_bot/copy_bot.py; }
+
 # Reem's saved pause flag ("1" = paused), read-only. Empty if it can't be read.
 reem_paused() {
     python3 - "$REPO/$(bot_dir reem_copy_bot reem_trading)/copy_state.sqlite3" <<'PY' 2>/dev/null || true
@@ -198,6 +204,13 @@ main() {
         echo "$SMA_SERVICE: $(systemctl is-active "$SMA_SERVICE" || true) (paused)"
     fi
 
+    # Idempotent like the SMA pause: a dormant Reem is switched off whatever else this deploy does.
+    if reem_dormant FETCH_HEAD && systemctl cat "$REEM_SERVICE" >/dev/null 2>&1; then
+        step "Reem bot dormant"
+        sudo systemctl disable --now "$REEM_SERVICE" 2>/dev/null || true
+        echo "$REEM_SERVICE: $(systemctl is-active "$REEM_SERVICE" || true) (dormant)"
+    fi
+
     step "Preflight"
     # Only edits to tracked files block the update. Untracked files (e.g. a manual backup)
     # are listed but don't: git pull refuses by itself if it would overwrite one.
@@ -219,7 +232,12 @@ main() {
     git log --oneline --no-merges -20 HEAD..FETCH_HEAD
 
     reem=0 reem_mode=
-    if systemctl is-active --quiet "$REEM_SERVICE"; then
+    if reem_dormant FETCH_HEAD; then
+        :
+    elif reem_dormant HEAD; then
+        reem=1 reem_mode=wake
+        echo "Reem's bot is woken up: it will be enabled and started on the new code."
+    elif systemctl is-active --quiet "$REEM_SERVICE"; then
         if git diff --quiet HEAD FETCH_HEAD -- "${REEM_CODE[@]}"; then
             echo "Reem's code is unchanged: reem_copy_bot keeps running, untouched."
         elif grep -q SIGUSR1 "$(bot_dir reem_copy_bot reem_trading)/copy_bot.py"; then  # the running code (checkout = HEAD)
@@ -283,7 +301,7 @@ main() {
 
     step "Stop ${SERVICES[*]} (football_monitor can take ~90 s)"
     sudo systemctl stop "${SERVICES[@]}"
-    if [ "$reem" = 1 ]; then
+    if [ "$reem" = 1 ] && [ "$reem_mode" != wake ]; then
         step "Stop $REEM_SERVICE ($reem_mode: open orders stay on Polymarket)"
         stop_reem
     fi
@@ -316,6 +334,7 @@ main() {
             reem_note="Reem's dependency sync failed; it was started anyway. Check it in Telegram and the log."
         fi
         sudo systemctl reset-failed "$REEM_SERVICE" 2>/dev/null || true
+        [ "$reem_mode" != wake ] || sudo systemctl enable "$REEM_SERVICE"
         sudo systemctl start "$REEM_SERVICE"
     fi
     under_note=
@@ -356,6 +375,7 @@ main() {
     echo
     echo "DEPLOYED $before -> $after"
     reem_text="Reem untouched"
+    ! reem_dormant HEAD || reem_text="Reem dormant"
     if [ "$reem" = 1 ]; then
         if [ "$(reem_paused)" = 1 ]; then
             reem_text="Reem restarted, still paused"

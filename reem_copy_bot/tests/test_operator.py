@@ -409,7 +409,7 @@ class RuntimeTests(unittest.TestCase):
                  'SOURCE_SIGNER_ADDRESS':'0x'+'1'*40,'SOURCE_API_KEY':'k','SOURCE_API_SECRET':'s',
                  'SOURCE_API_PASSPHRASE':'p','REEM_PRIVATE_KEY':'key','REEM_TELEGRAM_BOT_TOKEN':'test-secret',
                  'REEM_TELEGRAM_USER_ID':'42'}
-            with patch.dict(os.environ,env), patch('sys.argv',['copy_bot','--live']), patch.object(copy_bot,'__file__',folder+'/copy_bot.py'), \
+            with patch.dict(os.environ,env), patch('sys.argv',['copy_bot','--live']), patch.object(copy_bot,'__file__',folder+'/copy_bot.py'), patch.object(copy_bot,'DORMANT',False), \
                  patch('httpx.Client') as httpcls, patch('polymarket.PublicClient'), patch('polymarket.SecureClient.create') as create, \
                  patch.object(copy_bot,'SourceReader',return_value=reader), patch.object(copy_bot,'rpc_call',return_value='0x89'), \
                  patch.object(copy_bot,'collateral_balance',return_value=100), patch.object(copy_bot,'account_snapshot',self.snapshot), patch('operator_ui.CONNECTION_ALERT_SECONDS',0), patch.object(copy_bot,'PolymarketBroker',return_value=broker), \
@@ -428,6 +428,14 @@ class RuntimeTests(unittest.TestCase):
             with sqlite3.connect(Path(folder)/'copy_state.sqlite3') as db:
                 text='\n'.join(row[0] for row in db.execute('SELECT text FROM notices'))
                 return text,cycle.call_count
+    def test_dormant_bot_does_nothing(self):
+        import copy_bot
+        self.assertTrue(copy_bot.DORMANT)
+        with patch('sys.argv',['copy_bot','--live']), patch('dotenv.load_dotenv') as env, patch('httpx.Client') as http, \
+             patch('polymarket.SecureClient.create') as create, self.assertLogs(copy_bot.logger,'WARNING') as logs:
+            copy_bot.main()
+        env.assert_not_called(); http.assert_not_called(); create.assert_not_called()
+        self.assertIn('dormant',logs.output[0])
     def test_late_read_failure_does_not_emit_false_recovery(self):
         text,count=self.run_runtime()
         self.assertEqual(text.count('Connection problem'),1)

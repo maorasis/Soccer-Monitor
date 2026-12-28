@@ -24,6 +24,9 @@ from types import SimpleNamespace
 import messages
 
 logger = logging.getLogger('ReemTrading')
+# The bot is put to sleep by the owner: main() does nothing, so no Telegram command (Resume included)
+# is heard and nothing is read or traded. To wake it, set False, merge to main and deploy.
+DORMANT = True
 D = Decimal
 ZERO = D(0)
 CENT = D('.01')
@@ -1262,6 +1265,9 @@ def code_version(folder):
 
 
 def main():
+    if DORMANT:
+        logger.warning('The bot is dormant (DORMANT = True in copy_bot.py): nothing was read, sent or traded')
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--live', action='store_true', help='Enable real trading; default only checks read access and balances')
     args = parser.parse_args()

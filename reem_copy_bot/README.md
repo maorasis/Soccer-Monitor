@@ -4,6 +4,8 @@ Copies one source account into Reem's account. Default execution is a read-only 
 
 See the [👩🏻‍🦱 user wiki](Wiki.md) for Telegram controls, examples, and troubleshooting.
 
+**The bot is currently dormant** (`DORMANT = True` in `copy_bot.py`): it does nothing until [woken](Wiki.md#-sleep-and-wake).
+
 ## Trading rules
 
 - A BUY copies the source order's dollar cost **1:1 up to $50 and at 80% above $50** (a $40 bet becomes $40, a $60 bet becomes $48), rounded down to cents. The tier is fixed per source order when first seen (from the resting order's full size, or the sum of its fills), and new fills of one order are bought together. With insufficient cash the bot buys with the remaining cash, and skips the bet below Polymarket's $1 minimum.

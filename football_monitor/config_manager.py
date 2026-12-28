@@ -112,6 +112,7 @@ class RuntimeConfig:
         self.fair_value_enabled = True
         self.auto_sell_enabled = False  # real sells: off until it is switched on in the menu
         self.stop_loss_percent = DEFAULT_STOP_LOSS_PERCENT
+        self.nba_sell_enabled = False  # real sell orders on NBA bets: off until switched on in the menu
         self.load()
 
     def load(self):
@@ -138,6 +139,9 @@ class RuntimeConfig:
                 auto_sell = data.get("auto_sell_enabled", False)
                 if type(auto_sell) is bool:
                     self.auto_sell_enabled = auto_sell
+                nba_sell = data.get("nba_sell_enabled", False)
+                if type(nba_sell) is bool:
+                    self.nba_sell_enabled = nba_sell
                 stop_loss = data.get("stop_loss_percent", DEFAULT_STOP_LOSS_PERCENT)
                 if valid_stop_loss_percent(stop_loss):
                     self.stop_loss_percent = float(stop_loss)
@@ -164,6 +168,7 @@ class RuntimeConfig:
             "fair_value_enabled": self.fair_value_enabled,
             "auto_sell_enabled": self.auto_sell_enabled,
             "stop_loss_percent": self.stop_loss_percent,
+            "nba_sell_enabled": self.nba_sell_enabled,
         }
         if self.under_thresholds:
             data["under_thresholds"] = self.under_thresholds
@@ -221,6 +226,17 @@ class RuntimeConfig:
         if self.save():
             return True
         self.auto_sell_enabled = previous
+        return False
+
+    def set_nba_sell(self, enabled: bool) -> bool:
+        """Persist whether NBA bets get a sell order; roll back if saving fails."""
+        if type(enabled) is not bool:
+            raise ValueError("Invalid NBA sell setting")
+        previous = self.nba_sell_enabled
+        self.nba_sell_enabled = enabled
+        if self.save():
+            return True
+        self.nba_sell_enabled = previous
         return False
 
     def set_stop_loss_percent(self, percent) -> bool:

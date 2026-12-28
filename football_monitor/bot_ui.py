@@ -5,6 +5,7 @@ conversation state, and authorization is enforced on both messages and callback 
 """
 
 import asyncio
+import html
 import logging
 import re
 import sqlite3
@@ -17,7 +18,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router, BaseMiddleware
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, TelegramObject
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.fsm.state import State, StatesGroup
@@ -37,6 +38,7 @@ from daily_report import all_time_stats_text, clean_title
 from stop_simulation import stop_simulation_text
 from market_diagnostics import MarketDiagnostics
 from market_discovery import POLL_INTERVAL_SECONDS
+from nba_sell import PENDING as NBA_PENDING, REF_PATTERN as NBA_REF, parse_price as nba_price
 
 logger = logging.getLogger("BotUI")
 
@@ -52,6 +54,7 @@ market_diagnostics: MarketDiagnostics | None = None
 alert_db: sqlite3.Connection | None = None
 outcome_refresher: Callable[[], Awaitable[Any]] | None = None  # Records results that arrived since the last check.
 auto_seller: Any = None  # The automatic stop loss, or None when no wallet is configured.
+nba_seller: Any = None  # NBA sell orders, or None when no wallet is configured.
 OUTCOME_REFRESH_TIMEOUT = 8
 
 
@@ -106,6 +109,8 @@ def get_settings_menu_kb():
         [InlineKeyboardButton(text="❄️ Edit Cooldown", callback_data="edit_alert_cooldown")],
         [InlineKeyboardButton(text=f"🛡️ Auto Stop Loss · {'On' if config.auto_sell_enabled else 'Off'}",
                               callback_data="menu_auto_sell")],
+        [InlineKeyboardButton(text=f"🏀 NBA Sell Orders · {'On' if config.nba_sell_enabled else 'Off'}",
+                              callback_data="menu_nba")],
         # [InlineKeyboardButton(text=f"📈 Fair Value · {fair_value}", callback_data="toggle_fair_value")],
         [InlineKeyboardButton(text="📈 All-Time Statistics", callback_data="all_time_stats")],
         [InlineKeyboardButton(text="🔎 Report Missing Alert", callback_data="report_market")],
@@ -187,6 +192,146 @@ HALFTIME_MENU_TEXT = ("⏸ *Halftime 0-0 Alerts*\nGet a message when a match in 
 async def cmd_menu(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("🛠 *Soccer Monitor Control Panel*", reply_markup=get_main_menu_kb(), parse_mode="Markdown")
+
+@router.message(F.reply_to_message.text.regexp(NBA_REF, mode="search"))
+async def nba_price_reply(message: Message):
+    """A price typed as a reply to an NBA question (or to any message carrying its Ref)."""
+    if nba_seller is None:
+        await message.answer("NBA sell orders are not available: no selling wallet is set up.")
+        return
+    row_id = int(NBA_REF.search(message.reply_to_message.text).group(1))
+    await message.answer(nba_seller.set_price(row_id, message.text or ""), parse_mode="HTML")
+
+
+def is_bare_nba_price(message: Message) -> bool:
+    """A number sent on its own while an NBA price is being asked for."""
+    return nba_seller is not None and nba_price(message.text or "") is not None and bool(nba_seller.asked())
+
+
+@router.message(StateFilter(None), is_bare_nba_price)
+async def nba_price_message(message: Message):
+    if message.reply_to_message is not None and "NBA" in (message.reply_to_message.text or ""):
+        await message.answer("Reply to the message of one bet (it ends with its Ref).")  # e.g. a reply to the menu
+        return
+    asked = nba_seller.asked()
+    if len(asked) > 1:
+        await message.answer("Several bets are waiting for a price. Reply to the message of the bet you mean.")
+        return
+    await message.answer(nba_seller.set_price(asked[0]["id"], message.text), parse_mode="HTML")
+
+
+def nba_menu() -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["🏀 <b>NBA Sell Orders</b>", ""]
+    rows = []
+    if nba_seller is None:
+        lines += ["⚠️ <b>Not available.</b> No selling wallet is set up.",
+                  "Put SOCCER_SELL_PRIVATE_KEY and SOCCER_SELL_WALLET_ADDRESS in the server's .env and restart the bot.", ""]
+    else:
+        lines += [f"Status: <b>{nba_seller.status()}</b>", ""]
+        lines += [f"⚠️ {html.escape(problem)}" for problem in nba_seller.setup_problems]
+    lines += ["Buy a full-game NBA winner or spread in your selling wallet and you are asked for a sell price.",
+              "📤 The limit sell is placed once the game is live and a point is scored. It sells <b>real shares</b>.",
+              "⏱ 5 minutes to answer, then one reminder for 5 more.",
+              "🔁 While the game is on, shares with no sell order get one again, up to 5 hours after the start.",
+              "ℹ️ Asks about every NBA bet whose game has not ended, also ones held when you switch it on."]
+    if nba_seller is not None:
+        pending = nba_seller.rows(*NBA_PENDING)
+        if pending:
+            lines += ["", "<b>Waiting</b>"]
+        for row in pending:
+            state = (f"sell at {row['cents']}¢, game {nba_seller.local(row['start'])}" if row["state"] == "waiting"
+                     else "no price yet")
+            lines.append(f"• NBA-{row['id']} {html.escape(row['label'])}: {state}")
+            rows.append([InlineKeyboardButton(text=f"✖️ Cancel NBA-{row['id']}", callback_data=f"nba_cancel:{row['id']}")])
+        active = nba_seller.rows("active")
+        if active:
+            lines += ["", "<b>Selling</b>"]
+        for row in active:
+            state = "offered" if nba_seller.open_orders(row) else "no order on the book right now,"
+            lines.append(f"• NBA-{row['id']} {html.escape(row['label'])}: {state} at {row['cents']}¢")
+            rows.append([InlineKeyboardButton(text=f"✖️ Stop selling NBA-{row['id']}", callback_data=f"nba_cancel:{row['id']}")])
+        rows.append([InlineKeyboardButton(text="⏹ Turn off" if config.nba_sell_enabled else "▶️ Turn on",
+                                          callback_data="nba_toggle")])
+        rows.append([InlineKeyboardButton(text="🔄 Refresh", callback_data="menu_nba")])
+    rows.append([InlineKeyboardButton(text="⬅️ Settings", callback_data="menu_settings")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_nba_menu(callback: CallbackQuery) -> None:
+    text, keyboard = nba_menu()
+    try:
+        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML")
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc):
+            raise
+
+
+@router.callback_query(F.data == "menu_nba")
+async def cb_menu_nba(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_nba_menu(callback)
+    await callback.answer()
+
+
+async def turn_nba_off(callback: CallbackQuery) -> None:
+    if not config.set_nba_sell(False):
+        await callback.answer("Could not save the setting. Try again.", show_alert=True)
+        return
+    if nba_seller is not None:
+        nba_seller.forget()
+    await show_nba_menu(callback)
+    await callback.answer("NBA sell orders are off. Orders already on Polymarket stay there, without fill messages.", show_alert=True)
+
+
+@router.callback_query(F.data == "nba_toggle")
+async def cb_nba_toggle(callback: CallbackQuery):
+    if nba_seller is None:
+        await callback.answer("No selling wallet is set up.", show_alert=True)
+        return
+    if not config.nba_sell_enabled:
+        if not config.set_nba_sell(True):
+            await callback.answer("Could not save the setting. Try again.", show_alert=True)
+            return
+        nba_seller.wake.set()
+        await show_nba_menu(callback)
+        await callback.answer("NBA sell orders are on. You will be asked about new NBA bets.", show_alert=True)
+        return
+    waiting = len(nba_seller.rows("waiting", "active"))
+    if not waiting:
+        await turn_nba_off(callback)
+        return
+    await callback.message.edit_text(
+        f"⚠️ <b>Turn off NBA Sell Orders?</b>\n\n{waiting} bet(s) are still being handled. Waiting ones get no order, "
+        "and orders already on Polymarket stay there, but are no longer put back or reported.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⏹ Yes, turn off", callback_data="nba_off")],
+            [InlineKeyboardButton(text="⬅️ Cancel", callback_data="menu_nba")],
+        ]), parse_mode="HTML")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "nba_off")
+async def cb_nba_off(callback: CallbackQuery):
+    await turn_nba_off(callback)
+
+
+@router.callback_query(F.data.regexp(r"^nba_(skip|cancel|stop):\d+$"))
+async def cb_nba_cancel(callback: CallbackQuery):
+    """"No order" under a question, "Stop selling" under an order message, or a button of the menu."""
+    if nba_seller is None:
+        await callback.answer("NBA sell orders are unavailable.", show_alert=True)
+        return
+    action, row_id = callback.data.split(":")
+    reply = nba_seller.cancel(int(row_id)) if action == "nba_skip" else await nba_seller.stop(int(row_id))
+    await callback.answer(reply, show_alert=True)
+    if action == "nba_cancel":
+        await show_nba_menu(callback)
+    else:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
+
 
 @router.callback_query(F.data == "menu_main")
 async def cb_menu_main(callback: CallbackQuery, state: FSMContext):
@@ -858,10 +1003,11 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
                             diagnostics: MarketDiagnostics | None = None,
                             history_db: sqlite3.Connection | None = None,
                             refresh_outcomes: Callable[[], Awaitable[Any]] | None = None,
-                            seller: Any = None):
+                            seller: Any = None,
+                            nba: Any = None):
     """Initialize shared UI dependencies and poll only when a valid chat ID is set."""
     global config, allowed_chat_id, health, test_sender, market_fetcher, rearm_alert, market_diagnostics, alert_db, outcome_refresher
-    global auto_seller
+    global auto_seller, nba_seller
     config = runtime_config
     health = api_health
     test_sender = notification_sender
@@ -871,6 +1017,7 @@ async def start_bot_polling(bot_token: str, runtime_config: RuntimeConfig,
     alert_db = history_db
     outcome_refresher = refresh_outcomes
     auto_seller = seller
+    nba_seller = nba
     if chat_id:
         try:
             allowed_chat_id = int(chat_id)

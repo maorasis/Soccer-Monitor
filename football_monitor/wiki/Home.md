@@ -2,7 +2,7 @@
 
 Telegram bot that alerts when live soccer **Under** markets on Polymarket get cheap.
 
-- 📣 Sends alerts. It places orders **only** through the optional [🛡️ Auto Stop Loss](#️-auto-stop-loss), which is off until you configure a selling wallet and switch it on.
+- 📣 Sends alerts. It places orders **only** through two optional features, each off until you configure a selling wallet and switch it on: the [🛡️ Auto Stop Loss](#️-auto-stop-loss) and [🏀 NBA Sell Orders](#-nba-sell-orders).
 - 🖥️ The host must install it and configure your chat first: [Oracle deployment guide](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/oracle_daemon_guide.md).
 
 ## 👀 How it works
@@ -50,7 +50,7 @@ Every **10 seconds** during monitoring hours, the bot checks the **lowest ask** 
 | ⏸ **Halftime 0-0 Alerts** | Pick the leagues (✅ / ❌, or **All leagues** / **None**) where you want a message when a match goes into halftime goalless. Off for every league by default; independent of Manage Leagues and of the Under limits. See below. |
 | 📋 **View Thresholds** | All limits (✏️ = custom) |
 | ⚽ **Live Markets** | Live markets that are **≤ limit** right now, with the score and match minute. 🔄 **Refresh** reloads the current page. Never sends alerts. |
-| ⚙️ **Settings** | 📊 Status (leagues, schedule, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line (🥇🥈🥉 for the three best win rates), per league (with its country flag, best first: ranked by win rate weighted by how many alerts it rests on, so 100% from 2 alerts sits below 80% from 50) per match minute of the alert (0–30', 31–60', 61–75', 76'+, with the average profit per share) and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
+| ⚙️ **Settings** | 📊 Status (leagues, schedule, API health) · 🕒 Monitoring Schedule · ❄️ Edit Cooldown · 🛡️ Auto Stop Loss · 🏀 NBA Sell Orders · 📈 All-Time Statistics (win rate of all recorded alerts, overall, per Under line (🥇🥈🥉 for the three best win rates), per league (with its country flag, best first: ranked by win rate weighted by how many alerts it rests on, so 100% from 2 alerts sits below 80% from 50) per match minute of the alert (0–30', 31–60', 61–75', 76'+, with the average profit per share) and per alert price; results of finished matches are looked up when it opens) · 🔎 Report Missing Alert · 🔔 Send Test Notification |
 
 ## ⏸ Halftime 0-0 alerts
 
@@ -72,6 +72,26 @@ Sells **real shares** by itself when a soccer Under position you hold falls too 
 - 📩 **Telegram:** a message when it goes on duty, on each early sale, and when it cannot sell or is not protecting you.
 - 🧪📊 **Simulation** and **Stop History** (same menu): replay the recorded alerts at 20–60%, and compare each past stop sale with holding to the end.
 - 🛑 **Limits:** no protection while the bot is down or the wallet unreadable; no buys, no redeeming. Don't share the wallet with the Under trader. Log: `journalctl -u football_monitor | grep AutoSell`.
+
+## 🏀 NBA Sell Orders
+
+Polymarket cancels resting orders when a game starts, and NBA games start at night in Israel. You buy, name your price, and the bot places the sell once the game is running.
+
+- ▶️ **Off by default.** Settings → **NBA Sell Orders** → **Turn on**. It uses the Auto Stop Loss's selling wallet and key.
+- 🎯 **Which buys:** full-game NBA **winner** and **spread** markets whose game has not ended, including ones held when you switch it on. Not totals, player props, quarters or halves.
+- 💬 **The question** comes once the buy stops filling (1 minute). Reply to it with a price in whole cents, above your average buy price and at most 99. With one question open, the number alone is enough. **✖️ No order** skips it.
+- ⏱ 5 minutes to answer, one reminder with 5 more, then **no order**.
+- 🔴 **When it is sent:** Polymarket shows the game live **and a point has been scored**. With no such news 20 minutes after the start time, it is sent anyway and you are told.
+- 👂 **Listening:** Polymarket's sports websocket, open only from 10 minutes before a game with an order waiting. The market API is read every 15 minutes for a moved start, and every 30 s if the websocket is down or the start is 5 minutes overdue.
+- 🛟 **Every share stays offered:** while the game is on, the bot compares what you hold with what is offered, every 30 s for the first 10 minutes and every minute after. Shares with no sell order get one: after a wiped book, a removed order, a failed send or a later buy. It keeps trying and alerts after a minute of failures, then every 10 minutes. If the wallet cannot be read, it goes by the size it last saw; if the shares stop being listed without being sold by these orders, it keeps watching for them.
+- 💰 **Fill messages:** when an order sells you get the shares, the price and the profit. When it ends, you get what was not sold.
+- ✖️ **Stop selling** (under the order messages and in the menu) cancels this bet's sell orders (the bot's, and any at the same price) and sends no more. Other orders of yours stay. Cancelling on Polymarket alone is not enough: the bot puts the order back.
+- 🏁 **It ends** when the shares are gone, the game is over, you stop it, or at the latest **5 hours after the start time** (a start Polymarket moves, moves this too). After that nothing about the bet is polled.
+- ⚠️ **No order (and a message)** when you hold under 5 shares (Polymarket's minimum), your average buy price is at or above your sell price (reply with a higher one, also after the order is in), the shares are already offered in another order, or the game is over.
+- ❗ **What it cannot do:** a limit sell fills only if a buyer reaches your price. If the team loses, the shares are not sold; this is not a stop loss. Nothing is placed while the server is down.
+- ⏹ **Turning it off** drops the waiting orders. Orders already on Polymarket stay there, without being put back or reported.
+
+It works at any hour, independent of the monitoring hours. Log: `journalctl -u football_monitor | grep NbaSell`.
 
 ## 🎯 Alert limits
 
@@ -162,12 +182,13 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 | [`bot_ui.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/bot_ui.py) | Telegram control panel (aiogram) |
 | [`config_manager.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/config_manager.py) | Leagues and saved settings |
 | [`auto_sell.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/auto_sell.py) | The Auto Stop Loss: rule, wallet positions, sells |
+| [`nba_sell.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/nba_sell.py) | NBA Sell Orders: new buys, the price question, game start, the limit sell |
 | [`common.py`](https://github.com/maorasis/Soccer-Monitor/blob/main/football_monitor/common.py) | Telegram sending, API health, error alerts |
 
 **💾 State**
 
 - `config_state.json`: leagues, halftime-alert leagues, limits, cooldown, schedule, auto-sell switch and stop percent. Saved atomically. Not reloaded if edited by hand.
-- `live_under_alerts.sqlite3`: claimed alerts, rearms, `halftime_alerted` (matches already announced), `halftime_log` (their Over 0.5 price and result), `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, the peak bid and **low bid** after it, and the goals so far: see below), `stop_sales` (every Auto Stop Loss sale), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.**
+- `live_under_alerts.sqlite3`: claimed alerts, rearms, `halftime_alerted` (matches already announced), `halftime_log` (their Over 0.5 price and result), `alert_log` (each alert's line, ask, the match time Polymarket showed when it was sent, the peak bid and **low bid** after it, and the goals so far: see below), `stop_sales` (every Auto Stop Loss sale), `nba_sells` (NBA questions and orders), sent reports, league tags (`league_tags`, including ones added with **Add tag**). **Keep it when moving servers.**
 
 **Goals so far in each alert.** Polymarket's score lags, so the real count comes from the totals ladder: Under (n − 0.5) collapses to about zero from the n-th goal (0.2¢ or less counts as lost). At each alert the bot reads the ladder once and stores `goals_low`, `goals_high` (equal when exact) and `ladder`. A failed read leaves them empty and never blocks the alert. Logic in `goal_inference.py`; `scripts/reconstruct_goals.py` rebuilds older alerts. A cup tie's final score may include a shootout, which the totals ignore.
 
@@ -175,7 +196,7 @@ One daemon polls Polymarket (Gamma + CLOB APIs) and sends messages through Teleg
 
 **Research columns in `alert_log`** (empty for older alerts): `kickoff`; `bid`, `bid_size`, `ask_size` (order book top at the alert); `final_score`, `final_goals` (filled in with the outcome).
 
-- `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and for the Auto Stop Loss `SOCCER_SELL_PRIVATE_KEY`, `SOCCER_SELL_WALLET_ADDRESS` (the key can sell everything in that wallet). 🔐 Never commit it.
+- `.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and for the Auto Stop Loss and NBA Sell Orders `SOCCER_SELL_PRIVATE_KEY`, `SOCCER_SELL_WALLET_ADDRESS` (the key can sell everything in that wallet). 🔐 Never commit it.
 - ⚠️ No locking: **never run two daemons** with the same config or bot token.
 
 **🔄 Alert flow**

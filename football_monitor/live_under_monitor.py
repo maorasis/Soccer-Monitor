@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 
 from auto_sell import create_auto_seller, run_auto_sell, run_auto_sell_watchdog
+from nba_sell import NbaSeller, PolymarketGames, run_nba_sell
 from bot_ui import start_bot_polling
 from common import (
     DEP_BOOKS,
@@ -431,9 +432,16 @@ async def main():
             if auto_seller is None and config.auto_sell_enabled:
                 logger.error("Auto stop loss is switched on but not configured, so it is not selling. "
                              "Set SOCCER_SELL_PRIVATE_KEY and SOCCER_SELL_WALLET_ADDRESS in .env and restart.")
+            # NBA sell orders use the same wallet and key as the stop loss.
+            nba_seller = None if auto_seller is None else NbaSeller(
+                config, db, auto_seller.broker, PolymarketGames(session), send_alert, wallet=auto_seller.wallet,
+                setup_problems=auto_seller.setup_problems)
+            if nba_seller is None and config.nba_sell_enabled:
+                logger.error("NBA sell orders are switched on but no selling wallet is configured, so none will be placed.")
             tasks = asyncio.gather(
                 run_polls(session, config, db, send_alert, health, auto_seller),
                 *([run_auto_sell(auto_seller), run_auto_sell_watchdog(auto_seller)] if auto_seller else []),
+                *([run_nba_sell(nba_seller)] if nba_seller else []),
                 run_daily_reports(session, config, db, send_alert),
                 run_outcome_refresh(session, db),
                 run_watchdog(config, health, send_alert),
@@ -447,6 +455,7 @@ async def main():
                     history_db=db,
                     refresh_outcomes=partial(refresh_outcomes, session, db),
                     seller=auto_seller,
+                    nba=nba_seller,
                 ),
             )
             loop = asyncio.get_running_loop()

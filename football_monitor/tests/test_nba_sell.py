@@ -1,5 +1,6 @@
 """NBA sell orders: the rules, the questions, the game start and the order, with a fake wallet and a fake Polymarket."""
 import asyncio
+import importlib.util
 import json
 import random
 import sqlite3
@@ -20,6 +21,7 @@ from nba_sell import Game, NbaSeller, is_playing, lowest_cents, parse_bet, parse
 NOW = 1_800_000_000.0
 START = NOW + 4 * 3600
 SLUG = "nba-nop-tor-2027-01-15"
+needs_sdk = unittest.skipUnless(importlib.util.find_spec("polymarket"), "the SDK needs Python 3.11+")
 
 
 def iso(timestamp):
@@ -877,6 +879,7 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(PolymarketBroker(client).limit_sell("t", 142.857143, Decimal("0.7")), ("o1", "live"))
         self.assertEqual(seen, {"asset_id": "t", "price": "0.7", "size": "142.85", "side": "SELL"})
 
+    @needs_sdk
     def test_a_refusal_and_a_lost_answer_are_told_apart(self):
         def lost(signed):
             raise ConnectionError("dropped")
@@ -886,6 +889,7 @@ class BrokerTests(unittest.TestCase):
             with self.subTest(expected=expected), self.assertRaises(expected):
                 PolymarketBroker(self.client(create_limit_order=lambda **o: 1, post_order=post)).limit_sell("t", 10, Decimal("0.7"))
 
+    @needs_sdk
     def test_order_states(self):
         for status, expected in (("LIVE", "live"), ("ORDER_STATUS_LIVE", "live"), ("MATCHED", "filled"),
                                  ("CANCELED", "gone"), ("ORDER_STATUS_CANCELED_MARKET_RESOLVED", "gone"),

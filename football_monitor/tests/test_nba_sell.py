@@ -940,12 +940,34 @@ class TelegramTests(NbaCase):
         self.assertIn("✅", message.answer.call_args.args[0])
 
     async def test_a_bare_number_works_when_only_one_bet_is_asked_about(self):
-        self.assertFalse(bot_ui.is_bare_nba_price(self.message("70")), "nothing is asked: not ours")
+        self.assertFalse(await bot_ui.is_bare_nba_price(self.message("70")), "nothing is asked: not ours")
         await self.bought()
-        self.assertFalse(bot_ui.is_bare_nba_price(self.message("hello")))
-        self.assertTrue(bot_ui.is_bare_nba_price(self.message("70")))
+        self.assertFalse(await bot_ui.is_bare_nba_price(self.message("hello")))
+        self.assertTrue(await bot_ui.is_bare_nba_price(self.message("70")))
         await bot_ui.nba_price_message(self.message("70"))
         self.assertEqual(self.state(), "waiting")
+
+    async def test_a_bare_number_passes_the_filters_as_telegram_runs_them(self):
+        """aiogram runs a plain function filter in another thread, where the database cannot be used."""
+        await self.bought()
+        handler = next(h for h in bot_ui.router.message.handlers if h.callback is bot_ui.nba_price_message)
+        matched, _ = await handler.check(self.message("70"), raw_state=None)
+        self.assertTrue(matched)
+
+    async def test_a_price_of_100_or_more_gets_the_allowed_range(self):
+        """Sent on its own and as a reply, through the filters as Telegram runs them."""
+        await self.bought()
+        question = self.sent[-1][0]
+        for callback, reply_to in ((bot_ui.nba_price_message, None), (bot_ui.nba_price_reply, question)):
+            handler = next(h for h in bot_ui.router.message.handlers if h.callback is callback)
+            for text in ("100", "109", "999"):
+                with self.subTest(text=text, reply=reply_to is not None):
+                    message = self.message(text, reply_to=reply_to)
+                    matched, data = await handler.check(message, raw_state=None)
+                    self.assertTrue(matched)
+                    await handler.call(message, **data)
+                    self.assertIn("from 56 to 99", message.answer.call_args.args[0])
+        self.assertEqual((self.state(), self.seller.row(1)["cents"], self.wallet.orders), ("asking", None, []))
 
     async def test_a_bare_number_with_two_bets_asks_which(self):
         self.wallet.buy("home")

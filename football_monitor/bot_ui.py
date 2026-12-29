@@ -203,8 +203,9 @@ async def nba_price_reply(message: Message):
     await message.answer(nba_seller.set_price(row_id, message.text or ""), parse_mode="HTML")
 
 
-def is_bare_nba_price(message: Message) -> bool:
-    """A number sent on its own while an NBA price is being asked for."""
+async def is_bare_nba_price(message: Message) -> bool:
+    """A number sent on its own while an NBA price is being asked for.
+    Async on purpose: aiogram runs a plain filter in another thread, where the database cannot be used."""
     return nba_seller is not None and nba_price(message.text or "") is not None and bool(nba_seller.asked())
 
 
